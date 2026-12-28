@@ -2,8 +2,8 @@
 
 import { inApp } from "./app.js";
 import { figureName } from "./figures.js";
-import { esc, fmtClock, fmtDay, fmtInt, fmtPct, fmtSpan, fmtSpeed, fmtTokens } from "./format.js";
-import { getLang, t } from "./i18n.js";
+import { esc, fmtClock, fmtDay, fmtInt, fmtPct, fmtRate, fmtSpan, fmtSpeed, fmtTokens } from "./format.js";
+import { getLang, LANGS, listed, t } from "./i18n.js";
 import { cells } from "./board.js";
 import { machineNames, money, row } from "./parts.js";
 import { prefs } from "./prefs.js";
@@ -32,9 +32,9 @@ function modelSheet(ctx, id) {
   return {
     title: m.label,
     html: list(["fig.tokens", fmtTokens(m.tokens)], ["fig.cost", money(ctx, m)], ["fig.hit", m.hit_rate && fmtPct(m.hit_rate, 1)],
-      ["fig.speed", fmtSpeed(m.decode_tps || m.tps)], ["fig.first", fmtSpan(m.avg_ttft_ms)], ["tool", m.agents.join(getLang() === "en" ? ", " : "、")],
+      ["fig.speed", fmtSpeed(m.decode_tps || m.tps)], ["fig.first", fmtSpan(m.avg_ttft_ms)], ["tool", listed(m.agents)],
       ["d.sessions", fmtInt(m.sessions)], ["d.calls", fmtInt(m.calls)])
-      + (rates ? `<h3>${esc(t("price"))}</h3>` + list(...RATES.map(([name, word]) => [word, rates[name] ? "$" + rates[name] : t("cost.free")])) : "")
+      + (rates ? `<h3>${esc(t("price"))}</h3>` + list(...RATES.map(([name, word]) => [word, rates[name] ? fmtRate(rates[name]) : t("cost.free")])) : "")
       + form + actions(["modelNames", id, "act.names"], ["modelCalls", id, "act.calls"]),
   };
 }
@@ -45,7 +45,7 @@ function nameSheet(ctx, val) {
   const [x, seen] = [ctx.names?.names, ctx.names?.seen].map((all) => all?.find((n) => nameKey(n) === val));
   if (!seen) return null;
   const tag = tagOf(ctx.names, seen);
-  const and = (words) => words?.join(getLang() === "en" ? ", " : "、");
+  const and = (words) => words && listed(words);
   const efforts = x?.efforts.some((e) => e.effort) ? `<h3>${esc(t("effort"))}</h3><div class="efforts"><div class="head"><span></span>${EFFORT_FIGURES.map((id) => `<span>${esc(figureName(id))}</span>`).join("")}</div>
     <ul class="rows">${x.efforts.map((e) => row({ key: e.effort || "-", title: e.effort || t("effort.none"), cells: cells(ctx, EFFORT_FIGURES, e) })).join("")}</ul></div>` : "";
   return {
@@ -67,7 +67,7 @@ function sessionSheet(ctx, val) {
     title: x.label || x.agent,
     html: list(["fig.tokens", fmtTokens(x.tokens)], ["fig.cost", money(ctx, x, x.models)], ...breakdown(x), ["fig.hit", fmtPct(x.hit_rate, 1)],
       ["d.time", x.id && fmtClock(x.first)], ["d.span", x.duration_ms > 60000 && fmtSpan(x.duration_ms)], ["d.calls", fmtInt(x.calls)],
-      ["machine", machineNames({ ...ctx, s: {} }, x.devices)], ["tool", x.agent], ["d.model", x.models.join(getLang() === "en" ? ", " : "、")],
+      ["machine", machineNames({ ...ctx, s: {} }, x.devices)], ["tool", x.agent], ["d.model", listed(x.models)],
       ["d.project", x.project_path || projectName(x.project_raw, x.project)])
       + (x.id ? actions(["sessionCalls", val, "act.calls"]) : ""),
   };
@@ -99,7 +99,7 @@ function choices(name, word) {
 
 function settingsSheet(ctx) {
   const { config } = ctx;
-  const en = getLang() === "en";
+  const zone = (z) => (z.id === "system" ? t("tz.system") : getLang() === "zh" ? z.label : z.label_en);
   const known = new Set((config?.zones || []).map((z) => z.id));
   const option = (id, label) => `<option value="${esc(id)}"${id === config.timezone ? " selected" : ""}>${esc(label)}</option>`;
   const grouped = (value) => `<button type="button" role="radio" aria-checked="${prefs.grouped === value}" tabindex="${prefs.grouped === value ? 0 : -1}" data-act="grouped" data-val="${value ? 1 : ""}">${esc(t(value ? "shown.grouped" : "shown.flat"))}</button>`;
@@ -108,9 +108,9 @@ function settingsSheet(ctx) {
     html: choices("figures", figureName) + choices("parts", (id) => t("part." + id))
       + `<h3>${esc(t("shown.order"))}</h3><div class="switch" role="radiogroup" aria-label="${esc(t("shown.order"))}" style="--n:2;--at:${prefs.grouped ? 0 : 1}"><i class="thumb"></i>${grouped(true)}${grouped(false)}</div>
       <div class="fields">
-      <label><span>${esc(t("lang"))}</span><select class="pick" data-change="lang"><option value="zh"${en ? "" : " selected"}>中文</option><option value="en"${en ? " selected" : ""}>English</option></select></label>
+      <label><span>${esc(t("lang"))}</span><select class="pick" data-change="lang">${Object.entries(LANGS).map(([id, { name }]) => `<option value="${id}" lang="${id}"${id === getLang() ? " selected" : ""}>${name}</option>`).join("")}</select></label>
       ${config ? `<label><span>${esc(t("tz"))}</span><select class="pick" data-change="tz">
-        ${config.zones.map((z) => option(z.id, en ? z.label_en : z.label)).join("")}
+        ${config.zones.map((z) => option(z.id, zone(z))).join("")}
         <optgroup label="${esc(t("tz.more"))}">${known.has(config.timezone) || config.all_zones.includes(config.timezone) ? "" : option(config.timezone, config.timezone)}${config.all_zones.filter((z) => !known.has(z)).map((z) => option(z, z.replaceAll("_", " "))).join("")}</optgroup>
       </select></label>` : ""}
       <p class="error" role="alert">${esc(ctx.ui.formError)}</p>

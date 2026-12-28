@@ -42,18 +42,38 @@ export function patch(host, html) {
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-/** Draw, and let every keyed row that ends up elsewhere slide there. `fresh`: another page, nothing in it has moved. */
+/* What can move: cards, what stands in them, and rows. Each by itself, on top of how the one around it moves. */
+const MOVES = ".card[data-key], .card > [data-key], li[data-key]:not(.dragged)";
+const nameOf = (x) => [x.closest(".card")?.dataset.key, x.nodeName, x.dataset.key].join();
+
+/** A card gets taller or lower only to the eye: a taller one is cut off at first, a lower one has more of itself under it. */
+function resize(card, by, timing) {
+  const { borderRadius, backgroundColor } = getComputedStyle(card);
+  if (by < -1) card.animate([{ clipPath: `inset(0 0 ${-by}px 0 round ${borderRadius})` }, { clipPath: `inset(0 round ${borderRadius})` }], timing);
+  if (by > 1 && by < card.offsetHeight) card.animate([{ boxShadow: `0 ${by}px 0 ${backgroundColor}` }, { boxShadow: `0 0 0 ${backgroundColor}` }], timing);
+}
+
+/** Draw, and let everything that ends up elsewhere slide there. `fresh`: another page, nothing in it has moved. */
 export function glide(host, draw, fresh = false) {
-  const rows = () => [...host.querySelectorAll("li[data-key]:not(.dragged)")];
+  const all = () => [...host.querySelectorAll(MOVES)];
   const style = getComputedStyle(document.documentElement);
-  const was = new Map(fresh || still.matches ? [] : rows().map((x) => [x.dataset.key, x.getBoundingClientRect().top]));
+  const was = new Map(fresh || still.matches ? [] : all().map((x) => [nameOf(x), x.getBoundingClientRect()]));
   draw();
   if (!was.size) return;
   const duration = parseFloat(style.getPropertyValue("--motion-spring-standard-ms")) * (parseFloat(style.getPropertyValue("--motion-scale")) || 1);
-  const easing = style.getPropertyValue("--motion-spring-standard-easing").trim();
-  for (const x of rows()) {
-    const by = was.get(x.dataset.key) - x.getBoundingClientRect().top;
-    if (Math.abs(by) > 1 && Math.abs(by) < innerHeight) x.animate([{ transform: `translateY(${by}px)` }, { transform: "none" }], { duration, easing: CSS.supports("transition-timing-function", easing) ? easing : "ease-out" });
-    else if (!was.has(x.dataset.key)) x.animate([{ opacity: 0 }, { opacity: 1 }], { duration: duration / 2 });
+  const spring = style.getPropertyValue("--motion-spring-standard-easing").trim();
+  const easing = CSS.supports("transition-timing-function", spring) ? spring : "ease-out";
+  const moved = new Map(all().map((x) => {
+    const old = was.get(nameOf(x));
+    if (!old) return [x, null];
+    const { top, height } = x.getBoundingClientRect();
+    if (x.matches(".card")) resize(x, old.height - height, { duration, easing });
+    return [x, Math.abs(old.top - top) > innerHeight ? 0 : old.top - top];
+  }));
+  for (const [x, by] of moved) {
+    const around = moved.get(x.parentElement?.closest(MOVES));
+    if (by === null) {
+      if (around !== null) x.animate([{ opacity: 0 }, { opacity: 0, offset: 0.35 }, { opacity: 1 }], { duration: duration * 0.7 }); // once there is room
+    } else if (Math.abs(by - (around || 0)) > 1) x.animate([{ transform: `translateY(${by - (around || 0)}px)` }, { transform: "none" }], { duration, easing });
   }
 }

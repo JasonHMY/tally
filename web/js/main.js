@@ -5,8 +5,9 @@ import { fetchCalls, fetchConfig, fetchNames, fetchOverview, saveModelPrice, sav
 import { press, showBrand } from "./brand.js";
 import { fold } from "./buckets.js";
 import { glide, patch } from "./dom.js";
+import { flow } from "./flow.js";
 import { esc, fmtClock, setZone, today } from "./format.js";
-import { getLang, setLang, startIn, t } from "./i18n.js";
+import { followLang, getLang, setLang, startIn, t } from "./i18n.js";
 import { isSilent, machineName, machinesOf, syncText } from "./parts.js";
 import { forget, keep, prefs } from "./prefs.js";
 import { sheetContent } from "./sheets.js";
@@ -116,7 +117,7 @@ async function load() {
     jobs.push(fetchCalls(query, mine.signal).then((data) => { latestCalls = { key: keyOf(query), data }; }));
   }
   if (state.view === "names") jobs.push(fetchNames(params, mine.signal).then((data) => { latestNames = { key: keyOf(params), data }; }));
-  if (!config) jobs.push(fetchConfig().then((data) => { config = data; startIn(data.lang); setZone(data.timezone, data.offset); }));
+  if (!config) jobs.push(fetchConfig().then(async (data) => { await startIn(data.lang); config = data; setZone(data.timezone, data.offset); }));
   try {
     await Promise.all(jobs);
     failure = null;
@@ -215,7 +216,7 @@ let drawn = "";
 
 function render() {
   const ctx = context();
-  document.documentElement.lang = getLang() === "en" ? "en" : "zh-CN";
+  document.documentElement.lang = getLang();
   tell(getLang());
   document.title = state.view === "overview" ? "Tally" : `${t("view." + state.view)} – Tally`;
   $("title").textContent = t("view." + state.view);
@@ -236,6 +237,7 @@ function render() {
   const waiting = !failure && (!ctx.exact || (state.view === "calls" && !ctx.callsExact) || (state.view === "names" && !ctx.namesExact));
   view.setAttribute("aria-busy", waiting);
   glide(view, () => patch(view, ctx.d ? VIEWS[state.view](ctx) : failure ? "" : ctx.skeleton), drawn !== state.view);
+  flow(view);
   drawn = state.view;
   renderSheet(ctx);
 }
@@ -354,7 +356,7 @@ const CHANGES = {
     render();
   },
   sort: (val) => go({ sort: val }),
-  lang: (val) => { setLang(val); render(); },
+  lang: async (val) => { await setLang(val).catch(() => { ui.formError = t("down"); }); render(); },
   tz: (val) => save(() => saveTimezone(val)),
   from: (val) => DATE.test(val) && go({ from: val, to: val > state.to ? val : state.to }),
   to: (val) => DATE.test(val) && go({ to: val, from: val < state.from ? val : state.from }),
@@ -496,7 +498,9 @@ document.addEventListener("keydown", (event) => {
 
 addEventListener("popstate", () => { state = readAddress(); ui.shown = {}; closeSheet(); render(); load(); });
 addEventListener("online", load);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+const follow = async () => { if (await followLang()) render(); };
+addEventListener("storage", follow);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { follow(); load(); } });
 
 let width = 0;
 new ResizeObserver(([{ contentRect }]) => {

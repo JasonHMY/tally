@@ -1,16 +1,21 @@
 /* Tally: the pieces the views share. */
 
-import { esc, fmtCost, fmtPct, fmtSince, tokenParts } from "./format.js";
-import { getLang, t } from "./i18n.js";
+import { esc, fmtCost, fmtInt, fmtPct, fmtSince, tokenParts } from "./format.js";
+import { getLang, listed, t } from "./i18n.js";
 
-export const machineName = (row) => (getLang() === "en" && row.label_en) || row.label;
+/** Its own name is in Chinese or in English. */
+export function machineName(row) {
+  if (row.state === "account") return t("machine.account");
+  if (!row.id) return t("machine.this");
+  return (!getLang().startsWith("zh") && row.label_en) || row.label;
+}
 export const machinesOf = (data) => (data?.by_device || []).filter((row) => row.state !== "account");
 
 /** Names of machine ids, for a session or a call. Nothing in single-machine mode or once one machine is picked. */
 export function machineNames(ctx, ids) {
   if (ctx.s.device) return "";
   const rows = ctx.d?.by_device || [];
-  return ids.map((id) => rows.find((row) => row.id === id)).filter((row) => row && row.state !== "account").map(machineName).join(getLang() === "en" ? ", " : "、");
+  return listed(ids.map((id) => rows.find((row) => row.id === id)).filter((row) => row && row.state !== "account").map(machineName));
 }
 
 export function syncText(row) {
@@ -84,7 +89,7 @@ export function paged(ctx, id, rows, first, step = first) {
 }
 
 export const moreButton = (id, next, n, left) =>
-  `<button type="button" class="more" data-act="more" data-val="${id}:${next}">${esc(t(left > n ? "more" : "more.last", { n, left: left.toLocaleString("en-US") }))}</button>`;
+  `<button type="button" class="more" data-act="more" data-val="${id}:${next}">${esc(t(left > n ? "more" : "more.last", { n, left: fmtInt(left) }))}</button>`;
 
 export function empty(ctx, searching = false) {
   const { s } = ctx;

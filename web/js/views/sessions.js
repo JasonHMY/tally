@@ -1,7 +1,7 @@
 /* Tally: which conversations, and which projects, used the most. */
 
-import { esc, fmtClock, fmtDay } from "../format.js";
-import { t } from "../i18n.js";
+import { esc, fmtClock, fmtDay, fmtInt } from "../format.js";
+import { listed, t } from "../i18n.js";
 import { card, empty, facts, machineNames, money, num, paged, row, share, usage } from "../parts.js";
 
 export const projectName = (id, label) => (id === "-" ? t("project.none") : label);
@@ -33,7 +33,7 @@ export function renderSessions(ctx) {
   if (s.tab === "projects") {
     const models = (p) => [...new Set(d.by_agent.filter((a) => p.agents.includes(a.id)).flatMap((a) => a.models))];
     const list = paged(ctx, "projects", sorted(d.by_project).filter((p) => has(projectName(p.id, p.label), p.project_path)).map((p) => row({
-      act: "project", val: p.id, title: projectName(p.id, p.label), sub: facts([p.agents.slice(0, 3).join(", ")]),
+      act: "project", val: p.id, title: projectName(p.id, p.label), sub: facts([listed(p.agents.slice(0, 3))]),
       cells: cells(p, models(p), share(p.tokens, d.totals.tokens)),
     })), 20);
     return list.rows.length || !q ? card({ id: "projects", cls: "titles", title: tabs(ctx), heads, ...list }) : empty(ctx, true);
@@ -43,7 +43,7 @@ export function renderSessions(ctx) {
     sub: facts([x.project_raw === "-" ? "" : x.project, s.agent || !x.label ? "" : x.agent], machineNames(ctx, x.devices)),
     cells: cells(x, x.models, (x.id ? fmtClock : fmtDay)(x.last)),
   })), 20);
-  const capped = d.sessions_truncated && list.after === "" ? `<p class="note">${esc(t("sessions.capped", { n: d.by_session.length.toLocaleString("en-US") }))}</p>` : "";
+  const capped = d.sessions_truncated && list.after === "" ? `<p class="note">${esc(t("sessions.capped", { n: fmtInt(d.by_session.length) }))}</p>` : "";
   if (!list.rows.length) return empty(ctx, true);
   return card({ id: "sessions", cls: "titles", title: tabs(ctx), heads, rows: list.rows, after: list.after + capped });
 }

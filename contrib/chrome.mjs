@@ -40,7 +40,7 @@ export async function startChrome() {
       close: () => send("Target.disposeBrowserContext", { browserContextId }),
     };
   }
-  return { open, stop: () => send("Browser.close") };
+  return { open, stop: async () => { await send("Browser.close"); chrome.stderr.destroy(); } }; // a helper of Chrome can hold on to it for minutes
 }
 
 /* One piece of the real page, large, on a quiet ground in the colour of the icon. Light comes from the top left. */

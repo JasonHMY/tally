@@ -18,6 +18,8 @@ xcrun actool contrib/icon/Tally.icon --compile "$inside" --app-icon Tally --plat
 
 cp -R tally web server.py config.json prices.json subscriptions.json LICENSE NOTICE "$inside/tally/"
 cp mac/python-licenses.txt "$inside/"
+cp -R mac/words/*.lproj "$inside/"
+mkdir -p "$inside/en.lproj" # the words in the source are English
 
 UV_PYTHON_INSTALL_DIR="$out/python" uv python install -q --no-bin --no-config 3.14
 cp -R "$out"/python/cpython-3.14.*/ "$inside/python"

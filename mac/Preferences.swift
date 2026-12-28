@@ -23,13 +23,22 @@ enum Preferences {
     }
 
     /// The page says which language it is in, so that the two never differ. Before that, the system decides.
-    static var english: Bool {
-        get { store.object(forKey: "english") as? Bool ?? !(Locale.preferredLanguages.first ?? "").hasPrefix("zh") }
-        set { store.set(newValue, forKey: "english") }
+    static var language: String {
+        get { store.string(forKey: "language") ?? Bundle.main.preferredLocalizations.first ?? "en" }
+        set { store.set(newValue, forKey: "language") }
+    }
+
+    /// Numbers are written as in the region of this Mac, where it goes with the language.
+    static var locale: Locale {
+        Locale(identifier: Locale.preferredLanguages.first { $0 == language || $0.hasPrefix(language + "-") } ?? language)
     }
 }
 
-func t(_ chinese: String, _ english: String) -> String { Preferences.english ? english : chinese }
+/// In English here, in the others in `words`.
+func t(_ english: String) -> String {
+    Bundle.main.path(forResource: Preferences.language, ofType: "lproj").flatMap(Bundle.init)?
+        .localizedString(forKey: english, value: english, table: nil) ?? english
+}
 
 /// "tally.example" and "https://tally.example/#view=calls" are both the page at https://tally.example. Without https
 /// only this Mac is asked.

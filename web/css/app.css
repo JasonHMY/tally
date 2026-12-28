@@ -11,6 +11,13 @@
   --glass: color-mix(in srgb, var(--color-surface) 58%, transparent);
 }
 
+/* Han characters have other shapes in these languages, so the system picks the font for them. */
+:root:is(:lang(zh-Hant), :lang(ja), :lang(ko)) {
+  --font-family-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --font-family-figure: ui-rounded, "SF Pro Rounded", -apple-system, system-ui, sans-serif;
+}
+:root:lang(ko) { word-break: keep-all; }
+
 html { -webkit-text-size-adjust: 100%; background: var(--color-bg-bottom); }
 
 body {
@@ -382,6 +389,7 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 .app-panel .gear svg { width: 18px; height: 18px; }
 /* The app puts the five strokes at the left end of this row. */
 .app-panel #nav { position: static; grid-area: 1 / 1 / 2 / 3; display: flex; gap: var(--space-16); padding: 0 0 0 46px; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.app-panel:is(:lang(es), :lang(de), :lang(pt)) #nav { gap: 10px; }
 .app-panel #nav button { min-height: var(--hit); border-radius: var(--radius-xs); font: var(--typography-subhead-font); white-space: nowrap; }
 .app-panel #nav svg { display: none; }
 .app-panel #nav [aria-current] { color: var(--color-text); }

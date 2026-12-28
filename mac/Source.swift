@@ -72,7 +72,7 @@ import AppKit
         (server, hold) = (nil, nil)
         // One that ran well for a while is started again. One that fails at once would only fail again.
         if case .ready = state, Date.now.timeIntervalSince(since) > 60 { start() } else {
-            state = .failed(t("读取这台 Mac 的记录时出错了。", "Reading this Mac’s logs failed."))
+            state = .failed(t("Reading this Mac’s logs failed."))
         }
     }
 

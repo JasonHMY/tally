@@ -5,7 +5,7 @@
 <p align="center">你的 AI 编程工具用了多少：用量、按 API 价折算的金额、速度，还有真正回答你的是哪个型号。<br />
 全在你自己的电脑上算，读的是本来就有的日志。</p>
 
-<p align="center"><a href="./README.md">English</a> · Mac 应用、网页，或几台电脑合成一页 · 不用注册，不装别的东西</p>
+<p align="center"><a href="./README.md">English</a> · 几台电脑合成一页 · Mac 应用和网页 · 十种语言 · 不用注册，不装别的东西</p>
 
 ![总览：一周里每天、每个模型的金额（虚构数据）](./docs/screenshots/overview-zh.webp)
 
@@ -27,6 +27,20 @@ uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally --demo
 
 第一次打开要把日志读一遍，可能要几分钟；以后只读新增的部分。
 
+## 几台电脑合成一页
+
+<p align="center"><img src="./docs/screenshots/film-zh.webp" width="480" alt="三台电脑各自的金额合成菜单栏上的一个总数；面板里可以一起看，也可以只看一台（虚构数据）" /></p>
+
+笔记本、台式机、服务器各有各的日志，谁也不知道别的电脑用了多少。Tally 把它们算成一个数。
+
+- 每台电脑上有个小程序，每十分钟把数字送到你自己的服务器。
+- 页面可以合起来看，也可以只看一台。
+- 同一次调用两台电脑都有记录，也只算一次。
+- 哪台电脑太久没有消息，页面会说出来，免得把缺了一台当成今天花得少。
+- 这个页面只有在你自己的 [Tailscale](https://tailscale.com) 网络里才打得开。
+
+[安装步骤](./docs/hub.md)（英文）。只有一台电脑就不用装这些。
+
 ## 能看到什么
 
 - **总览**：金额、用量、速度、首次响应时间，按小时或按天，分到每家公司、每个模型。
@@ -44,19 +58,19 @@ uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally --demo
 
 ### 菜单栏
 
-<p align="center"><img src="./docs/screenshots/film-zh.webp" width="420" alt="点一下菜单栏打开面板：今天、最近 7 天、具体型号（虚构数据）" /></p>
+![菜单栏上是今天的金额，点开是面板（虚构数据）](./docs/screenshots/share-mac-zh.webp)
 
 应用里是同一个页面。它可以自己读这台 Mac 的日志，也可以打开另一台机器上的页面。见 [mac/](./mac/README.md)（英文）。
-
-## 几台电脑合成一页
-
-每台电脑上有个小程序，每十分钟把数字送到你自己的服务器。页面可以合起来看，也可以只看一台；同一次调用两台电脑都有记录，也只算一次。这个页面只有在你自己的 [Tailscale](https://tailscale.com) 网络里才打得开。[安装步骤](./docs/hub.md)（英文）。
 
 ## 隐私
 
 - 日志只读，不改。
 - 只在一台电脑上用时，什么都不会送出去：页面只在 `127.0.0.1`，也不从网上加载任何东西。
 - 用了服务器汇总时，送出去的是时间、编号、工具名和模型名、数字、对话标题（有的工具拿一句摘要当标题）和项目文件夹，不送对话内容。[具体格式](./docs/protocol.md)（英文）。
+
+## 语言
+
+简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil)、Русский，网页和 Mac 应用都有，数字和日期也按各自的习惯写。打开时跟着浏览器的语言走。[改一句或添一种](./CONTRIBUTING.md#languages)（英文）。
 
 ## 价格
 

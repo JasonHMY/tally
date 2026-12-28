@@ -5,7 +5,7 @@
 <p align="center">What your AI coding tools use: tokens, cost at API prices, speed, and the exact model that answered.<br />
 Counted on your own machine, from the logs that are already there.</p>
 
-<p align="center"><a href="./README.zh-CN.md">中文</a> · Mac app, web page, or one page for all your machines · No account, no dependencies</p>
+<p align="center"><a href="./README.zh-CN.md">中文</a> · All your machines on one page · Mac app and web · Ten languages · No account, no dependencies</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-dark.webp" />
@@ -30,6 +30,20 @@ Or without uv: clone the repository and run `./run.sh`. It needs Python 3.10 or 
 
 The first start reads all logs once, which can take a few minutes. After that only new lines are read.
 
+## Several machines, one page
+
+<p align="center"><img src="./docs/screenshots/film.webp" width="480" alt="Three machines and their counts become one total in the menu bar; the panel shows all of them together, then only one (made-up data)" /></p>
+
+A laptop, a desktop, a server: each has its own logs, and none knows what the others used. With Tally they make one count.
+
+- A small collector on each machine sends its numbers every ten minutes to a hub on a server of yours.
+- The page shows all machines together or one at a time.
+- A call that two machines have in their logs is counted once.
+- A machine that has been silent for too long is named, so a missing one is not taken for a cheap day.
+- The hub is only reachable in your own [Tailscale](https://tailscale.com) network.
+
+[How to set it up](./docs/hub.md). One machine needs none of this.
+
 ## What it shows
 
 - **Overview**: cost, tokens, speed and time to the first token, by hour or day, for each company and model.
@@ -47,19 +61,19 @@ It can only show what a tool writes into its log. A provider that changes a mode
 
 ### In the menu bar
 
-<p align="center"><img src="./docs/screenshots/film.webp" width="420" alt="A press on the menu bar opens the panel: today, the last seven days, the exact models (made-up data)" /></p>
+![Today's figure in the menu bar and the panel under it (made-up data)](./docs/screenshots/share-mac.webp)
 
 The app shows the same page, reads the logs itself, or opens the page of another machine. See [mac/](./mac/README.md).
-
-## Several machines, one page
-
-A small collector on each machine sends its counts every ten minutes to a hub on a server of yours. The page then shows all of them together or one at a time, and counts a call once even if two machines have its log. The hub is only reachable in your own [Tailscale](https://tailscale.com) network. [How to set it up](./docs/hub.md).
 
 ## Privacy
 
 - The logs are only read, never changed.
 - On one machine nothing leaves it: the page is served on `127.0.0.1` and loads nothing from the internet.
 - With a hub, a machine sends times, IDs, tool and model names, numbers, conversation titles (some tools write a one-line summary as the title) and project folders, never the conversation itself. [The exact format](./docs/protocol.md).
+
+## Languages
+
+English, 简体中文, 繁體中文, 日本語, 한국어, Español, Français, Deutsch, Português (Brasil) and Русский, in the page and in the Mac app, with numbers and dates as each of them writes them. The page starts in the language of your browser. [Correcting or adding one](./CONTRIBUTING.md#languages).
 
 ## Prices
 

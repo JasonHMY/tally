@@ -72,7 +72,7 @@ final class PageController: NSViewController, WKNavigationDelegate, WKUIDelegate
         switch source.state {
         case .starting:
             leave()
-            say(t("正在读取这台 Mac 上的记录。第一次要几分钟。", "Reading the logs on this Mac. The first time takes a few minutes."), busy: true)
+            say(t("Reading the logs on this Mac. The first time takes a few minutes."), busy: true)
         case .ready(let address):
             if page != address { load(address) }
         case .failed(let why):
@@ -105,7 +105,7 @@ final class PageController: NSViewController, WKNavigationDelegate, WKUIDelegate
         word.isHidden = text.isEmpty
         busy ? spinner.startAnimation(nil) : spinner.stopAnimation(nil)
         spinner.isHidden = !busy
-        (again.title, settings.title) = (t("重试", "Try Again"), t("设置…", "Settings…"))
+        (again.title, settings.title) = (t("Try Again"), t("Settings…"))
         (again.isHidden, settings.isHidden) = (busy, busy)
     }
 
@@ -136,7 +136,7 @@ final class PageController: NSViewController, WKNavigationDelegate, WKUIDelegate
     func webView(_ web: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard navigation === loading, let host = page?.host() else { return }
         leave()
-        say(t("打不开 \(host)。", "Cannot open \(host).") + "\n" + error.localizedDescription)
+        say(String(format: t("Cannot open %@."), host) + "\n" + error.localizedDescription)
     }
 
     func webViewWebContentProcessDidTerminate(_ web: WKWebView) { loading = web.reload() }

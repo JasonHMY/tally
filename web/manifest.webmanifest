@@ -1,7 +1,6 @@
 {
   "name": "Tally",
   "short_name": "Tally",
-  "lang": "zh-CN",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

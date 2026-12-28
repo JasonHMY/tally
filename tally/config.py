@@ -48,7 +48,7 @@ USER_SUBSCRIPTIONS_PATH = DATA / "subscriptions.local.json"
 HUB = {
     "origin": "",  # the address the hub's page is opened at, https://…
     "timezone": "UTC",
-    "lang": "",  # what the page starts in: "zh", "en", or the browser's own
+    "lang": "",  # what the page starts in, one of LANGS in web/js/i18n.js, or the browser's own
     # `stale_hours`: how long a machine may be silent before the page says so
     "devices": [
         {"id": "laptop", "label": "笔记本", "label_en": "Laptop", "stale_hours": 48},

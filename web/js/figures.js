@@ -1,8 +1,8 @@
 /* Tally: the figures a model, a company or a stretch of time can be measured by. Everything is kept as sums until it is
    shown, so models add up to a company and hours to a day. */
 
-import { fmtCost, fmtInt, tokenParts } from "./format.js";
-import { getLang, t } from "./i18n.js";
+import { fmtCost, fmtInt, fmtPct, group, join, tokenParts } from "./format.js";
+import { t } from "./i18n.js";
 
 const zero = () => ({ cost: 0, tokens: 0, unpriced: 0, calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, times: [0, 0, 0, 0, 0, 0] });
 const PARTS = ["calls", "input", "cache_read", "cache_write", "output", "unpriced"];
@@ -40,9 +40,9 @@ export const FIGURES = {
   cost: { of: (x) => x.cost || (x.unpriced ? null : 0), show: (n) => [fmtCost(n), ""] },
   tokens: tokens("tokens"),
   speed: { line: true, of: (x) => (ratio(x.times[OUT] * 1000, x.times[OUT_MS]) ?? ratio(x.times[ALL_OUT] * 1000, x.times[ALL_MS])) || null, show: (n) => [fmtInt(n), t("unit.speed")] },
-  first: { line: true, least: true, of: (x) => ratio(x.times[WAIT_MS], x.times[WAITS]), show: (n) => [(n / 1000).toFixed(1), t("unit.sec")] },
+  first: { line: true, least: true, of: (x) => ratio(x.times[WAIT_MS], x.times[WAITS]), show: (n) => [group(n / 1000, 1, 1), t("span.s")] },
   calls: { of: (x) => x.calls, show: (n) => [fmtInt(n), ""] },
-  hit: { line: true, of: (x) => ratio(x.cache_read, prompt(x)), show: (n) => [(n * 100).toFixed(1), "%"] },
+  hit: { line: true, of: (x) => ratio(x.cache_read, prompt(x)), show: (n) => [fmtPct(n, 1).replace(/\s?%/, ""), "%"] },
   output: tokens("output"),
   read: tokens("cache_read"),
   write: tokens("cache_write"),
@@ -69,8 +69,8 @@ export function order(id, flipped) {
 
 export const figureName = (id) => t("fig." + id);
 
+/** On the cache page every figure is about the cache, so that is left out of their names. */
+export const shortName = (id, view) => t((view === "cache" ? "head." : "fig.") + id);
+
 /** As one text, for a scale or a hint. */
-export function figureText(id, n) {
-  const [text, unit] = FIGURES[id].show(n);
-  return text + (unit && unit.length > 0 && !/^[%/]/.test(unit) && getLang() !== "en" ? "\u00a0" : "") + unit;
-}
+export const figureText = (id, n) => (id === "hit" ? fmtPct(n, 1) : join(...FIGURES[id].show(n)));

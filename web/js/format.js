@@ -1,48 +1,56 @@
-/* Tally: numbers, money, time. A number and its unit are joined by a no-break space. */
+/* Tally: numbers, money, time, each as the language and the region write them. */
 
-import { getLang, t } from "./i18n.js";
+import { getLang, getLocale, LANGS, t } from "./i18n.js";
 
 const NB = "\u00a0";
-const group = (n, digits = 0, least = 0) => n.toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: least });
+/** least: decimals shown even when they are 0. */
+export const group = (n, digits = 0, least = 0, more) => n.toLocaleString(getLocale(), { maximumFractionDigits: digits, minimumFractionDigits: least, ...more });
+
+/** A number and its unit, which never part: 1.2 亿, 1,3 s. No room in 1.2B, 40/s and 1.2억, and in English nowhere. */
+export const join = (n, unit) => n + (unit && !/^[%/KMB]/.test(unit) && !["en", "ja", "ko"].includes(getLang()) ? NB : "") + unit;
 
 export const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-/** Tokens as [number, unit]: 1.2 亿, 3,450 万 in Chinese; 120M, 1.2B in English. */
+/** Tokens as [number, unit]: 1.2 亿, 3,450 万 in Chinese; 120M, 1.2B in English. East Asia counts in 10,000s. */
 export function tokenParts(value) {
   const n = Number(value) || 0;
-  const steps = getLang() === "en" ? [[1e9, "B"], [1e6, "M"], [1e3, "K"]] : [[1e8, "亿"], [1e4, "万"]];
+  const { units } = LANGS[getLang()];
+  const steps = units ? [[1e8, units[0]], [1e4, units[1]]] : [[1e9, "B"], [1e6, "M"], [1e3, "K"]];
   for (const [i, [size, unit]] of steps.entries()) {
     // 99,999,999 rounds to 1 亿, not to 10,000 万.
     const limit = i ? steps[i - 1][0] / size : Infinity;
     const scaled = n / size;
-    const digits = scaled < (unit === "亿" ? 1000 : 100) ? 1 : 0;
+    const digits = Number(scaled.toFixed(1)) < (size === 1e8 ? 1000 : 100) ? 1 : 0;
     const rounded = Number(scaled.toFixed(digits));
     if (scaled < 1) continue;
-    return rounded < limit ? [group(rounded, digits, digits), unit] : ["1.0", steps[i - 1][1]];
+    return rounded < limit ? [group(rounded, digits, digits), unit] : [group(1, 1, 1), steps[i - 1][1]];
   }
   return [group(Math.round(n)), ""];
 }
 
-export function fmtTokens(value) {
-  const [n, unit] = tokenParts(value);
-  return getLang() === "en" || !unit ? n + unit : n + NB + unit;
-}
+export const fmtTokens = (value) => join(...tokenParts(value));
 
 export const fmtInt = (n) => group(Math.round(Number(n) || 0));
 
+const dollars = (n, digits, least) => group(n, digits, least, { style: "currency", currency: "USD", currencyDisplay: "narrowSymbol" });
+const percent = (ratio, digits) => group(ratio, digits, digits, { style: "percent" });
+
 export function fmtCost(value) {
   const n = Number(value) || 0;
-  if (n > 0 && n < 0.01) return "<$0.01";
-  return "$" + (n >= 100 ? group(n) : n.toFixed(2));
+  if (n > 0 && n < 0.01) return "<" + dollars(0.01, 2, 2);
+  return n >= 100 ? dollars(n, 0, 0) : dollars(n, 2, 2);
 }
 
-export function fmtPct(ratio, digits = 0) {
-  const pct = (Number(ratio) || 0) * 100;
-  const low = 1 / 10 ** digits;
-  if (pct > 0 && pct < low) return `<${low}%`;
+/** What a million tokens cost. */
+export const fmtRate = (n) => dollars(n, 6, 0);
+
+export function fmtPct(value, digits = 0) {
+  const ratio = Number(value) || 0;
+  const least = 1 / 10 ** (digits + 2);
+  if (ratio > 0 && ratio < least) return "<" + percent(least, digits);
   // Never 100% when something is missing from it.
-  if (pct < 100 && Number(pct.toFixed(digits)) === 100) return `>${group(100 - low, digits)}%`;
-  return pct.toFixed(digits) + "%";
+  if (ratio < 1 && Number((ratio * 100).toFixed(digits)) === 100) return ">" + percent(1 - least, digits);
+  return percent(ratio, digits);
 }
 
 export const fmtSpeed = (tps) => (tps ? t("d.speedValue", { n: group(tps) }).replace(" ", NB) : "");
@@ -50,14 +58,13 @@ export const fmtSpeed = (tps) => (tps ? t("d.speedValue", { n: group(tps) }).rep
 /** A length of time, for calls and sessions. */
 export function fmtSpan(ms) {
   if (!ms || ms < 0) return "";
-  const zh = getLang() !== "en";
-  const unit = (n, cn, en) => `${group(n, n < 10 ? 1 : 0)}${zh ? NB + cn : en}`;
+  const span = (n, unit) => join(group(n, n < 10 ? 1 : 0), t("span." + unit));
   const sec = ms / 1000;
-  if (sec < 1) return unit(Math.round(ms), "毫秒", "ms");
-  if (sec < 60) return unit(sec, "秒", "s");
-  if (sec < 3600) return unit(Math.round(sec / 60), "分钟", "min");
-  if (sec < 172800) return unit(sec / 3600, "小时", "h");
-  return unit(sec / 86400, "天", "d");
+  if (sec < 1) return span(Math.round(ms), "ms");
+  if (sec < 60) return span(sec, "s");
+  if (sec < 3600) return span(Math.round(sec / 60), "min");
+  if (sec < 172800) return span(sec / 3600, "h");
+  return span(sec / 86400, "d");
 }
 
 /** How long since a machine was heard from, without 前/ago. */
@@ -92,31 +99,28 @@ function clock(ms) {
 
 export const today = () => clock(Date.now()).day;
 
-function shortDay(day) {
-  const [y, m, d] = day.split("-").map(Number);
-  const md = getLang() === "en" ? `${m}/${d}` : `${m}月${d}日`;
-  return day.slice(0, 4) === today().slice(0, 4) ? md : getLang() === "en" ? `${md}/${y}` : `${y}年${md}`;
+/* 12/27, 27.12., 12月27日 */
+function dateText(day, more) {
+  const write = { month: LANGS[getLang()].units ? "long" : "numeric", day: "numeric", ...(day.slice(0, 4) === today().slice(0, 4) ? {} : { year: "numeric" }), ...more };
+  return new Intl.DateTimeFormat(getLocale(), { timeZone: "UTC", ...write }).format(new Date(day + "T00:00Z")).replaceAll(" ", NB);
 }
 
 /** Only the day, for a record that is a whole day's total. */
-export const fmtDay = (ms) => (ms ? shortDay(clock(ms).day) : "");
+export const fmtDay = (ms) => (ms ? dateText(clock(ms).day) : "");
 
 /** 14:20 today, 12月27日 14:20 before. */
 export function fmtClock(ms) {
   if (!ms) return "";
   const { day, time } = clock(ms);
-  return day === today() ? time : `${shortDay(day)}${NB}${time}`;
+  return day === today() ? time : `${dateText(day)}${NB}${time}`;
 }
-
-const weekday = (day) =>
-  new Intl.DateTimeFormat(getLang() === "en" ? "en" : "zh-CN", { weekday: "short", timeZone: "UTC" }).format(new Date(day + "T00:00Z"));
 
 /** Name of a bar in the trend: for the axis, or the whole of it. */
 export function fmtBucket(bar, unit, full = false) {
   const day = bar.key.slice(0, 10);
-  if (unit === "hour") return (full ? shortDay(day) + NB : "") + bar.key.slice(11, 13) + ":00";
-  if (unit === "month") return getLang() === "en" ? day.slice(0, 7) : `${day.slice(0, 4)}年${Number(day.slice(5, 7))}月`;
-  if (!full) return shortDay(day);
-  if (unit === "week") return `${shortDay(day)} – ${shortDay(bar.last)}`;
-  return day === today() ? t("range.today") : `${shortDay(day)}${NB}${weekday(day)}`;
+  if (unit === "hour") return (full ? dateText(day) + NB : "") + bar.key.slice(11, 13) + ":00";
+  if (unit === "month") return dateText(day, { year: "numeric", month: "short", day: undefined });
+  if (!full) return dateText(day);
+  if (unit === "week") return `${dateText(day)} – ${dateText(bar.last)}`;
+  return day === today() ? t("range.today") : dateText(day, { weekday: "short" });
 }

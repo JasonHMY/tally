@@ -126,10 +126,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showMenu() {
         let menu = NSMenu()
-        menu.addItem(withTitle: t("打开 Tally", "Open Tally"), action: #selector(openWindow), keyEquivalent: "").target = self
-        menu.addItem(withTitle: t("设置…", "Settings…"), action: #selector(openSettings), keyEquivalent: ",").target = self
+        menu.addItem(withTitle: t("Open Tally"), action: #selector(openWindow), keyEquivalent: "").target = self
+        menu.addItem(withTitle: t("Settings…"), action: #selector(openSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: t("退出 Tally", "Quit Tally"), action: #selector(NSApplication.terminate), keyEquivalent: "q")
+        menu.addItem(withTitle: t("Quit Tally"), action: #selector(NSApplication.terminate), keyEquivalent: "q")
         item.menu = menu
         item.button?.performClick(nil)
         item.menu = nil
@@ -141,12 +141,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "open": openWindow()
         case "covered", "clear": panel?.frame.cover(word == "covered")
         case "settings": openSettings()
-        case "zh", "en":
-            guard Preferences.english != (word == "en") else { return }
-            Preferences.english = word == "en"
+        default:
+            let language = word == "zh" ? "zh-Hans" : word
+            guard Bundle.main.localizations.contains(language), language != Preferences.language else { return }
+            Preferences.language = language
             NSApp.mainMenu = mainMenu()
             showToday()
-        default: break
         }
     }
 
@@ -177,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let view = SettingsView(changed: { [weak self] in self?.source.start() }, figureChanged: { [weak self] in self?.askToday() })
             let new = NSWindow(contentViewController: NSHostingController(rootView: view))
             new.styleMask = [.titled, .closable]
-            new.title = t("设置", "Settings")
+            new.title = t("Settings")
             new.center()
             settings = new
         }
@@ -217,19 +217,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
         }
         add("Tally", [
-            (t("关于 Tally", "About Tally"), #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""), nil,
-            (t("设置…", "Settings…"), #selector(openSettings), ","), nil,
-            (t("隐藏 Tally", "Hide Tally"), #selector(NSApplication.hide), "h"),
-            (t("退出 Tally", "Quit Tally"), #selector(NSApplication.terminate), "q"),
+            (t("About Tally"), #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""), nil,
+            (t("Settings…"), #selector(openSettings), ","), nil,
+            (t("Hide Tally"), #selector(NSApplication.hide), "h"),
+            (t("Quit Tally"), #selector(NSApplication.terminate), "q"),
         ])
-        add(t("编辑", "Edit"), [
-            (t("撤销", "Undo"), Selector(("undo:")), "z"), (t("重做", "Redo"), Selector(("redo:")), "Z"), nil,
-            (t("剪切", "Cut"), #selector(NSText.cut), "x"), (t("拷贝", "Copy"), #selector(NSText.copy), "c"),
-            (t("粘贴", "Paste"), #selector(NSText.paste), "v"), (t("全选", "Select All"), #selector(NSText.selectAll), "a"),
+        add(t("Edit"), [
+            (t("Undo"), Selector(("undo:")), "z"), (t("Redo"), Selector(("redo:")), "Z"), nil,
+            (t("Cut"), #selector(NSText.cut), "x"), (t("Copy"), #selector(NSText.copy), "c"),
+            (t("Paste"), #selector(NSText.paste), "v"), (t("Select All"), #selector(NSText.selectAll), "a"),
         ])
-        add(t("显示", "View"), [(t("重新载入", "Reload"), #selector(reload), "r")])
-        add(t("窗口", "Window"), [
-            (t("最小化", "Minimize"), #selector(NSWindow.performMiniaturize), "m"), (t("关闭", "Close"), #selector(NSWindow.performClose), "w"),
+        add(t("View"), [(t("Reload"), #selector(reload), "r")])
+        add(t("Window"), [
+            (t("Minimize"), #selector(NSWindow.performMiniaturize), "m"), (t("Close"), #selector(NSWindow.performClose), "w"),
         ])
         return bar
     }

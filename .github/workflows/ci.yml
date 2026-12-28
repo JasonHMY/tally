@@ -33,6 +33,7 @@ jobs:
           uv build --wheel
           uvx --from dist/*.whl tally --demo &
           curl --retry 30 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:8787/ | grep -q '<title>Tally'
+          kill $! # it holds uv's cache, which is tidied up next
 
   mac:
     runs-on: macos-latest

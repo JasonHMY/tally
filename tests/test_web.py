@@ -193,6 +193,11 @@ class WebTests(unittest.TestCase):
         code = "".join(p.read_text() for p in WEB.rglob("*.js") if p.parent.name != "lang")
         self.assertEqual(set(re.findall(r'\bt\("([^"]+[^".])"[,)]', code)) - set(words["en"]), set())
 
+    def test_the_app_names_whole_actions(self):
+        # NSText.copy alone is the copy of any object, and Command-C ended the app.
+        for file in (ROOT / "mac").glob("*.swift"):
+            self.assertEqual(re.findall(r"#selector\(NS\w+\.\w+\)", file.read_text()), [], file.name)
+
     def test_the_app_has_every_word(self):
         used = set(re.findall(r'\bt\("([^"]+)"\)', "".join(p.read_text() for p in (ROOT / "mac").glob("*.swift"))))
         files = sorted((ROOT / "mac/words").glob("*/Localizable.strings"))

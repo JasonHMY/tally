@@ -129,7 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(withTitle: t("Open Tally"), action: #selector(openWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: t("Settings…"), action: #selector(openSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: t("Quit Tally"), action: #selector(NSApplication.terminate), keyEquivalent: "q")
+        menu.addItem(withTitle: t("Quit Tally"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
         item.button?.performClick(nil)
         item.menu = nil
@@ -219,17 +219,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("Tally", [
             (t("About Tally"), #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""), nil,
             (t("Settings…"), #selector(openSettings), ","), nil,
-            (t("Hide Tally"), #selector(NSApplication.hide), "h"),
-            (t("Quit Tally"), #selector(NSApplication.terminate), "q"),
+            (t("Hide Tally"), #selector(NSApplication.hide(_:)), "h"),
+            (t("Quit Tally"), #selector(NSApplication.terminate(_:)), "q"),
         ])
         add(t("Edit"), [
             (t("Undo"), Selector(("undo:")), "z"), (t("Redo"), Selector(("redo:")), "Z"), nil,
-            (t("Cut"), #selector(NSText.cut), "x"), (t("Copy"), #selector(NSText.copy), "c"),
-            (t("Paste"), #selector(NSText.paste), "v"), (t("Select All"), #selector(NSText.selectAll), "a"),
+            (t("Cut"), #selector(NSText.cut(_:)), "x"), (t("Copy"), #selector(NSText.copy(_:)), "c"),
+            (t("Paste"), #selector(NSText.paste(_:)), "v"), (t("Select All"), #selector(NSText.selectAll(_:)), "a"),
         ])
         add(t("View"), [(t("Reload"), #selector(reload), "r")])
         add(t("Window"), [
-            (t("Minimize"), #selector(NSWindow.performMiniaturize), "m"), (t("Close"), #selector(NSWindow.performClose), "w"),
+            (t("Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m"), (t("Close"), #selector(NSWindow.performClose(_:)), "w"),
         ])
         return bar
     }

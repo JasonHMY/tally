@@ -1,0 +1,76 @@
+/* Tally: the figures a model, a company or a stretch of time can be measured by. Everything is kept as sums until it is
+   shown, so models add up to a company and hours to a day. */
+
+import { fmtCost, fmtInt, tokenParts } from "./format.js";
+import { getLang, t } from "./i18n.js";
+
+const zero = () => ({ cost: 0, tokens: 0, unpriced: 0, calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, times: [0, 0, 0, 0, 0, 0] });
+const PARTS = ["calls", "input", "cache_read", "cache_write", "output", "unpriced"];
+
+function add(into, x) {
+  for (const key of ["cost", "tokens", ...PARTS]) into[key] += x[key] || 0;
+  x.times?.forEach((n, i) => { into.times[i] += n; });
+  return into;
+}
+
+export const sumOf = (rows) => rows.reduce(add, zero());
+
+/** What these models did in these buckets of time. */
+export function sumOfBuckets(buckets, ids) {
+  const sum = zero();
+  for (const b of buckets) for (const id of ids) {
+    const parts = b.parts_by_model[id];
+    if (parts) add(sum, { cost: b.cost_by_model[id], tokens: b.by_model[id], times: b.times_by_model[id], ...Object.fromEntries(PARTS.map((key, i) => [key, parts[i]])) });
+  }
+  return sum;
+}
+
+/* times: output and ms after the first output, ms to the first output and how many calls, output and ms of whole calls */
+const [OUT, OUT_MS, WAIT_MS, WAITS, ALL_OUT, ALL_MS] = [0, 1, 2, 3, 4, 5];
+const ratio = (a, b) => (b ? a / b : null);
+const prompt = (x) => x.input + x.cache_read + x.cache_write;
+
+/** Speed without a known first output has the waiting in it. */
+export const waitsInSpeed = (x) => !x.times[OUT_MS] && !!x.times[ALL_MS];
+
+const tokens = (key) => ({ of: (x) => x[key], show: tokenParts });
+
+/* of: the number, or null when nobody knows. show: [text, unit]. line: a level, not an amount, so it is never stacked. */
+export const FIGURES = {
+  cost: { of: (x) => x.cost || (x.unpriced ? null : 0), show: (n) => [fmtCost(n), ""] },
+  tokens: tokens("tokens"),
+  speed: { line: true, of: (x) => (ratio(x.times[OUT] * 1000, x.times[OUT_MS]) ?? ratio(x.times[ALL_OUT] * 1000, x.times[ALL_MS])) || null, show: (n) => [fmtInt(n), t("unit.speed")] },
+  first: { line: true, least: true, of: (x) => ratio(x.times[WAIT_MS], x.times[WAITS]), show: (n) => [(n / 1000).toFixed(1), t("unit.sec")] },
+  calls: { of: (x) => x.calls, show: (n) => [fmtInt(n), ""] },
+  hit: { line: true, of: (x) => ratio(x.cache_read, prompt(x)), show: (n) => [(n * 100).toFixed(1), "%"] },
+  output: tokens("output"),
+  read: tokens("cache_read"),
+  write: tokens("cache_write"),
+  fresh: tokens("input"),
+};
+
+/** What these models did in each bar, and the figure for it. One line shows one kind of speed: where the first output is
+    known at all, a bar without it has none. */
+export function overTime(id, bars, ids) {
+  const sums = bars.map((bar) => sumOfBuckets(bar.buckets, ids));
+  const waits = waitsInSpeed(sumOf(sums));
+  return sums.map((sum) => ({ sum, n: id === "speed" && waitsInSpeed(sum) !== waits ? null : FIGURES[id].of(sum) }));
+}
+
+/** Best or most first, or the other way round when flipped. What nobody knows comes last. */
+export function order(id, flipped) {
+  const { of, least } = FIGURES[id];
+  return (a, b) => {
+    const [x, y] = [of(a.sum), of(b.sum)];
+    if (x === null || y === null) return (x === null) - (y === null);
+    return (x - y) * (flipped === !least ? 1 : -1);
+  };
+}
+
+export const figureName = (id) => t("fig." + id);
+
+/** As one text, for a scale or a hint. */
+export function figureText(id, n) {
+  const [text, unit] = FIGURES[id].show(n);
+  return text + (unit && unit.length > 0 && !/^[%/]/.test(unit) && getLang() !== "en" ? "\u00a0" : "") + unit;
+}

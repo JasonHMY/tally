@@ -1,23 +1,22 @@
-# Contributing to TokenView
+# Contributing to Tally
 
-Thank you for helping improve TokenView!
+Thank you for helping improve Tally!
 
 ## Design Principles
 
 - **Zero third-party dependencies**: keep the backend on Python 3 standard library (`>= 3.10`) and the frontend on vanilla ES Modules (no external CDNs or build tools).
-- **Read-only on upstream agent logs**: never modify another agent's database or log files. For live SQLite databases in WAL mode, use `tokenview.db.copy_sqlite_safe()` to snapshot before reading.
+- **Read-only on upstream agent logs**: never modify another agent's database or log files. For live SQLite databases in WAL mode, use `tally.db.copy_sqlite_safe()` to snapshot before reading.
 - **Privacy & localhost safety**: never log or upload user session content, and keep `127.0.0.1` binding plus `Host` / `Origin` checks intact.
 
 ## Running Tests
 
 ```bash
-# Bytecode check & standard synthetic unit + HTTP integration tests
-python -m compileall -q tokenview tests
-python -m unittest discover -s tests -v
-
-# Optional: full read-only reconciliation against your own local logs (isolated temp DB)
-TOKENVIEW_RECONCILE=1 python -m unittest discover -s tests -v
+./run-tests.sh                                          # every file at the same time
+python3 -m unittest discover -s tests -t . -v           # one after the other
+TALLY_RECONCILE=1 python3 -m unittest tests.test_http_and_reconcile -v   # also read your own logs, into a temporary database
 ```
+
+`python3 server.py --demo --port 8798` shows the page with made-up data. While it runs, `node contrib/pictures.mjs` takes the pictures of the README.
 
 ## Updating Model Prices
 
@@ -25,14 +24,14 @@ Edit `prices.json` with USD rates per 1M tokens (`input`, `output`, `cache_read`
 
 For personal overrides without dirtying git, edit prices in the UI (saved to `data/prices.local.json`).
 
-## Adding a New Agent Ingestor
+## Adding a Tool
 
-1. Create `tokenview/ingest/<agent>.py` exporting `SOURCE_META` and `ingest(conn, ...)`.
+1. Create `tally/ingest/<agent>.py` exporting `SOURCE_META` and `ingest(conn, ...)`.
 2. Split tokens into the four mutually exclusive buckets: `input`, `cache_read`, `cache_write`, `output` (plus `cache_write_1h` when known, `reported_cost` if authoritative, and optional `raw_model` / `fingerprint` / `duration_ms` / `ttft_ms`).
-3. Use `tokenview.db.make_event()`, `insert_events()`, and `upsert_sessions()`, and assign stable deduplicated event IDs.
-4. Register the module in `tokenview/ingest/__init__.py` (`INGESTORS` and `SOURCE_INFO`), `subscriptions.json`, and `web/js/format.js` (color maps).
+3. Use `tally.db.make_event()`, `insert_events()`, and `upsert_sessions()`, and assign stable deduplicated event IDs.
+4. Register the module in `tally/ingest/__init__.py` (`INGESTORS` and `SOURCE_INFO`), and `subscriptions.json`.
 5. Add synthetic fixture tests in `tests/test_ingestors.py` using neutral placeholder paths (no personal usernames, real session UUIDs, or machine-specific paths).
-6. Document the new source in both `README.md` and `README.zh-CN.md`.
+6. Document the new source in `README.md`.
 
 ## License
 

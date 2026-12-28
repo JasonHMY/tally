@@ -5,6 +5,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -13,8 +14,8 @@ try:
 except ImportError:
     _stdlib_zstd = None
 
-from tokenview import db
-from tokenview.ingest import (
+from tally import db
+from tally.ingest import (
     amp,
     antigravity,
     claude,
@@ -26,6 +27,7 @@ from tokenview.ingest import (
     droid,
     dsbot,
     gemini_cli,
+    grok,
     kimi,
     openclaw,
     opencode,
@@ -33,7 +35,7 @@ from tokenview.ingest import (
     sqlite_agents,
     vibe,
 )
-from tokenview.ingest.utils import is_dsbot_temp_dir, parse_file_uri
+from tally.ingest.utils import is_dsbot_temp_dir, parse_file_uri
 
 
 class TestUtils(unittest.TestCase):
@@ -109,7 +111,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
         sc.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT)")
         sc.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
-            (cid, "Refactor TokenView", json.dumps(["file:///Users/demo/projects/TokenView"])),
+            (cid, "Refactor Tally", json.dumps(["file:///Users/demo/projects/Tally"])),
         )
         sc.commit()
         sc.close()
@@ -155,8 +157,8 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual(by_id[f"antigravity:{cid2}:1"]["model"], "gemini-4-hydrogen")
             # workspace_uris decoded into project
             srow = conn.execute("SELECT title, project FROM sessions WHERE source='antigravity' AND id=?", (cid,)).fetchone()
-            self.assertEqual(srow["title"], "Refactor TokenView")
-            self.assertEqual(srow["project"], "/Users/demo/projects/TokenView")
+            self.assertEqual(srow["title"], "")  # it can be the start of an answer
+            self.assertEqual(srow["project"], "/Users/demo/projects/Tally")
         finally:
             conn.close()
 
@@ -173,9 +175,9 @@ class TestIngestorsSynthetic(unittest.TestCase):
         # state_5.sqlite and state_10.sqlite (numeric sort must pick state_10!)
         for ver, title_ok in ((5, "Old Title"), (10, "Real Codex Thread")):
             sc = sqlite3.connect(str(cx_root / f"state_{ver}.sqlite"))
-            sc.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, originator TEXT)")
-            sc.execute("INSERT INTO threads VALUES (?, ?, ?, ?)", (sid_ok, title_ok, "/Users/demo/projects/TokenView", "Codex Desktop"))
-            sc.execute("INSERT INTO threads VALUES (?, ?, ?, ?)", (sid_dsb, "DS Bot auto", "/Users/demo/Agent/dsbot/work", "ds-bot"))
+            sc.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, cwd TEXT, originator TEXT)")
+            sc.execute("INSERT INTO threads (id, name, cwd, originator) VALUES (?, ?, ?, ?)", (sid_ok, title_ok, "/Users/demo/projects/Tally", "Codex Desktop"))
+            sc.execute("INSERT INTO threads (id, name, cwd, originator) VALUES (?, ?, ?, ?)", (sid_dsb, "DS Bot auto", "/Users/demo/Agent/dsbot/work", "ds-bot"))
             sc.commit()
             sc.close()
 
@@ -222,6 +224,129 @@ class TestIngestorsSynthetic(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_codex_fork_counts_only_its_own_calls(self):
+        root = self.root / ".codex"
+        path = root / "sessions/2026/12/12/rollout-2026-12-12T15-10-16-01a268a8-b67d-73f3-b883-be8cc9ea4559.jsonl"
+        path.parent.mkdir(parents=True)
+
+        def usage(inp, cached, out):
+            return {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out}
+
+        def line(n, total, last):
+            info = {"total_token_usage": usage(*total), "last_token_usage": usage(*last)}
+            return json.dumps({"timestamp": "2026-12-12T05:1%d:00Z" % n, "ordinal": n, "type": "event_msg", "payload": {"type": "token_count", "info": info}})
+
+        # The parent had already used 300M tokens; a fork's running total starts from there.
+        path.write_text(
+            json.dumps({"timestamp": "2026-12-12T05:10:16Z", "type": "session_meta", "payload": {"forked_from_id": "p", "cwd": "/w"}}) + "\n"
+            + line(1, (300_077_000, 290_070_000, 1_000_200), (77_000, 70_000, 200)) + "\n"
+        )
+        conn = db.open_db(self.db_path)
+        try:
+            codex.ingest(conn, codex_root=root)
+            with open(path, "a") as handle:
+                handle.write(line(2, (300_157_000, 290_145_000, 1_000_500), (80_000, 75_000, 300)) + "\n")
+            codex.ingest(conn, codex_root=root)
+            rows = [tuple(r) for r in conn.execute("SELECT input, cache_read, output FROM events ORDER BY time")]
+            self.assertEqual(rows, [(7_000, 70_000, 200), (5_000, 75_000, 300)])
+        finally:
+            conn.close()
+
+    def test_codex_calls_missing_from_the_log_come_from_t3_samples(self):
+        sid = "01a26938-a000-7dd1-a006-914dd59c9f32"
+        samples = self.root / "userdata/usage/codex-samples/636f646578"
+        samples.mkdir(parents=True)
+        (samples / (sid + ".jsonl")).write_text("\n".join([
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}}),
+            json.dumps({"type": "token_usage_record", "timestamp": "2026-12-16T07:37:31.566Z", "payload": {
+                "response_id": "resp_1", "usage": {"input_tokens": 274439, "cached_input_tokens": 270425, "output_tokens": 30}}}),
+        ]) + "\n")
+        conn = db.open_db(self.db_path)
+        try:
+            with mock.patch.dict(os.environ, {"T3_USERDATA_DIR": str(self.root / "userdata")}), \
+                    mock.patch.object(codex, "HOME", self.root):
+                codex.ingest(conn)
+                codex.ingest(conn)
+            rows = [tuple(r) for r in conn.execute("SELECT id, session, model, input, cache_read, output FROM events")]
+            self.assertEqual(rows, [("codex:sample:resp_1", sid, "gpt-6.3-astra", 4014, 270425, 30)])
+        finally:
+            conn.close()
+
+    def test_codex_damaged_archive_is_left_for_the_next_run(self):
+        if _stdlib_zstd is None:
+            self.skipTest("needs compression.zstd")
+        root = self.root / ".codex"
+        path = root / "sessions/2026/12/10/rollout-2026-12-10T01-00-00-01a268a8-b67d-73f3-b883-be8cc9ea4559.jsonl.zst"
+        path.parent.mkdir(parents=True)
+        text = "".join(json.dumps({"timestamp": "2026-12-10T01:00:00Z", "ordinal": n, "type": "event_msg", "payload": {
+            "type": "token_count", "pad": os.urandom(400).hex(),
+            "info": {"total_token_usage": {"input_tokens": n * 10, "output_tokens": n}}}}) + "\n" for n in range(1, 900))
+        whole = _stdlib_zstd.compress(text.encode())
+        conn = db.open_db(self.db_path)
+        try:
+            for data, expected in ((whole[: len(whole) // 2], 0), (whole, 899)):
+                path.write_bytes(data)
+                codex.ingest(conn, codex_root=root)
+                self.assertEqual(conn.execute("SELECT COUNT(*), COALESCE(SUM(output), 0) FROM events").fetchone()[:], (expected, expected))
+        finally:
+            conn.close()
+
+    def test_openbot_account_folders(self):
+        """OpenBot keeps one log folder per login account: ids come and go, and no tool may read another's files."""
+        homes = (self.root / ".config/OpenBot/provider-accounts", self.root / "Library/Application Support/OpenBot/provider-accounts")
+        for index, home in enumerate(homes):
+            claude_file = home / ("a%d/projects/p/s.jsonl" % index)
+            grok_file = home / ("b%d/sessions/cwd/g%d/updates.jsonl" % (index, index))
+            codex_file = home / ("c%d/sessions/2026/12/28/rollout-2026-12-28T01-00-00-%032d.jsonl" % (index, index))
+            for path in (claude_file, grok_file, codex_file):
+                path.parent.mkdir(parents=True)
+                path.write_text("")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "", "TALLY_CODEX_DIR": "", "CODEX_HOME": ""}), \
+                mock.patch.object(claude, "HOME", self.root), mock.patch.object(grok, "HOME", self.root), \
+                mock.patch.object(codex, "HOME", self.root):
+            claude_roots, grok_roots, codex_roots = claude.discover_roots(), grok._roots(), codex._resolve_roots()
+        for index, home in enumerate(homes):
+            self.assertIn(home / ("a%d/projects" % index), claude_roots)
+            self.assertIn(home / ("b%d/sessions" % index), grok_roots)
+        self.assertEqual(codex_roots, [self.root / ".codex"] + [home / ("c%d" % index) for index, home in enumerate(homes)])
+        # Grok's own files below a folder also called `sessions` are not Codex logs.
+        self.assertEqual(codex._discover_rollout_files([home / "b0/sessions" for home in homes]), [])
+
+    def test_grok_cli_turns(self):
+        root = self.root / ".grok/sessions"
+        sess = root / "%2Fwork%2Fapp" / "sess-1"
+        sess.mkdir(parents=True)
+        (sess / "summary.json").write_text(json.dumps({"info": {"id": "sess-1", "cwd": "/work/app"}, "generated_title": "Fix build"}))
+
+        def turn(prompt, usage):
+            return json.dumps({
+                "timestamp": 1797299240, "timestamp_us": 1797299240813236, "method": "_x.ai/session/update",
+                "params": {"sessionId": "sess-1", "update": {"sessionUpdate": "turn_completed", "prompt_id": prompt, "usage": usage}},
+            }) + "\n"
+
+        one = {"inputTokens": 30869, "outputTokens": 396, "cachedReadTokens": 1536, "cacheCreationTokens": 0, "reasoningTokens": 383, "apiDurationMs": 5902, "costUsdTicks": 618100000}
+        log = sess / "updates.jsonl"
+        log.write_text(
+            json.dumps({"method": "session/update", "params": {"update": {"content": "says \"usage\""}}}) + "\n"
+            + turn("p1", dict(one, modelUsage={"grok-4.7-build": one}))
+        )
+        conn = db.open_db(self.db_path)
+        try:
+            grok.ingest(conn, sessions_root=root)
+            grok.ingest(conn, sessions_root=root)
+            with open(log, "a") as handle:
+                handle.write(turn("p2", one))
+            grok.ingest(conn, sessions_root=root)
+            rows = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id")]
+            self.assertEqual([r["id"] for r in rows], ["grok:sess-1:p1:grok-4.7-build", "grok:sess-1:p2:unknown"])
+            first = rows[0]
+            self.assertEqual((first["input"], first["cache_read"], first["output"]), (29333, 1536, 396))
+            self.assertAlmostEqual(first["reported_cost"], 0.06181)
+            self.assertEqual((first["duration_ms"], first["time"], first["model"]), (5902, 1797299240813, "grok-4.7"))
+            self.assertEqual(tuple(conn.execute("SELECT title, project FROM sessions").fetchone()), ("Fix build", "/work/app"))
+        finally:
+            conn.close()
+
     def test_claude_reset_and_dedup(self):
         cl_root = self.root / ".claude" / "projects"
         proj = cl_root / "-Users-demo-projects-Demo"
@@ -257,14 +382,45 @@ class TestIngestorsSynthetic(unittest.TestCase):
             claude.ingest(conn, projects_root=cl_root)
             conn.commit()
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE source='claude'").fetchone()[0], 2)
-            # Now shrink/rewrite log keeping ONLY line1 -> reset must remove stale msg_2!
+            # A rewritten log is read again; tokens already spent stay counted, once each.
             log.write_text(line1 + "\n", encoding="utf-8")
             claude.ingest(conn, projects_root=cl_root)
             conn.commit()
-            rows = conn.execute("SELECT id, cache_write_1h FROM events WHERE source='claude'").fetchall()
-            self.assertEqual(len(rows), 1)
+            rows = conn.execute("SELECT id, cache_write_1h FROM events WHERE source='claude' ORDER BY id").fetchall()
+            self.assertEqual([r["id"] for r in rows], ["claude:msg_1", "claude:msg_2"])
             self.assertEqual(rows[0]["id"], "claude:msg_1")
             self.assertEqual(rows[0]["cache_write_1h"], 400)
+        finally:
+            conn.close()
+
+    def test_claude_title_is_not_taken_from_a_background_job(self):
+        """T3 Code compacts in a fork of the session, and names the fork after the job."""
+        root = self.root / "claude_titles"
+        (root / "p").mkdir(parents=True)
+        named = lambda sid, title: {"type": "custom-title", "customTitle": title, "sessionId": sid}
+        call = lambda sid, n, **more: {
+            "type": "assistant", "sessionId": sid, "timestamp": "2026-12-22T02:00:00Z", **more,
+            "message": {"id": f"m{n}", "model": "claude-opus-5-6", "usage": {"input_tokens": 1, "output_tokens": 1}}}
+        job = "T3 Code (background compaction)"
+        write = lambda sid, *lines: (root / "p" / f"{sid}.jsonl").write_text(
+            "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        write("a", named("a", "Main thread"), call("a", 1), named("a", job))
+        conn = db.open_db(self.db_path)
+        titles = lambda: dict(map(tuple, conn.execute("SELECT id, title FROM sessions ORDER BY id")))
+        try:
+            claude.ingest(conn, projects_root=root)
+            write("b", call("b", 1, forkedFrom={"sessionId": "a"}), named("b", job), call("b", 2))
+            write("c", call("c", 1, forkedFrom={"sessionId": "a"}), named("c", "Another name"))
+            claude.ingest(conn, projects_root=root)
+            self.assertEqual(titles(), {"a": "Main thread", "b": "Main thread", "c": "Another name"})
+
+            # Read before the session it comes from, by way of another fork, and called after the job by an older version.
+            db.upsert_sessions(conn, [("claude", "0", job, "")])
+            write("0", call("0", 3, forkedFrom={"sessionId": "1"}), named("0", job))
+            write("1", call("1", 3, forkedFrom={"sessionId": "z"}))
+            write("z", named("z", "Last one"), call("z", 3))
+            claude.ingest(conn, projects_root=root)
+            self.assertEqual({k: v for k, v in titles().items() if k in "01z"}, dict.fromkeys("01z", "Last one"))
         finally:
             conn.close()
 
@@ -793,7 +949,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual(gr["cache_read"], 6000)
             self.assertEqual(gr["output"], 500)
             gs = conn.execute("SELECT title, project FROM sessions WHERE source='gemini_cli' AND id='gem-s1'").fetchone()
-            self.assertEqual(gs["title"], "Fix parser edge case")
+            self.assertEqual(gs["title"], "")  # what somebody wrote is conversation, not a title
             self.assertEqual(gs["project"], "/workspace/alpha")
 
             qr = conn.execute("SELECT * FROM events WHERE source='qwen_code'").fetchone()
@@ -864,7 +1020,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual(cr["output"], 350)
             self.assertAlmostEqual(cr["reported_cost"], 0.042, places=6)
             cs = conn.execute("SELECT title, project FROM sessions WHERE source='cline'").fetchone()
-            self.assertEqual(cs["title"], "Refactor HTTP server")
+            self.assertEqual(cs["title"], "")
             self.assertEqual(cs["project"], "/workspace/web-app")
 
             rr = conn.execute("SELECT * FROM events WHERE source='roo_code'").fetchone()
@@ -926,6 +1082,80 @@ class TestIngestorsSynthetic(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_claude_advisor_run_is_counted(self):
+        """A response that asked the advisor model leaves that run out of its own totals; it is a call of its own."""
+        root = self.root / "projects"
+        (root / "p").mkdir(parents=True)
+        own = {"type": "message", "input_tokens": 2, "output_tokens": 50}
+        advisor = {"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 186121, "output_tokens": 9046}
+        line = json.dumps({
+            "type": "assistant", "sessionId": "s",  # no timestamp: both use the file's time
+            "message": {"id": "m1", "model": "claude-opus-5-5", "usage": {
+                "input_tokens": 4, "output_tokens": 100, "speed": "standard", "iterations": [own, advisor, own]}},
+        }) + "\n"
+        (root / "p/a.jsonl").write_text(line * 3)
+        (root / "p/fork.jsonl").write_text(line)
+        with closing(db.open_db(self.db_path)) as conn:
+            claude.ingest(conn, projects_root=root)
+            rows = [tuple(r) for r in conn.execute("SELECT id, model, input, output, session FROM events ORDER BY id")]
+            self.assertEqual(conn.execute("SELECT COUNT(DISTINCT time) FROM events").fetchone()[0], 1)
+        self.assertEqual(rows, [("claude:m1", "claude-opus-5-5", 4, 100, "s"),
+                                ("claude:m1:1", "claude-fable-5-2", 186121, 9046, "s")])
+
+    def test_claude_model_asked_for_and_effort(self):
+        """What was asked for is kept apart from what answered, and a copy of the call that lacks it takes nothing away."""
+        root = self.root / "projects"
+        (root / "p").mkdir(parents=True)
+
+        def line(n, model, **more):
+            parts = more.pop("parts", [])
+            return json.dumps({"type": "assistant", "sessionId": "s", "timestamp": "2026-12-10T01:00:02.000Z", **more, "message": {
+                "id": "m%d" % n, "model": model, "usage": {"input_tokens": 4, "output_tokens": 100, "speed": "fast" if n == 2 else "standard", "iterations": parts}}}) + "\n"
+
+        advisor = {"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 9, "output_tokens": 9}
+        (root / "p/a.jsonl").write_text(
+            line(1, "claude-sonnet-5-6", requestedModel="claude-opus-5-6", effort="xhigh", parts=[advisor])
+            + line(2, "claude-opus-5-6", requestedModel="claude-opus-5-6[1m]", effort="max") + line(3, "claude-opus-5-6"))
+        (root / "p/b.jsonl").write_text(line(1, "claude-sonnet-5-6"))
+        with closing(db.open_db(self.db_path)) as conn:
+            claude.ingest(conn, projects_root=root)
+            rows = [tuple(r) for r in conn.execute("SELECT id, model, raw_model, fingerprint FROM events ORDER BY id")]
+        self.assertEqual(rows, [
+            ("claude:m1", "claude-sonnet-5-6", "claude-opus-5-6 (xhigh)", "claude-sonnet-5-6"),
+            ("claude:m1:0", "claude-fable-5-2", "claude-fable-5-2", "claude-fable-5-2"),
+            ("claude:m2", "claude-opus-5-6", "claude-opus-5-6 (max) [fast]", "claude-opus-5-6"),
+            ("claude:m3", "claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-6"),
+        ])
+
+    def test_claude_request_survives_copies_and_junk(self):
+        """Whichever copy is read first, what one of them says was asked for is kept. What is no name is not taken over."""
+        root = self.root / "projects"
+        (root / "p").mkdir(parents=True)
+
+        def line(n, **more):
+            return json.dumps({"type": "assistant", "sessionId": "s", "timestamp": "2026-12-10T01:00:02.000Z", **more, "message": {
+                "id": "m%d" % n, "model": more.get("model", "claude-sonnet-5-6"), "usage": {"input_tokens": 4, "output_tokens": 100, "speed": more.get("speed")}}}) + "\n"
+
+        asked = {"requestedModel": "claude-opus-5-6"}
+        (root / "p/a.jsonl").write_text(line(1) + line(2, **asked) + line(2) + line(3, **asked, effort="high") + line(3, **asked)
+                                        + line(4, requestedModel="x" * 201, effort="high") + line(5, requestedModel={"a": "private words"}, effort={"text": "private words"})
+                                        + line(6, requestedModel="private words", effort="private", speed=["private"])
+                                        + line(7, requestedModel="user@example.com") + line(8, requestedModel="https://example.com/private")
+                                        + line(9, **asked, effort="max", speed="fast") + line(9, **asked, speed="fast") + line(9, effort="max")
+                                        + line(10, model="claude-sonnet-5-6-" + "x" * 172, effort="persistent", speed="fast"))
+        (root / "p/b.jsonl").write_text(line(1, **asked) + line(2) + line(3))
+        with closing(db.open_db(self.db_path)) as conn:
+            claude.ingest(conn, projects_root=root)
+            rows = dict(tuple(r) for r in conn.execute("SELECT id, raw_model FROM events"))
+        event = claude.parse_claude_usage(json.loads(line(11, effort="high")), "s", 0)
+        self.assertEqual(claude.with_request(event, "user@example.com")[claude._RAW], "claude-sonnet-5-6 (high)")
+        self.assertEqual(len(rows.pop("claude:m10")), 190)
+        self.assertEqual(rows.pop("claude:m9"), "claude-opus-5-6 (max) [fast]")
+        for n in (7, 8):
+            self.assertEqual(rows.pop("claude:m%d" % n), "claude-sonnet-5-6")
+        self.assertEqual(rows, {"claude:m1": "claude-opus-5-6", "claude:m2": "claude-opus-5-6", "claude:m3": "claude-opus-5-6 (high)",
+                                "claude:m4": "claude-sonnet-5-6 (high)", "claude:m5": "claude-sonnet-5-6", "claude:m6": "claude-sonnet-5-6"})
+
     def test_claude_and_codex_official_env_var_discovery(self):
         c1 = self.root / "claude_a"
         c2 = self.root / "claude_b"
@@ -946,7 +1176,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
 
         cx = self.root / "custom_codex"
         with mock.patch.dict(os.environ, {"CODEX_HOME": str(cx)}, clear=False):
-            self.assertEqual(codex._resolve_root(), cx)
+            self.assertEqual(codex._resolve_roots(), [cx])
 
     def test_omp_ingestor_separate_from_pi(self):
         omp_root = self.root / ".omp" / "agent" / "sessions"
@@ -1300,6 +1530,17 @@ class TestIngestorsSynthetic(unittest.TestCase):
                     "timestamp": "2026-12-10T01:00:05.500Z",
                     "message": {"id": "msg_c1", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 50, "output_tokens": 550}},
                 }),
+                json.dumps({"type": "api-request", "id": "ref-2", "sessionId": "cl-s1", "timestamp": "2026-12-10T01:01:00.000Z"}),
+                json.dumps({
+                    "type": "assistant", "sessionId": "cl-s1", "requestRef": "ref-2", "apiBlockIndex": 0, "thinkingDurationMs": 2100,
+                    "timestamp": "2026-12-10T01:01:03.000Z",
+                    "message": {"id": "msg_c2", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 50, "output_tokens": 90}},
+                }),
+                json.dumps({
+                    "type": "assistant", "sessionId": "cl-s1", "requestRef": "ref-2", "apiBlockIndex": 1, "toolInputStreamMs": 900,
+                    "timestamp": "2026-12-10T01:01:04.000Z",
+                    "message": {"id": "msg_c2", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 50, "output_tokens": 90}},
+                }),
             ]) + "\n",
             encoding="utf-8",
         )
@@ -1321,20 +1562,57 @@ class TestIngestorsSynthetic(unittest.TestCase):
         oc.commit()
         oc.close()
 
-        # 6. Codex: single-call turn gets duration_ms & ttft_ms; multi-call turn stays NULL
+        # 6. Codex: per call, from the last thing the model was given to its last output
         cx_root = self.root / "cx_speed"
         (cx_root / "sessions").mkdir(parents=True)
+
+        def line(at, kind, ordinal=[0], **payload):
+            ordinal[0] += 1
+            return json.dumps({"timestamp": iso(at), "ordinal": ordinal[0], "type": kind, "payload": payload}, separators=(",", ":"))
+
+        def iso(at):
+            return "2026-12-10T01:%02d:%06.3fZ" % divmod(at, 60)
+
+        def ms(at):
+            return 1796864400000 + int(at * 1000)
+
+        def usage(at, total):
+            return line(at, "event_msg", type="token_count", info={"total_token_usage": {"input_tokens": total, "output_tokens": total // 10}})
+
+        def item(at, kind, start):
+            return line(at, "event_msg", type="item_completed", item={"type": kind, "id": "i"}, started_at_ms=ms(start), completed_at_ms=ms(at))
+
         (cx_root / "sessions" / "rollout-2026-12-10-55555555-0000-7000-8000-000000000001.jsonl").write_text(
             "\n".join([
-                json.dumps({"timestamp": "2026-12-10T01:00:00Z", "ordinal": 1, "type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}),
-                json.dumps({"timestamp": "2026-12-10T01:00:00Z", "ordinal": 2, "type": "event_msg", "payload": {"type": "task_started"}}),
-                json.dumps({"timestamp": "2026-12-10T01:00:04Z", "ordinal": 3, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 320}}}}),
-                json.dumps({"timestamp": "2026-12-10T01:00:04Z", "ordinal": 4, "type": "event_msg", "payload": {"type": "task_complete", "duration_ms": 4000, "time_to_first_token_ms": 1100}}),
-                # Multi-call turn (2 token_counts before task_complete) -> must NOT attribute turn duration
-                json.dumps({"timestamp": "2026-12-10T01:01:00Z", "ordinal": 5, "type": "event_msg", "payload": {"type": "task_started"}}),
-                json.dumps({"timestamp": "2026-12-10T01:01:03Z", "ordinal": 6, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 2000, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 420}}}}),
-                json.dumps({"timestamp": "2026-12-10T01:01:20Z", "ordinal": 7, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 3000, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 520}}}}),
-                json.dumps({"timestamp": "2026-12-10T01:01:20Z", "ordinal": 8, "type": "event_msg", "payload": {"type": "task_complete", "duration_ms": 20000, "time_to_first_token_ms": 900}}),
+                line(0, "turn_context", model="gpt-6.2-sol"),
+                line(0, "event_msg", type="task_started"),
+                line(1, "response_item", type="message", id="m", role="user"),
+                item(1, "UserMessage", 1),
+                item(4, "Reasoning", 2.1),
+                line(4, "response_item", type="reasoning", id="r"),
+                line(5, "response_item", type="custom_tool_call", id="t"),
+                line(5.1, "token_usage_record", thread_id="x"),
+                item(9, "CommandExecution", 5.2),
+                line(9, "response_item", type="custom_tool_call_output", id="t"),
+                usage(9.1, 1000),
+                # only a tool call, logged once complete: its first output is not known. No token_usage_record either.
+                line(12.1, "response_item", type="custom_tool_call", id="t"),
+                line(20, "response_item", type="custom_tool_call_output", id="t"),
+                usage(20.5, 2000),
+                usage(20.6, 2000),
+                line(21, "event_msg", type="task_complete", duration_ms=21000, time_to_first_token_ms=2100),
+                # a call that was broken off leaves nothing behind for the next one
+                line(30, "event_msg", type="task_started"),
+                item(33, "Reasoning", 31),
+                line(33, "response_item", type="reasoning", id="r"),
+                line(40, "event_msg", type="task_started"),
+                item(42, "AgentMessage", 41.5),
+                line(42, "response_item", type="message", id="a", role="assistant"),
+                usage(42, 3000),
+                # the Mac was asleep in between
+                line(43, "response_item", type="message", id="m", role="user"),
+                line(43 + 900, "response_item", type="message", id="a", role="assistant"),
+                usage(43 + 900, 4000),
             ]) + "\n",
             encoding="utf-8",
         )
@@ -1362,20 +1640,16 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual(dev_ev["duration_ms"], 3000)
             self.assertEqual(dev_ev["ttft_ms"], 900)
 
-            cl_ev = next(r for r in rows.values() if r["source"] == "claude")
-            self.assertEqual(cl_ev["output"], 550)
-            self.assertEqual(cl_ev["duration_ms"], 5500)
+            cl_ev, cl_first = (rows["claude:msg_c%d" % n] for n in (1, 2))
+            self.assertEqual((cl_ev["output"], cl_ev["duration_ms"], cl_ev["ttft_ms"]), (550, 5500, None))
+            self.assertEqual((cl_first["duration_ms"], cl_first["ttft_ms"]), (4000, 900))
 
             oc_ev = next(r for r in rows.values() if r["source"] == "opencode")
             self.assertEqual(oc_ev["duration_ms"], 6000)
             self.assertEqual(oc_ev["ttft_ms"], 1200)
 
             cx_evs = sorted((r for r in rows.values() if r["source"] == "codex"), key=lambda x: x["id"])
-            self.assertEqual(len(cx_evs), 3)
-            self.assertEqual(cx_evs[0]["duration_ms"], 4000)
-            self.assertEqual(cx_evs[0]["ttft_ms"], 1100)
-            self.assertIsNone(cx_evs[1]["duration_ms"])
-            self.assertIsNone(cx_evs[2]["duration_ms"])
+            self.assertEqual([(r["duration_ms"], r["ttft_ms"]) for r in cx_evs], [(4100, 1100), (3000, None), (2000, 1500), (None, None)])
         finally:
             conn.close()
 

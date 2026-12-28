@@ -1,7 +1,7 @@
 # Runtime data & local overrides
 data/
 *.local.json
-com.*.tokenview.plist
+com.*.tally.plist
 
 # Local previews & scratch
 .research/
@@ -19,3 +19,5 @@ dist/
 
 # OS & editor
 .DS_Store
+# the setup of your own hub
+/hub.json

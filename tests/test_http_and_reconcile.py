@@ -3,6 +3,8 @@
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -11,9 +13,9 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from tokenview import config, db
-from tokenview.http_server import make_server
-from tokenview.ingest import ensure_fresh
+from tally import config, db
+from tally.http_server import make_server
+from tally.ingest import ensure_fresh
 
 
 class TestHTTPServer(unittest.TestCase):
@@ -27,8 +29,8 @@ class TestHTTPServer(unittest.TestCase):
             db.make_event("e2", "antigravity", "s2", "Antigravity", "google", "gemini-4-neon-xhigh", "compaction", 1795500100000, 2000, 8000, 0, 300),
         ])
         db.upsert_sessions(conn, [
-            ("claude", "s1", "Claude Session", "/Users/demo/projects/TokenView"),
-            ("antigravity", "s2", "AG Session", "/Users/demo/projects/TokenView"),
+            ("claude", "s1", "Claude Session", "/Users/demo/projects/Tally"),
+            ("antigravity", "s2", "AG Session", "/Users/demo/projects/Tally"),
         ])
         conn.commit()
         conn.close()
@@ -47,6 +49,17 @@ class TestHTTPServer(unittest.TestCase):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=headers or {})
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, resp.read()
+
+    def test_tied_server_ends_with_its_parent(self):
+        """The Mac app starts one. When the app is gone, however it went, so is the server."""
+        with tempfile.TemporaryDirectory() as home, subprocess.Popen(
+            [sys.executable, str(Path(__file__).parent.parent / "server.py"), "--port", "0", "--no-ingest", "--data-dir", home, "--tied"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, HOME=home, PYTHONUNBUFFERED="1"),
+        ) as server:
+            self.assertIn(b"listening on", server.stdout.readline())
+            self.assertIsNone(server.poll())
+            server.stdin.close()
+            self.assertEqual(server.wait(5), 0)
 
     def test_endpoints_and_dns_rebinding_guard(self):
         st, body = self._get("/api/health")
@@ -172,11 +185,11 @@ class TestHTTPServer(unittest.TestCase):
 
 
 class TestRealLocalDataReconciliation(unittest.TestCase):
-    """Opt-in end-to-end reconciliation against local agent logs (set TOKENVIEW_RECONCILE=1)."""
+    """Opt-in end-to-end reconciliation against local agent logs (set TALLY_RECONCILE=1)."""
 
     def test_full_local_reconcile(self):
-        if os.environ.get("TOKENVIEW_RECONCILE") != "1":
-            self.skipTest("Set TOKENVIEW_RECONCILE=1 to run local-log reconciliation checks")
+        if os.environ.get("TALLY_RECONCILE") != "1":
+            self.skipTest("Set TALLY_RECONCILE=1 to run local-log reconciliation checks")
 
         with tempfile.TemporaryDirectory() as td:
             tmp_db = Path(td) / "reconcile.db"
@@ -186,7 +199,7 @@ class TestRealLocalDataReconciliation(unittest.TestCase):
             conn = db.open_db(tmp_db)
             try:
                 # 1. Exact Codex reconciliation against latest state_*.sqlite (excluding originator='ds-bot')
-                from tokenview.ingest import codex as codex_mod, dsbot as dsbot_mod
+                from tally.ingest import codex as codex_mod, dsbot as dsbot_mod
 
                 codex_state = codex_mod._latest_state_db(config.HOME / ".codex")
                 if codex_state and codex_state.exists():
@@ -236,7 +249,7 @@ class TestRealLocalDataReconciliation(unittest.TestCase):
                 # 5. Pi exact reconciliation against ~/.pi/agent/sessions/**/*.jsonl
                 pi_root = config.HOME / ".pi/agent/sessions"
                 if pi_root.exists():
-                    from tokenview.ingest.utils import is_dsbot_temp_dir
+                    from tally.ingest.utils import is_dsbot_temp_dir
 
                     expected_pi = 0
                     for p in pi_root.rglob("*.jsonl"):
@@ -282,7 +295,7 @@ class TestRealLocalDataReconciliation(unittest.TestCase):
                     )
 
                 # 6. Heatmap matches total calls
-                from tokenview import analytics
+                from tally import analytics
                 ov = analytics.build_overview(conn, {"range": ["all"]})
                 hm_calls = sum(c["calls"] for row in ov["heatmap"] for c in row)
                 self.assertEqual(hm_calls, ov["totals"]["calls"])

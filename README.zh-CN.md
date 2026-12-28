@@ -1,94 +1,71 @@
-# TokenView
+<p align="center"><img src="./web/icon.svg" width="96" alt="" /></p>
 
-零依赖的本地 Coding Agent Token 用量、缓存效率与速度分析面板。
+<h1 align="center">Tally</h1>
 
-[English](./README.md) · Apache-2.0 · Python 3.10+ · 零第三方依赖
+<p align="center">你的 AI 编程工具用了多少：用量、按 API 价折算的金额、速度，还有真正回答你的是哪个型号。<br />
+全在你自己的电脑上算，读的是本来就有的日志。</p>
 
-## 快速开始
+<p align="center"><a href="./README.md">English</a> · Mac 应用、网页，或几台电脑合成一页 · 不用注册，不装别的东西</p>
 
-```bash
-git clone https://github.com/Fei2411/TokenView.git
-cd TokenView
-python3 -m tokenview          # http://127.0.0.1:8787
+![总览：一周里每天、每个模型的金额（虚构数据）](./docs/screenshots/overview-zh.webp)
+
+## 开始用
+
+**Mac 应用**：把仓库克隆下来，运行 `sh mac/build.sh`（macOS 14 以上，要装 Xcode 和 [uv](https://docs.astral.sh/uv/)），再打开 `mac/build/Tally.app`。菜单栏上是今天的金额，点开就是详情。
+
+**在浏览器里用**（macOS 或 Linux，装了 [uv](https://docs.astral.sh/uv/)）：
+
+```sh
+# 页面在 http://127.0.0.1:8787
+uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally
+
+# 先用虚构数据看看
+uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally --demo
 ```
 
-```bash
-python3 -m tokenview --demo   # 使用合成数据试用（不读取本机日志）
-pip install . && tokenview    # 或直接安装为命令行工具
-```
+没有 uv 就把仓库克隆下来，运行 `./run.sh`。只要 Python 3.10 以上，别的都不用装；只有 Codex 自己压缩过的旧会话（`.jsonl.zst`）要 Python 3.14 或 `zstd` 命令才读得了。
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/overview-light.png" />
-    <img alt="TokenView 总览界面（模拟数据）" src="./docs/screenshots/overview-light.png" width="100%" />
-  </picture>
-</p>
+第一次打开要把日志读一遍，可能要几分钟；以后只读新增的部分。
 
-<details>
-<summary>更多界面（缓存效率 · 模型单价与后端指纹）</summary>
-<br />
-<p align="center">
-  <img alt="TokenView 缓存效率" src="./docs/screenshots/cache-light.png" width="100%" />
-</p>
-<p align="center">
-  <img alt="TokenView 模型单价与后端指纹" src="./docs/screenshots/models-light.png" width="100%" />
-</p>
-</details>
+## 能看到什么
 
-## 支持的数据源（23）
+- **总览**：金额、用量、速度、首次响应时间，按小时或按天，分到每家公司、每个模型。
+- **型号**：每次回答里写着的具体型号。
+- **会话**和**明细**：哪段对话、哪个项目用了多少，细到每一次请求。
+- **缓存**：多少输入来自缓存，钱花在了哪一部分。
 
-- **CLI 与桌面端**：Claude Code、Codex、Antigravity、Gemini CLI、Qwen Code、Kimi Code、Devin、DS Bot、Pi、OMP、Amp、Factory Droid、OpenCode、OpenClaw、Copilot CLI、Mistral Vibe、Goose、Hermes
-- **IDE 与扩展**：Cursor、GrokBot、Cline、Roo Code、Kilo Code
+### 具体型号
 
-<details>
-<summary>查看自动扫描路径与环境变量覆盖</summary>
+![三个型号，分别标着新、灰度和变体（虚构数据）](./docs/screenshots/share-models-zh.webp)
 
-| Agent | 默认路径 | 环境变量覆盖 |
-| --- | --- | --- |
-| Claude Code | `~/.claude/projects`、`$XDG_CONFIG_HOME/claude/projects` | `CLAUDE_CONFIG_DIR`、`TOKENVIEW_CLAUDE_DIR` |
-| Codex | `~/.codex/sessions`、`archived_sessions`（`.jsonl` / `.zst`） | `CODEX_HOME`、`TOKENVIEW_CODEX_DIR` |
-| Antigravity | `~/.gemini/antigravity/brain`、`~/.gemini/antigravity-cli/brain`、T3 ACP | `TOKENVIEW_ANTIGRAVITY_DIRS`、`T3_USERDATA_DIR` |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json(l)` | `GEMINI_CLI_HOME`、`TOKENVIEW_GEMINI_DIR` |
-| Qwen Code | `~/.qwen/tmp/*/chats/session-*.json(l)` | `QWEN_CODE_HOME`、`TOKENVIEW_QWEN_DIR` |
-| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl`、`~/.kimi/sessions/**/wire.jsonl` | `KIMI_CODE_HOME`、`TOKENVIEW_KIMI_DIRS` |
-| Devin | `$XDG_DATA_HOME/devin/cli/sessions.db`（兼容 Windows AppData） | `TOKENVIEW_DEVIN_DB` |
-| DS Bot | `~/.dsbot/data/bot/usage.sqlite`、`~/Agent/dsbot/data/bot/usage.sqlite` | `TOKENVIEW_DSBOT_DB` |
-| Pi | `~/.pi/agent/sessions/**/*.jsonl` | `PI_CODING_AGENT_SESSION_DIR`、`PI_CODING_AGENT_DIR`、`TOKENVIEW_PI_DIR` |
-| OMP | `~/.omp/agent/sessions/**/*.jsonl` | `OMP_CODING_AGENT_SESSION_DIR`、`OMP_CODING_AGENT_DIR`、`TOKENVIEW_OMP_DIR` |
-| Amp | `$XDG_DATA_HOME/amp/threads/*.json` | `AMP_DATA_DIR`、`TOKENVIEW_AMP_DIRS` |
-| Factory Droid | `~/.factory/sessions/**/<uuid>.jsonl` 与 `.settings.json` | `FACTORY_HOME`、`TOKENVIEW_DROID_DIRS` |
-| OpenCode | `$XDG_DATA_HOME/opencode/opencode.db` / `storage/message/` | `OPENCODE_DATA_DIR`、`TOKENVIEW_OPENCODE_DB` |
-| OpenClaw | `~/.openclaw/agents/*/sessions/*.jsonl` | `OPENCLAW_STATE_DIR`、`OPENCLAW_HOME`、`TOKENVIEW_OPENCLAW_DIRS` |
-| Copilot CLI | `~/.copilot/session-state/*/events.jsonl` | `COPILOT_HOME`、`TOKENVIEW_COPILOT_DIRS` |
-| Cline / Roo / Kilo | VS Code 及衍生编辑器 `globalStorage/*/tasks` | `TOKENVIEW_CLINE_DIRS`、`TOKENVIEW_ROO_DIRS`、`TOKENVIEW_KILO_DIRS` |
-| Mistral Vibe | `~/.vibe/logs/session/*/meta.json` | `VIBE_HOME`、`TOKENVIEW_VIBE_DIRS` |
-| Goose | `$XDG_DATA_HOME/goose/sessions/sessions.db` | `GOOSE_PATH_ROOT`、`TOKENVIEW_GOOSE_DB` |
-| Hermes | `~/.hermes/state.db`、`~/.hermes/profiles/*/state.db` | `HERMES_HOME`、`TOKENVIEW_HERMES_DB` |
-| Cursor / GrokBot | `~/.t3/userdata/usage-cursor-account-cache-v2.json` | `TOKENVIEW_CURSOR_CACHE`、`T3_USERDATA_DIR` |
+你选的是一个名字，回答里写的往往更具体。Tally 两个都记下来，工具记了思考强度的也一起显示；新出现的、自称试用或预览的、和平常名字不一样的，会单独列出来。如果回答你的不是你选的那个模型，它也会说明。
 
-</details>
+它只能显示工具写进日志的内容。服务商换了模型却没换型号，就看不出来。
 
-## 核心特点
+### 菜单栏
 
-- **零依赖** — 纯 Python 标准库 + 原生 ES Module，无需构建、无外部 CDN。
-- **纯本地只读** — 默认仅绑定 `127.0.0.1`，缓存写入本地 `./data`（SQLite WAL），内置 `Host`/`Origin` 防护。
-- **精准缓存与成本** — 拆分未缓存输入、5m/1h 缓存写、缓存读与输出，支持在线热改单价。
-- **速度与模型指纹** — 统计纯吐字速度（`tok/s`）与 TTFT，识别服务端灰度/变体模型路由。
-- **跨平台与双语** — 支持 macOS / Linux / Windows、自定义时区与日期区间、亮暗主题与中英切换。
+<p align="center"><img src="./docs/screenshots/film-zh.webp" width="420" alt="点一下菜单栏打开面板：今天、最近 7 天、具体型号（虚构数据）" /></p>
 
-## 常用参数
+应用里是同一个页面。它可以自己读这台 Mac 的日志，也可以打开另一台机器上的页面。见 [mac/](./mac/README.md)（英文）。
 
-- `--host` / `--port` — 监听地址与端口（默认 `127.0.0.1:8787`）
-- `--data-dir` / `TOKENVIEW_DATA_DIR` — 运行态缓存与本地覆盖配置目录（默认 `./data` 或 `~/.local/share/tokenview`）
-- `--no-ingest` — 仅查询已有缓存库，不扫描本地日志
-- `--demo` — 使用隔离的合成数据启动
-- macOS 常驻服务：[contrib/launchd/com.tokenview.server.plist.example](./contrib/launchd/com.tokenview.server.plist.example)
+## 几台电脑合成一页
 
-## 测试与协议
+每台电脑上有个小程序，每十分钟把数字送到你自己的服务器。页面可以合起来看，也可以只看一台；同一次调用两台电脑都有记录，也只算一次。这个页面只有在你自己的 [Tailscale](https://tailscale.com) 网络里才打得开。[安装步骤](./docs/hub.md)（英文）。
 
-```bash
-python -m unittest discover -s tests -v
-```
+## 隐私
 
-[CONTRIBUTING.md](./CONTRIBUTING.md) · [SECURITY.md](./SECURITY.md) · [Apache-2.0](./LICENSE)
+- 日志只读，不改。
+- 只在一台电脑上用时，什么都不会送出去：页面只在 `127.0.0.1`，也不从网上加载任何东西。
+- 用了服务器汇总时，送出去的是时间、编号、工具名和模型名、数字、对话标题（有的工具拿一句摘要当标题）和项目文件夹，不送对话内容。[具体格式](./docs/protocol.md)（英文）。
+
+## 价格
+
+金额是同样的用量按各家 API 价格要花多少，不是你的订阅实际收了多少。价格在 [`prices.json`](./prices.json) 里，单位是每百万 token 多少美元，页面上也能改。没有价格的模型会标出来，不会当成免费。
+
+## 支持的工具
+
+Claude Code、Codex、Cursor、Antigravity、Gemini CLI、Copilot CLI、Grok CLI、OpenCode、Cline、Roo Code、Kilo Code、Amp、Factory Droid、Devin、Goose、Kimi Code、Qwen Code、Mistral Vibe、OpenClaw、Hermes、Pi、OMP、DS Bot、GrokBot。日志位置和改位置的办法见[英文说明](./README.md#supported-tools)。
+
+## 来源
+
+Tally 建立在 [TokenView](https://github.com/Fei2411/TokenView) 之上，这些日志大多是它先弄清楚怎么读的。见 [NOTICE](./NOTICE)。许可是 [Apache License 2.0](./LICENSE)。

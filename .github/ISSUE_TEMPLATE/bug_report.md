@@ -11,9 +11,9 @@ A clear description of what happened and what you expected.
 
 ## Environment
 
-- **OS**: macOS / Linux / Windows
+- **OS**: macOS / Linux
 - **Python version**: `python --version`
-- **TokenView commit / version**:
+- **Tally version (or the Mac app), macOS or OS version**:
 - **Affected Agent(s)**: (e.g. Claude Code, Codex, Antigravity, OpenCode, …)
 
 ## Steps to Reproduce

@@ -1,94 +1,105 @@
-# TokenView
+<p align="center"><img src="./web/icon.svg" width="96" alt="" /></p>
 
-Local, zero-dependency token usage, cache efficiency, and speed dashboard for coding agents.
+<h1 align="center">Tally</h1>
 
-[中文文档](./README.zh-CN.md) · Apache-2.0 · Python 3.10+ · Zero dependencies
+<p align="center">What your AI coding tools use: tokens, cost at API prices, speed, and the exact model that answered.<br />
+Counted on your own machine, from the logs that are already there.</p>
 
-## Quick Start
+<p align="center"><a href="./README.zh-CN.md">中文</a> · Mac app, web page, or one page for all your machines · No account, no dependencies</p>
 
-```bash
-git clone https://github.com/Fei2411/TokenView.git
-cd TokenView
-python3 -m tokenview          # http://127.0.0.1:8787
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-dark.webp" />
+  <img alt="The overview: cost per day and model over a week (made-up data)" src="./docs/screenshots/overview-light.webp" />
+</picture>
+
+## Start
+
+**Mac app.** Build it from a clone with `sh mac/build.sh` (macOS 14 or newer, with Xcode and [uv](https://docs.astral.sh/uv/)), then open `mac/build/Tally.app`. Today's figure is in the menu bar, the details are one click away.
+
+**In the browser**, on macOS or Linux, with [uv](https://docs.astral.sh/uv/):
+
+```sh
+# the page is at http://127.0.0.1:8787
+uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally
+
+# the same with made-up data
+uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally --demo
 ```
 
-```bash
-python3 -m tokenview --demo   # try with synthetic data (no local logs read)
-pip install . && tokenview    # or install as a CLI tool
-```
+Or without uv: clone the repository and run `./run.sh`. It needs Python 3.10 or newer and nothing else; only the old sessions that Codex has compressed (`.jsonl.zst`) need Python 3.14 or the `zstd` command.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/overview-light.png" />
-    <img alt="TokenView Overview (demo data)" src="./docs/screenshots/overview-light.png" width="100%" />
-  </picture>
-</p>
+The first start reads all logs once, which can take a few minutes. After that only new lines are read.
+
+## What it shows
+
+- **Overview**: cost, tokens, speed and time to the first token, by hour or day, for each company and model.
+- **Models**: the model ID each answer was signed with.
+- **Sessions** and **Calls**: which conversation and project used how much, down to the single request.
+- **Cache**: how much of the input came from the cache, and what the rest costs.
+
+### The exact model
+
+![Three model IDs marked as new, trial and variant (made-up data)](./docs/screenshots/share-models.webp)
+
+You ask for a model by one name; the answer often carries a more exact one. Tally keeps both, with the effort where the tool records it, and lists what is new, what calls itself a trial or preview, and what differs from the usual name. When another model answered than the one you asked for, it says so.
+
+It can only show what a tool writes into its log. A provider that changes a model without changing its ID stays invisible.
+
+### In the menu bar
+
+<p align="center"><img src="./docs/screenshots/film.webp" width="420" alt="A press on the menu bar opens the panel: today, the last seven days, the exact models (made-up data)" /></p>
+
+The app shows the same page, reads the logs itself, or opens the page of another machine. See [mac/](./mac/README.md).
+
+## Several machines, one page
+
+A small collector on each machine sends its counts every ten minutes to a hub on a server of yours. The page then shows all of them together or one at a time, and counts a call once even if two machines have its log. The hub is only reachable in your own [Tailscale](https://tailscale.com) network. [How to set it up](./docs/hub.md).
+
+## Privacy
+
+- The logs are only read, never changed.
+- On one machine nothing leaves it: the page is served on `127.0.0.1` and loads nothing from the internet.
+- With a hub, a machine sends times, IDs, tool and model names, numbers, conversation titles (some tools write a one-line summary as the title) and project folders, never the conversation itself. [The exact format](./docs/protocol.md).
+
+## Prices
+
+The cost is what the same tokens would cost at the providers' API prices, not what your subscription charges. Prices are in [`prices.json`](./prices.json), in dollars per million tokens, and can be changed on the page. A model without a price is shown as such and never counted as free.
+
+## Supported tools
+
+Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Copilot CLI, Grok CLI, OpenCode, Cline, Roo Code, Kilo Code, Amp, Factory Droid, Devin, Goose, Kimi Code, Qwen Code, Mistral Vibe, OpenClaw, Hermes, Pi, OMP, DS Bot and GrokBot.
 
 <details>
-<summary>More views (Cache Efficiency · Models, Pricing &amp; Fingerprints)</summary>
-<br />
-<p align="center">
-  <img alt="TokenView Cache Efficiency" src="./docs/screenshots/cache-light.png" width="100%" />
-</p>
-<p align="center">
-  <img alt="TokenView Models &amp; Fingerprints" src="./docs/screenshots/models-light.png" width="100%" />
-</p>
-</details>
+<summary>Where each one's log is, and how to point Tally somewhere else</summary>
 
-## Supported Sources (23)
-
-- **CLI & Desktop**: Claude Code, Codex, Antigravity, Gemini CLI, Qwen Code, Kimi Code, Devin, DS Bot, Pi, OMP, Amp, Factory Droid, OpenCode, OpenClaw, Copilot CLI, Mistral Vibe, Goose, Hermes
-- **IDE & Extensions**: Cursor, GrokBot, Cline, Roo Code, Kilo Code
-
-<details>
-<summary>Auto-discovered paths &amp; environment variable overrides</summary>
-
-| Agent | Default Paths | Env Overrides |
+| Tool | Default paths | Environment variables |
 | --- | --- | --- |
-| Claude Code | `~/.claude/projects`, `$XDG_CONFIG_HOME/claude/projects` | `CLAUDE_CONFIG_DIR`, `TOKENVIEW_CLAUDE_DIR` |
-| Codex | `~/.codex/sessions`, `archived_sessions` (`.jsonl`, `.zst`) | `CODEX_HOME`, `TOKENVIEW_CODEX_DIR` |
-| Antigravity | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`, T3 ACP | `TOKENVIEW_ANTIGRAVITY_DIRS`, `T3_USERDATA_DIR` |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json(l)` | `GEMINI_CLI_HOME`, `TOKENVIEW_GEMINI_DIR` |
-| Qwen Code | `~/.qwen/tmp/*/chats/session-*.json(l)` | `QWEN_CODE_HOME`, `TOKENVIEW_QWEN_DIR` |
-| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | `KIMI_CODE_HOME`, `TOKENVIEW_KIMI_DIRS` |
-| Devin | `$XDG_DATA_HOME/devin/cli/sessions.db` (incl. Windows AppData) | `TOKENVIEW_DEVIN_DB` |
-| DS Bot | `~/.dsbot/data/bot/usage.sqlite`, `~/Agent/dsbot/data/bot/usage.sqlite` | `TOKENVIEW_DSBOT_DB` |
-| Pi | `~/.pi/agent/sessions/**/*.jsonl` | `PI_CODING_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR`, `TOKENVIEW_PI_DIR` |
-| OMP | `~/.omp/agent/sessions/**/*.jsonl` | `OMP_CODING_AGENT_SESSION_DIR`, `OMP_CODING_AGENT_DIR`, `TOKENVIEW_OMP_DIR` |
-| Amp | `$XDG_DATA_HOME/amp/threads/*.json` | `AMP_DATA_DIR`, `TOKENVIEW_AMP_DIRS` |
-| Factory Droid | `~/.factory/sessions/**/<uuid>.jsonl` & `.settings.json` | `FACTORY_HOME`, `TOKENVIEW_DROID_DIRS` |
-| OpenCode | `$XDG_DATA_HOME/opencode/opencode.db` / `storage/message/` | `OPENCODE_DATA_DIR`, `TOKENVIEW_OPENCODE_DB` |
-| OpenClaw | `~/.openclaw/agents/*/sessions/*.jsonl` | `OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`, `TOKENVIEW_OPENCLAW_DIRS` |
-| Copilot CLI | `~/.copilot/session-state/*/events.jsonl` | `COPILOT_HOME`, `TOKENVIEW_COPILOT_DIRS` |
-| Cline / Roo / Kilo | VS Code & fork `globalStorage/*/tasks` | `TOKENVIEW_CLINE_DIRS`, `TOKENVIEW_ROO_DIRS`, `TOKENVIEW_KILO_DIRS` |
-| Mistral Vibe | `~/.vibe/logs/session/*/meta.json` | `VIBE_HOME`, `TOKENVIEW_VIBE_DIRS` |
-| Goose | `$XDG_DATA_HOME/goose/sessions/sessions.db` | `GOOSE_PATH_ROOT`, `TOKENVIEW_GOOSE_DB` |
-| Hermes | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `HERMES_HOME`, `TOKENVIEW_HERMES_DB` |
-| Cursor / GrokBot | `~/.t3/userdata/usage-cursor-account-cache-v2.json` | `TOKENVIEW_CURSOR_CACHE`, `T3_USERDATA_DIR` |
+| Claude Code | `~/.claude/projects`, `$XDG_CONFIG_HOME/claude/projects`, OpenBot's account folders | `CLAUDE_CONFIG_DIR`, `TALLY_CLAUDE_DIR` |
+| Codex | `~/.codex/sessions`, `archived_sessions` (`.jsonl`, `.zst`), OpenBot's account folders, T3 Code's samples | `CODEX_HOME`, `TALLY_CODEX_DIR` |
+| Antigravity | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`, T3 ACP | `TALLY_ANTIGRAVITY_DIRS`, `T3_USERDATA_DIR` |
+| Grok CLI | `~/.grok/sessions/*/*/updates.jsonl`, OpenBot's account folders | `TALLY_GROK_DIR` |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json(l)` | `GEMINI_CLI_HOME`, `TALLY_GEMINI_DIR` |
+| Qwen Code | `~/.qwen/tmp/*/chats/session-*.json(l)` | `QWEN_CODE_HOME`, `TALLY_QWEN_DIR` |
+| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | `KIMI_CODE_HOME`, `TALLY_KIMI_DIRS` |
+| Devin | `$XDG_DATA_HOME/devin/cli/sessions.db` (incl. Windows AppData) | `TALLY_DEVIN_DB` |
+| DS Bot | `~/.dsbot/data/bot/usage.sqlite`, `~/Agent/dsbot/data/bot/usage.sqlite` | `TALLY_DSBOT_DB` |
+| Pi | `~/.pi/agent/sessions/**/*.jsonl` | `PI_CODING_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR`, `TALLY_PI_DIR` |
+| OMP | `~/.omp/agent/sessions/**/*.jsonl` | `OMP_CODING_AGENT_SESSION_DIR`, `OMP_CODING_AGENT_DIR`, `TALLY_OMP_DIR` |
+| Amp | `$XDG_DATA_HOME/amp/threads/*.json` | `AMP_DATA_DIR`, `TALLY_AMP_DIRS` |
+| Factory Droid | `~/.factory/sessions/**/<uuid>.jsonl` & `.settings.json` | `FACTORY_HOME`, `TALLY_DROID_DIRS` |
+| OpenCode | `$XDG_DATA_HOME/opencode/opencode.db` / `storage/message/` | `OPENCODE_DATA_DIR`, `TALLY_OPENCODE_DB` |
+| OpenClaw | `~/.openclaw/agents/*/sessions/*.jsonl` | `OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`, `TALLY_OPENCLAW_DIRS` |
+| Copilot CLI | `~/.copilot/session-state/*/events.jsonl` | `COPILOT_HOME`, `TALLY_COPILOT_DIRS` |
+| Cline / Roo / Kilo | VS Code & fork `globalStorage/*/tasks` | `TALLY_CLINE_DIRS`, `TALLY_ROO_DIRS`, `TALLY_KILO_DIRS` |
+| Mistral Vibe | `~/.vibe/logs/session/*/meta.json` | `VIBE_HOME`, `TALLY_VIBE_DIRS` |
+| Goose | `$XDG_DATA_HOME/goose/sessions/sessions.db` | `GOOSE_PATH_ROOT`, `TALLY_GOOSE_DB` |
+| Hermes | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `HERMES_HOME`, `TALLY_HERMES_DB` |
+| Cursor / GrokBot | `~/.t3/userdata/usage-cursor-account-cache-v2.json` | `TALLY_CURSOR_CACHE`, `T3_USERDATA_DIR` |
 
 </details>
 
-## Features
+Something missing? [Adding a tool](./CONTRIBUTING.md#adding-a-tool) takes one file.
 
-- **Zero dependencies** — Pure Python stdlib + vanilla ES Modules, no build step or external CDNs.
-- **Read-only & local** — Binds `127.0.0.1` by default, caches to local SQLite WAL (`./data`), with `Host`/`Origin` guards.
-- **Cache & cost accuracy** — Splits uncached input, 5m/1h cache writes, cache reads, and output; live local price overrides.
-- **Speed & fingerprints** — Tracks decode `tok/s` and TTFT, and flags backend model variants/canaries.
-- **Cross-platform & bilingual** — macOS / Linux / Windows, custom timezones & date ranges, light/dark themes, EN/ZH UI.
+## Credits
 
-## Options
-
-- `--host` / `--port` — Bind address and port (default `127.0.0.1:8787`)
-- `--data-dir` / `TOKENVIEW_DATA_DIR` — Runtime cache & local overrides directory (default `./data` or `~/.local/share/tokenview`)
-- `--no-ingest` — Serve existing SQLite cache without scanning logs
-- `--demo` — Launch with isolated synthetic data
-- macOS background service: [contrib/launchd/com.tokenview.server.plist.example](./contrib/launchd/com.tokenview.server.plist.example)
-
-## Development & License
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-[CONTRIBUTING.md](./CONTRIBUTING.md) · [SECURITY.md](./SECURITY.md) · [Apache-2.0](./LICENSE)
+Tally is built on [TokenView](https://github.com/Fei2411/TokenView), which found out how to read most of these logs. See [NOTICE](./NOTICE). [Apache License 2.0](./LICENSE).

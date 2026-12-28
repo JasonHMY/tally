@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- The source of every icon: four strokes seen from the side and a light across them. render.mjs makes the others from it. -->
+  <defs>
+    <linearGradient id="bg" x1=".95" y1="1" x2=".05" y2="0"><stop stop-color="#2a14a6"/><stop offset=".45" stop-color="#5a34ec"/><stop offset=".8" stop-color="#9a83ff"/><stop offset="1" stop-color="#dcd2ff"/></linearGradient>
+    <radialGradient id="sun" cx=".06" cy=".05" r=".8"><stop stop-color="#fff" stop-opacity=".9"/><stop offset=".42" stop-color="#dcd2ff" stop-opacity=".5"/><stop offset="1" stop-color="#dcd2ff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="post"><stop stop-color="#e9e3ff"/><stop offset=".28" stop-color="#fff"/><stop offset=".6" stop-color="#f3efff"/><stop offset="1" stop-color="#cfc3ff"/></linearGradient>
+    <linearGradient id="fade" x2="0" y2="1"><stop offset=".45" stop-color="#5a34ec" stop-opacity="0"/><stop offset="1" stop-color="#5a34ec" stop-opacity=".7"/></linearGradient>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="565" y1="397" x2="619" y2="505"><stop stop-color="#3b22b0"/><stop offset=".4" stop-color="#1d0d6e"/><stop offset="1" stop-color="#160a52"/></linearGradient>
+    <filter id="soft" x="-20%" y="-40%" width="140%" height="180%"><feGaussianBlur stdDeviation="10"/></filter>
+  </defs>
+  <g id="sky"><rect width="1024" height="1024" fill="url(#bg)"/><rect width="1024" height="1024" fill="url(#sun)"/></g>
+  <g id="posts">
+    <g class="mark"><rect x="138" y="382" width="90" height="382" rx="45" fill="url(#post)"/><rect x="138" y="382" width="90" height="382" rx="45" fill="url(#fade)"/></g>
+    <g class="mark"><rect x="280" y="304" width="120" height="540" rx="60" fill="url(#post)"/><rect x="280" y="304" width="120" height="540" rx="60" fill="url(#fade)"/></g>
+    <g class="mark"><rect x="464" y="202" width="156" height="742" rx="78" fill="url(#post)"/><rect x="464" y="202" width="156" height="742" rx="78" fill="url(#fade)"/></g>
+    <g class="mark"><rect x="692" y="66" width="200" height="1044" rx="100" fill="url(#post)"/><rect x="692" y="66" width="200" height="1044" rx="100" fill="url(#fade)"/></g>
+  </g>
+  <g id="light" class="mark">
+    <path d="M87.7 730.5L1139.9 265.7A74 74 0 0 0 1074.9 132.9L62.2 678.5A29 29 0 0 0 87.7 730.5Z" transform="translate(6 32)" fill="#160a52" opacity=".32" filter="url(#soft)"/>
+    <path d="M87.7 730.5L1139.9 265.7A74 74 0 0 0 1074.9 132.9L62.2 678.5A29 29 0 0 0 87.7 730.5Z" fill="url(#ink)"/>
+    <path d="M87.6 710.5L1125.1 230.7A36 36 0 0 0 1093.5 166.0L78.0 690.7A11 11 0 0 0 87.6 710.5Z" fill="#c9b8ff" filter="url(#soft)"/><path d="M87.6 710.5L1125.1 230.7A36 36 0 0 0 1093.5 166.0L78.0 690.7A11 11 0 0 0 87.6 710.5Z" fill="#fff"/>
+  </g>
+</svg>

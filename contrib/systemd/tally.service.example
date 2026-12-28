@@ -1,0 +1,31 @@
+[Unit]
+Description=Tally, the page for all machines (socket only, behind Tailscale)
+# a mistake in hub.json stops it for good, the reason is in journalctl -u tally
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+User=tally
+Group=tally
+# TALLY_OWNER_LOGIN, the one login that is let in
+EnvironmentFile=/etc/tally/tally.env
+Environment=TALLY_SOCKET=/run/tally/http.sock TALLY_DATA_DIR=/var/lib/tally
+ExecStart=/usr/bin/python3 -I -B /opt/tally/hub.py
+Restart=always
+RestartSec=2
+StateDirectory=tally
+RuntimeDirectory=tally
+# only root, as which Tailscale runs, and this user can reach the socket
+RuntimeDirectoryMode=0700
+UMask=0077
+# it needs no network of its own
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

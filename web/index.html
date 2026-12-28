@@ -1,348 +1,45 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="light dark" />
-  <title>TokenView</title>
-  <link
-    rel="icon"
-    type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111113'/%3E%3Crect x='7' y='17' width='4.2' height='8' rx='2' fill='%238b74f9'/%3E%3Crect x='13.9' y='12' width='4.2' height='13' rx='2' fill='%23fb923c'/%3E%3Crect x='20.8' y='7' width='4.2' height='18' rx='2' fill='%2334c787'/%3E%3C/svg%3E"
-  />
-  <link rel="stylesheet" href="/css/tokens.css" />
-  <link rel="stylesheet" href="/css/layout.css" />
-  <link rel="stylesheet" href="/css/components.css" />
-  <link rel="stylesheet" href="/css/range-picker.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f0bae5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#3d0e42" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Tally">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="format-detection" content="telephone=no">
+  <title>Tally</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/app.css">
+  <script type="module" src="/js/main.js"></script>
 </head>
 <body>
-  <div id="loadingBar" class="loading-bar" role="progressbar" aria-label="加载中" data-i18n-aria="common.loading" hidden>
-    <div class="loading-bar-inner"></div>
+  <div class="top">
+    <button type="button" id="brand" class="brand" data-act="home" aria-label="Tally"></button>
+    <nav id="nav">
+      <button type="button" data-act="view" data-val="overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19V11M12 19V5M18 19v-5"/></svg><span></span></button>
+      <button type="button" data-act="view" data-val="names"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5l-2 14M17.5 5l-2 14M5 9.5h14.5M4.5 14.5H19"/></svg><span></span></button>
+      <button type="button" data-act="view" data-val="sessions"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5.5h14v10H11l-4 3.5v-3.5H5z"/></svg><span></span></button>
+      <button type="button" data-act="view" data-val="cache"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6.5" rx="7" ry="2.8"/><path d="M5 6.5v11c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-11M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/></svg><span></span></button>
+      <button type="button" data-act="view" data-val="calls"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7h10M9 12h10M9 17h10M5 7h.01M5 12h.01M5 17h.01"/></svg><span></span></button>
+    </nav>
+    <div id="filters" class="filters"></div>
+    <div id="range" class="switch" role="radiogroup"></div>
+    <div id="dates" class="dates"></div>
   </div>
-
-  <div id="appShell" class="app-shell">
-    <header id="topbar" class="topbar">
-      <div class="topbar-inner">
-        <div class="topbar-left">
-          <button id="brandHome" class="brand-home" type="button" title="回到总览" data-i18n-title="nav.homeTitle">
-            <span class="brand-mark" aria-hidden="true">
-              <svg viewBox="0 0 20 20" width="13" height="13" fill="none">
-                <rect x="3" y="10.5" width="3.2" height="6.5" rx="1.4" fill="currentColor" opacity="0.5" />
-                <rect x="8.4" y="7" width="3.2" height="10" rx="1.4" fill="currentColor" opacity="0.8" />
-                <rect x="13.8" y="3" width="3.2" height="14" rx="1.4" fill="currentColor" />
-              </svg>
-            </span>
-            <span class="brand-name">TokenView</span>
-          </button>
-
-          <nav id="navMenu" class="nav-menu" aria-label="视图切换" data-i18n-aria="nav.aria">
-            <span id="navIndicator" class="nav-indicator" aria-hidden="true"></span>
-            <button type="button" class="nav-item active" data-view="overview" data-i18n="nav.overview">总览</button>
-            <button type="button" class="nav-item" data-view="cache" data-i18n="nav.cache">缓存</button>
-            <button type="button" class="nav-item" data-view="sessions" data-i18n="nav.sessions">会话</button>
-            <button type="button" class="nav-item" data-view="models" data-i18n="nav.models">模型</button>
-            <button type="button" class="nav-item" data-view="calls" data-i18n="nav.calls">明细</button>
-          </nav>
-        </div>
-
-        <div class="topbar-controls">
-          <select id="tzSelect" class="select-input tz-select" aria-label="时区" data-i18n-aria="topbar.tzAria"></select>
-
-          <button id="langBtn" class="lang-btn" type="button" aria-label="Switch to English" title="Switch to English">EN</button>
-
-          <button id="cmdTrigger" class="icon-btn" type="button" aria-label="搜索 (⌘K)" title="搜索 / 命令 (⌘K)" data-i18n-aria="topbar.cmdAria" data-i18n-title="topbar.cmdTitle">
-            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
-              <circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.5" />
-              <path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-            </svg>
-          </button>
-
-          <button id="sourcesBtn" class="icon-btn sources-dot-btn" type="button" aria-label="数据源状态" title="本地数据源状态" data-i18n-aria="topbar.sourcesAria" data-i18n-title="topbar.sourcesTitle">
-            <span id="sourcesSummaryDot" class="status-dot" aria-hidden="true"></span>
-          </button>
-
-          <button id="themeBtn" class="icon-btn theme-btn" type="button" aria-label="切换明暗主题" title="切换明暗主题">
-            <svg class="icon-sun" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
-              <circle cx="10" cy="10" r="3.4" stroke="currentColor" stroke-width="1.5" />
-              <path d="M10 2.5V4.2M10 15.8V17.5M2.5 10H4.2M15.8 10H17.5M4.7 4.7L5.9 5.9M14.1 14.1L15.3 15.3M15.3 4.7L14.1 5.9M5.9 14.1L4.7 15.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-            </svg>
-            <svg class="icon-moon" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
-              <path d="M15.6 12.6A6.4 6.4 0 0 1 7.4 4.4a6.4 6.4 0 1 0 8.2 8.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-            </svg>
-          </button>
-
-          <button id="refreshBtn" class="icon-btn refresh-btn" type="button" title="刷新同步" data-i18n-title="topbar.refreshTitle">
-            <svg class="refresh-icon" viewBox="0 0 16 16" width="14.5" height="14.5" fill="none" aria-hidden="true">
-              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65M13.5 2.75v2.75h-2.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </button>
-        </div>
-      </div>
-    </header>
-
-    <div class="page-container">
-      <div class="page-header">
-        <div class="page-header-row">
-          <h1 id="viewTitle" class="view-title">用量</h1>
-
-          <div class="range-controls">
-            <div id="rangeTabs" class="segmented" role="tablist" aria-label="时间范围" data-i18n-aria="range.aria">
-              <button type="button" class="seg-btn" data-range="24h" data-i18n="range.24h">24 小时</button>
-              <button type="button" class="seg-btn" data-range="today" data-i18n="range.today">今日</button>
-              <button type="button" class="seg-btn active" data-range="7d" data-i18n="range.7d">7 天</button>
-              <button type="button" class="seg-btn" data-range="30d" data-i18n="range.30d">30 天</button>
-              <button type="button" class="seg-btn" data-range="all" data-i18n="range.all">全部</button>
-              <button type="button" id="customRangeBtn" class="seg-btn" data-range="custom" aria-haspopup="dialog" aria-expanded="false" data-i18n="range.custom">自定义</button>
-            </div>
-            <div id="customRangePopover" class="range-popover liquid-glass" role="dialog" aria-modal="false" aria-label="自定义时间范围" data-i18n-aria="range.customTitle" hidden>
-              <div class="range-pop-head">
-                <div>
-                  <div class="range-pop-title" data-i18n="range.customTitle">自定义时间范围</div>
-                  <div id="rangeSummary" class="range-summary" aria-live="polite"></div>
-                </div>
-                <button type="button" id="customRangeClose" class="range-close-btn" aria-label="关闭" data-i18n-aria="common.close">
-                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                    <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-                  </svg>
-                </button>
-              </div>
-              <div class="range-pop-body">
-                <div class="range-rail" role="group" aria-label="快捷范围">
-                  <button type="button" class="range-preset" data-quick-range="today" data-i18n="range.quick.today">今天</button>
-                  <button type="button" class="range-preset" data-quick-range="yesterday" data-i18n="range.quick.yesterday">昨天</button>
-                  <button type="button" class="range-preset" data-quick-range="7d" data-i18n="range.quick.7d">近 7 天</button>
-                  <button type="button" class="range-preset" data-quick-range="30d" data-i18n="range.quick.30d">近 30 天</button>
-                  <button type="button" class="range-preset" data-quick-range="thisMonth" data-i18n="range.quick.thisMonth">本月</button>
-                  <button type="button" class="range-preset" data-quick-range="lastMonth" data-i18n="range.quick.lastMonth">上月</button>
-                  <button type="button" class="range-preset" data-quick-range="90d" data-i18n="range.quick.90d">近 90 天</button>
-                </div>
-                <form id="customRangeForm" class="range-popover-form" novalidate>
-                  <div class="range-fieldsbar">
-                    <label class="range-field" id="rangeFromField">
-                      <span class="range-field-label"><span class="range-pick-dot" aria-hidden="true"></span><span data-i18n="range.from">开始日期</span></span>
-                      <input id="customRangeFrom" type="date" class="mono" required />
-                    </label>
-                    <label class="range-field" id="rangeToField">
-                      <span class="range-field-label"><span class="range-pick-dot" aria-hidden="true"></span><span data-i18n="range.to">结束日期</span></span>
-                      <input id="customRangeTo" type="date" class="mono" required />
-                    </label>
-                  </div>
-                  <div class="range-cal-nav">
-                    <button type="button" id="rangePrevMonth" class="range-nav-btn" aria-label="上个月" data-i18n-aria="range.prevMonth">
-                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M10 3L5 8l5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
-                    </button>
-                    <button type="button" id="rangeTodayBtn" class="range-today-btn" data-i18n="range.backToday">回到今天</button>
-                    <button type="button" id="rangeNextMonth" class="range-nav-btn" aria-label="下个月" data-i18n-aria="range.nextMonth">
-                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M6 3l5 5-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
-                    </button>
-                  </div>
-                  <div id="rangeCalendar" class="range-calendar" role="group" aria-label="日历" data-i18n-aria="range.calendarAria"></div>
-                  <div id="customRangeError" class="modal-error" role="alert" hidden></div>
-                  <div class="range-popover-foot">
-                    <span id="rangeHint" class="range-hint" aria-live="polite"></span>
-                    <span class="range-foot-actions">
-                      <button id="customRangeCancel" type="button" class="btn btn-ghost btn-sm" data-i18n="common.cancel">取消</button>
-                      <button type="submit" id="customRangeApply" class="btn btn-primary btn-sm range-apply-btn" data-i18n="range.apply">应用</button>
-                    </span>
-                  </div>
-                </form>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div id="sidebarAgents" class="agent-strip-row" aria-label="按 Agent 筛选" data-i18n-aria="filter.agentStripAria"></div>
-
-        <div id="filterBar" class="filter-bar" role="region" aria-label="已筛选" data-i18n-aria="filter.barAria" hidden>
-          <div class="filter-bar-left">
-            <span class="filter-bar-label" data-i18n="common.filtered">已筛选</span>
-            <div id="filterTags" class="filter-tags"></div>
-          </div>
-          <div class="filter-bar-right">
-            <span id="filterShare" class="filter-share"></span>
-            <button id="clearFiltersBtn" class="btn btn-ghost btn-sm" type="button" data-i18n="common.clear">清除</button>
-          </div>
-        </div>
-      </div>
-
-      <main id="workspace" class="workspace">
-        <section id="view-overview" class="view-pane" aria-label="用量总览" data-i18n-aria="view.overview.aria"></section>
-        <section id="view-cache" class="view-pane" aria-label="缓存分析" data-i18n-aria="view.cache.aria" hidden></section>
-        <section id="view-sessions" class="view-pane" aria-label="会话与项目" data-i18n-aria="view.sessions.aria" hidden></section>
-        <section id="view-models" class="view-pane" aria-label="模型与定价" data-i18n-aria="view.models.aria" hidden></section>
-        <section id="view-calls" class="view-pane" aria-label="调用明细" data-i18n-aria="view.calls.aria" hidden></section>
-      </main>
-    </div>
-  </div>
-
-  <!-- Slide-Over Inspector Drawer -->
-  <div id="drawerOverlay" class="drawer-overlay" hidden>
-    <aside id="drawerPanel" class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
-      <div class="drawer-head">
-        <div class="drawer-head-text">
-          <h2 id="drawerTitle" class="drawer-title" data-i18n="common.details">详情</h2>
-          <p id="drawerSubtitle" class="drawer-subtitle"></p>
-        </div>
-        <button id="drawerClose" class="icon-btn" type="button" aria-label="关闭" data-i18n-aria="common.close">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
-            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-          </svg>
-        </button>
-      </div>
-      <div id="drawerBody" class="drawer-body"></div>
-    </aside>
-  </div>
-
-  <!-- Command Palette (⌘K) -->
-  <div id="cmdOverlay" class="modal-overlay cmd-overlay" hidden>
-    <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label="命令面板" data-i18n-aria="cmd.aria">
-      <div class="cmd-search-wrap">
-        <svg class="cmd-search-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
-          <circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.5" />
-          <path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-        </svg>
-        <input id="cmdInput" class="cmd-input" type="text" placeholder="搜索视图、Agent、模型、项目或会话…" data-i18n-placeholder="cmd.placeholder" autocomplete="off" spellcheck="false" />
-        <button id="cmdClose" class="icon-btn" type="button" aria-label="关闭" data-i18n-aria="common.close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
-            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-          </svg>
-        </button>
-      </div>
-      <div id="cmdList" class="cmd-list" role="listbox" aria-label="命令结果" data-i18n-aria="cmd.listAria"></div>
-      <div class="cmd-footer">
-        <span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> <span data-i18n="cmd.select">选择</span></span>
-        <span><kbd class="kbd">↵</kbd> <span data-i18n="cmd.confirm">确认</span></span>
-        <span><kbd class="kbd">ESC</kbd> <span data-i18n="common.close">关闭</span></span>
-      </div>
-    </div>
-  </div>
-
-  <!-- Model Pricing Modal -->
-  <div id="priceOverlay" class="modal-overlay" hidden>
-    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="priceModalTitle">
-      <div class="modal-head">
-        <div>
-          <h2 id="priceModalTitle" class="modal-title" data-i18n="priceModal.title">编辑模型单价</h2>
-          <p class="modal-sub" data-i18n="priceModal.sub">单位：USD / 1M Tokens，保存后立即生效</p>
-        </div>
-        <button id="priceClose" class="icon-btn" type="button" aria-label="关闭" data-i18n-aria="common.close">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
-            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-          </svg>
-        </button>
-      </div>
-      <form id="priceForm" novalidate>
-        <div class="modal-body">
-          <div class="modal-grid">
-            <label class="modal-field">
-              <span class="modal-field-label" data-i18n="priceModal.modelId">Model ID</span>
-              <input id="priceModelId" name="model" type="text" class="search-input mono" required />
-            </label>
-            <label class="modal-field">
-              <span class="modal-field-label" data-i18n="priceModal.label">显示名称</span>
-              <input id="priceLabel" name="label" type="text" class="search-input" />
-            </label>
-          </div>
-          <div class="modal-grid">
-            <label class="modal-field">
-              <span class="modal-field-label" data-i18n="priceModal.input">输入 ($/1M)</span>
-              <input id="priceInput" name="input" type="number" step="any" min="0" class="search-input mono" required />
-            </label>
-            <label class="modal-field">
-              <span class="modal-field-label" data-i18n="priceModal.output">输出 ($/1M)</span>
-              <input id="priceOutput" name="output" type="number" step="any" min="0" class="search-input mono" required />
-            </label>
-          </div>
-          <div class="modal-grid">
-            <label class="modal-field">
-              <span class="modal-field-label" data-i18n="priceModal.cacheRead">缓存读取 ($/1M)</span>
-              <input id="priceCacheRead" name="cache_read" type="number" step="any" min="0" class="search-input mono" required />
-            </label>
-            <label class="modal-field">
-              <span class="modal-field-label" data-i18n="priceModal.cacheWrite">缓存写入 5m ($/1M)</span>
-              <input id="priceCacheWrite" name="cache_write" type="number" step="any" min="0" class="search-input mono" required />
-            </label>
-          </div>
-          <div class="modal-grid">
-            <label class="modal-field">
-              <span class="modal-field-label" data-i18n="priceModal.cacheWrite1h">缓存写入 1h ($/1M)</span>
-              <input id="priceCacheWrite1h" name="cache_write_1h" type="number" step="any" min="0" class="search-input mono" />
-            </label>
-            <div class="modal-field" style="justify-content:flex-end;">
-              <label class="modal-checkbox">
-                <input id="priceAssumed" name="assumed" type="checkbox" />
-                <span data-i18n="priceModal.assumed">标记为估算参考价</span>
-              </label>
-            </div>
-          </div>
-          <div id="priceError" class="modal-error" role="alert" hidden></div>
-        </div>
-        <div class="modal-foot">
-          <button id="priceCancel" type="button" class="btn btn-ghost" data-i18n="common.cancel">取消</button>
-          <button type="submit" class="btn btn-primary" data-i18n="priceModal.save">保存单价</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <!-- Custom Timezone Modal -->
-  <div id="tzOverlay" class="modal-overlay" hidden>
-    <div class="modal-dialog tz-dialog" role="dialog" aria-modal="true" aria-labelledby="tzModalTitle">
-      <div class="modal-head">
-        <div>
-          <h2 id="tzModalTitle" class="modal-title" data-i18n="tzModal.title">自定义时区</h2>
-          <p class="modal-sub" data-i18n="tzModal.sub">支持任意 IANA 时区（如 Asia/Kolkata）或固定偏移（如 UTC+08:00）</p>
-        </div>
-        <button id="tzClose" class="icon-btn" type="button" aria-label="关闭" data-i18n-aria="common.close">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
-            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-          </svg>
-        </button>
-      </div>
-      <form id="tzForm" novalidate>
-        <div class="modal-body tz-modal-body">
-          <div class="tz-quick-actions">
-            <button id="tzUseBrowser" type="button" class="btn btn-ghost btn-sm" data-i18n="tzModal.useBrowser">使用浏览器时区</button>
-            <button id="tzUseSystem" type="button" class="btn btn-ghost btn-sm" data-i18n="tzModal.useSystem">跟随系统时区</button>
-          </div>
-          <label class="modal-field">
-            <span class="modal-field-label" data-i18n="tzModal.inputLabel">搜索或输入时区</span>
-            <input id="tzInput" type="text" class="search-input mono" autocomplete="off" spellcheck="false" placeholder="例如 Asia/Seoul、Europe/Berlin、UTC+05:30…" data-i18n-placeholder="tzModal.placeholder" />
-          </label>
-          <div id="tzList" class="tz-list" role="listbox" aria-label="时区列表" data-i18n-aria="tzModal.listAria"></div>
-          <div id="tzError" class="modal-error" role="alert" hidden></div>
-        </div>
-        <div class="modal-foot">
-          <button id="tzCancel" type="button" class="btn btn-ghost" data-i18n="common.cancel">取消</button>
-          <button type="submit" class="btn btn-primary" data-i18n="tzModal.apply">应用时区</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <!-- Sources Modal -->
-  <div id="sourcesOverlay" class="modal-overlay" hidden>
-    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="sourcesModalTitle">
-      <div class="modal-head">
-        <div>
-          <h2 id="sourcesModalTitle" class="modal-title" data-i18n="sourcesModal.title">本地数据源</h2>
-          <p class="modal-sub" data-i18n="sourcesModal.sub">仅在本机读取日志，不上传任何数据</p>
-        </div>
-        <button id="sourcesClose" class="icon-btn" type="button" aria-label="关闭" data-i18n-aria="common.close">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
-            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-          </svg>
-        </button>
-      </div>
-      <div class="modal-body">
-        <div id="sourcesList" style="display:flex;flex-direction:column;gap:8px;"></div>
-      </div>
-    </div>
-  </div>
-
-  <div id="chartTooltip" class="chart-tooltip" role="tooltip" hidden></div>
-  <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
-
-  <script type="module" src="/js/main.js"></script>
+  <main>
+    <h1 id="title" class="sr"></h1>
+    <div id="banner"></div>
+    <div id="search"></div>
+    <div id="chips" class="chips"></div>
+    <div id="view" class="view"></div>
+  </main>
+  <dialog id="sheet" class="sheet"></dialog>
 </body>
 </html>

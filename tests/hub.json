@@ -1,0 +1,8 @@
+{
+  "origin": "https://hub.example",
+  "timezone": "Australia/Brisbane",
+  "daily": {
+    "coach": "Coach",
+    "notes": "Notes"
+  }
+}

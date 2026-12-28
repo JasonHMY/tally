@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tokenview import db
-from tokenview.ingest import opencode
+from tally import db
+from tally.ingest import opencode
 
 
 def _assistant_data(output=10, created=1797000000000):

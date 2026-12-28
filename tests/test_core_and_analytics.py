@@ -3,11 +3,13 @@
 import datetime as dt
 import json
 import tempfile
+import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-from tokenview import analytics, config, db
+from tally import analytics, config, db
 
 
 class TestConfigAndPricing(unittest.TestCase):
@@ -16,6 +18,15 @@ class TestConfigAndPricing(unittest.TestCase):
             ("Claude Opus 5.5 High", "claude-opus-5-5", "anthropic"),
             ("claude-sonnet-5-5-high", "claude-sonnet-5-5", "anthropic"),
             ("claude-fable-5-1-thinking-high", "claude-fable-5-1", "anthropic"),
+            ("claude-opus-5-6", "claude-opus-5-6", "anthropic"),
+            ("claude-opus-5-6-20261201", "claude-opus-5-6", "anthropic"),
+            ("Claude Sonnet 5.6 (High)", "claude-sonnet-5-6", "anthropic"),
+            ("claude-opus-5", "claude-opus-5", "anthropic"),
+            ("claude-opus-5-20260801", "claude-opus-5", "anthropic"),
+            ("claude-opus-6", "claude-opus-6", "anthropic"),
+            ("gpt-6-3-astra-high", "gpt-6.3-astra", "openai"),
+            ("gpt-6.3-astra", "gpt-6.3-astra", "openai"),
+            ("grok-4.7-build", "grok-4.7", "xai"),
             ("Gemini 4 Neon (XHigh)", "gemini-4-neon", "google"),
             ("gemini-4-neon-high", "gemini-4-neon", "google"),
             ("Gemini 4 Hydrogen (Medium)", "gemini-4-hydrogen", "google"),
@@ -50,6 +61,14 @@ class TestConfigAndPricing(unittest.TestCase):
                 expected_prov,
                 f"infer_provider({got!r})",
             )
+
+    def test_a_new_model_never_borrows_an_older_version_price(self):
+        prices = {"models": {"claude-opus-5": {"input": 5}, "gpt-6.2-sol": {"input": 2}, "gpt-5": {"input": 1}}, "aliases": {}}
+        with mock.patch.object(config, "get_prices", return_value=prices), mock.patch.dict(config._PRICE_CACHE, clear=True):
+            for model in ("claude-opus-5-9", "claude-opus-5.9", "gpt-5.9-luna", "gpt-6.2-sol2"):
+                self.assertIsNone(config.price_for(model), model)
+            self.assertEqual(config.price_for("claude-opus-5-20260801")["input"], 5)
+            self.assertEqual(config.price_for("router/gpt-6.2-sol-high")["input"], 2)
 
     def test_cost_of_5m_vs_1h_and_reported_cost(self):
         price = {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0, "cache_write_1h": 8.0}
@@ -116,7 +135,7 @@ class TestConfigAndPricing(unittest.TestCase):
                 self.assertEqual(json.loads(user_cfg.read_text(encoding="utf-8"))["timezone"], "UTC")
 
     def test_demo_dataset_populates_clean_events(self):
-        from tokenview.demo import populate_demo_db
+        from tally.demo import populate_demo_db
 
         with tempfile.TemporaryDirectory() as td:
             demo_db = Path(td) / "demo.db"
@@ -246,15 +265,12 @@ class TestAnalyticsAndDST(unittest.TestCase):
             db.upsert_sessions(conn, [("antigravity", "sa1", "Neon XHigh Test", ""), ("codex", "sc1", "Codex Test", "")])
             conn.commit()
 
-            ov = analytics.build_overview(conn, {"range": ["7d"]})
-            fps = {(f["fingerprint"], f["raw_model"]): f for f in ov["by_fingerprint"]}
-            self.assertIn(("gemini-4-neon-r", "gemini-4-neon-xhigh"), fps)
-            self.assertTrue(fps[("gemini-4-neon-r", "gemini-4-neon-xhigh")]["is_variant"])
-            self.assertFalse(fps[("gemini-4-neon", "gemini-4-neon-xhigh")]["is_variant"])
-            self.assertFalse(fps[("gpt-6.2-sol", "gpt-6.2-sol (xhigh)")]["is_variant"])
-
-            by_m = {m["id"]: m for m in ov["by_model"]}
-            self.assertEqual(by_m["gemini-4-neon"]["variant_fingerprints"], ["gemini-4-neon-r"])
+            names = analytics.build_names(conn, {"range": ["7d"]})["names"]
+            self.assertEqual({(n["id"], n["model"], n["kind"]): [(e["effort"], e["calls"]) for e in n["efforts"]] for n in names}, {
+                ("gemini-4-neon", "gemini-4-neon", ""): [("xhigh", 1)],
+                ("gemini-4-neon-r", "gemini-4-neon", "variant"): [("xhigh", 1)],
+                ("gpt-6.2-sol", "gpt-6.2-sol", ""): [("xhigh", 1)],
+            })
 
             sess = analytics.build_session(conn, {"source": ["antigravity"], "id": ["sa1"]})
             self.assertEqual(len(sess["fingerprint_switches"]), 1)
@@ -266,6 +282,65 @@ class TestAnalyticsAndDST(unittest.TestCase):
             self.assertEqual(filtered["rows"][0]["fingerprint"], "gemini-4-neon-r")
             self.assertTrue(filtered["rows"][0]["is_variant"])
         finally:
+            conn.close()
+
+    def test_exact_names(self):
+        """The name a provider answers with, apart from what the tools wrap around it."""
+        for model, answered, want in (
+            ("claude-opus-5-6", "claude-opus-5-6", ("claude-opus-5-6", "")),
+            ("claude-haiku-4-5", "claude-haiku-4-5-20251001", ("claude-haiku-4-5-20251001", "dated")),
+            ("gemini-4-argon", "gemini-4-argon-trial", ("gemini-4-argon-trial", "trial")),
+            ("swe-2.1", "devin/swe-2-1-preview", ("swe-2-1-preview", "trial")),
+            ("gemini-4-hydrogen", "gemini-4-hydrogen-tiered-high", ("gemini-4-hydrogen", "")),
+            ("gemini-4-neon", "Gemini 4 Neon (High)", ("gemini-4-neon", "")),
+            ("grok-4.7", "grok-4.7-build-fast", ("grok-4.7-build-fast", "variant")),
+            ("qwen3-preview", "qwen3-preview", ("qwen3-preview", "trial")),
+            ("gemini-4-argon", "gemini-4-argon-persistent", ("gemini-4-argon", "")),
+            ("gemini-4-neon", "gemini-4-neon-preview-high", ("gemini-4-neon-preview", "trial")),
+            ("gemini-4-neon", "gemini-4-neon-preview-low", ("gemini-4-neon-preview", "trial")),
+        ):
+            self.assertEqual(config.exact_name(model, answered), want)
+        for model, raw, want in (
+            ("gpt-6.3-astra", "gpt-6.3-astra (persistent)", "persistent"), ("gemini-4-neon", "gemini-4-neon-xhigh", "xhigh"),
+            ("claude-opus-5-6", "claude-opus-5-6 (max) [fast]", "max"), ("qwen3-max", "qwen3-max", ""),
+            ("gpt-6.2-sol", "gpt-6.2-sol", ""), ("gemini-4-helium", "Gemini 4 Helium (High)", "high"),
+        ):
+            self.assertEqual(config.effort_of(model, raw), want)
+
+    def test_another_name_is_not_another_model(self):
+        """Only two different models of the price list are said to stand in for each other."""
+        for model, answered in (("gpt-5", "router/gpt-5"), ("gpt-5-mini", "gpt-5-mini-20261228"), ("o3", "OpenAI o3"),
+                                ("deepseek-v4.1-flash", "deepseek-v4-1-flash-1017-max"), ("claude-haiku-4-5", "claude-haiku-4-5-20251001"),
+                                ("gemini-4-neon", "Gemini 4 Neon (High)"), ("gemini-4-neon", "")):
+            self.assertEqual(analytics.answerer(model, answered), model)
+            self.assertEqual(analytics.asked_instead(model, answered), set())
+        self.assertEqual(analytics.answerer("gemini-4-neon", "gemini-4-argon-trial"), "gemini-4-argon")
+        self.assertEqual(analytics.asked_instead("claude-sonnet-5-6", "claude-opus-5-6 (max) [fast]"), {"Claude Opus 5.6"})
+        self.assertEqual(analytics.asked_instead("claude-sonnet-5-6", "sonnet"), set())
+
+    def test_names_ever_seen(self):
+        """Another model than the one asked for is told, and a trial name stays listed after the stretch of time looked at."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.db"
+            db.init_db(path)
+            conn = db.open_db(path)
+            now, day = int(dt.datetime.now().timestamp() * 1000), 86_400_000
+            db.insert_events(conn, [
+                db.make_event("old", "antigravity", "s", "Antigravity", "google", "gemini-4-argon-high", "turn", now - 40 * day, 10, 0, 0, 10, raw_model="gemini-4-argon-high", fingerprint="gemini-4-argon-trial"),
+                db.make_event("a", "claude", "s", "Claude Code", "anthropic", "claude-sonnet-5-6", "turn", now, 10, 0, 0, 10, raw_model="claude-opus-5-6 (high)", fingerprint="claude-sonnet-5-6"),
+                db.make_event("b", "antigravity", "s", "Antigravity", "google", "gemini-4-neon", "turn", now, 10, 0, 0, 10, raw_model="MODEL_PLACEHOLDER_M535", fingerprint="gemini-4-neon"),
+                db.make_event("c", "codex", "s", "Codex", "openai", "gpt-6-astra", "turn", now, 10, 0, 0, 10, raw_model="gpt-6-astra (ultra)", fingerprint="gpt-6-astra"),
+                db.make_event("d", "antigravity", "s", "Antigravity", "google", "gemini-4-neon", "turn", now, 10, 0, 0, 10, raw_model="gemini-4-neon-high", fingerprint="gemini-4-argon"),
+            ])
+            conn.commit()
+            answer = analytics.build_names(conn, {"range": ["24h"]})
+            self.assertEqual({n["id"]: n["asked"] for n in answer["names"]}, {"claude-sonnet-5-6": ["Claude Opus 5.6"], "gemini-4-neon": [], "gpt-6-astra": [], "gemini-4-argon": ["Gemini 4 Neon"]})
+            seen = {n["id"]: n for n in answer["seen"]}
+            self.assertEqual(set(seen), {"gemini-4-argon-trial", "claude-sonnet-5-6", "gemini-4-neon", "gpt-6-astra", "gemini-4-argon"})
+            # Another model answered: it is called by its own name, and counted where the call is counted.
+            self.assertEqual([seen["gemini-4-argon"][k] for k in ("label", "model", "kind")], ["Gemini 4 Argon", "gemini-4-neon", ""])
+            self.assertEqual((seen["gemini-4-argon-trial"]["first"], seen["gemini-4-argon-trial"]["kind"]), (now - 40 * day, "trial"))
+            self.assertEqual(answer["since"], now - 40 * day)
             conn.close()
 
     def test_custom_timezones_fixed_offsets_and_case_insensitive_iana(self):
@@ -342,6 +417,30 @@ class TestAnalyticsAndDST(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_copies_of_a_project_count_as_one(self):
+        """Work copies, subfolders and other machines' paths belong to the project, in the list and in the filter."""
+        same = ("/Users/a/Developer/Shop", "/Users/a/Desktop/Shop/api/src", "/Users/a/.t3/worktrees/Shop/t3-1-2",
+                "/Users/a/.codex/worktrees/fix/Shop", "/var/lib/openbot/Developer/Shop", "/Users/a/Developer/Shop/.claude/worktrees/x")
+        self.assertEqual({analytics.project_key(p) for p in same + ("Shop",)}, {"Shop"})
+        for path in ("/Users/a/.t3/scratch/2026-11-23-x", "/private/tmp", "/tmp/x/y", "/var/folders/lt/_7/T/agents-Un/antigravity"):
+            self.assertEqual(analytics.project_key(path), "临时文件夹")
+        self.assertEqual([analytics.project_label(p) for p in ("/Users/a", "/Users/a/.agents", "/srv/x/y", "")], ["~", ".agents", "y", "未记录"])
+        now = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            db.init_db(Path(tmp) / "t.db")
+            with closing(db.open_db(Path(tmp) / "t.db")) as conn:
+                for i, path in enumerate(same + ("/Users/a/Developer/Other",)):
+                    db.insert_events(conn, [db.make_event("e%d" % i, "claude", "s%d" % i, "Claude Code", "anthropic", "claude-opus-5-6", "turn", now, 1, 0, 0, 0)])
+                    db.upsert_sessions(conn, [("claude", "s%d" % i, "t", path)])
+                answer = analytics.build_overview(conn, {"range": ["24h"]})
+                self.assertEqual([(p["id"], p["tokens"], p["sessions"]) for p in answer["by_project"]], [("Shop", 6, 6), ("Other", 1, 1)])
+                for picked in ("Shop", same[2]):
+                    self.assertEqual(analytics.build_overview(conn, {"range": ["24h"], "project": [picked]})["totals"]["tokens"], 6)
+                light = analytics.build_overview(conn, {"range": ["24h"], "lists": ["0"]})
+                self.assertEqual((light["totals"], light["sessions_total"]), (answer["totals"], 7))
+                self.assertEqual({**light, "generated_at": 0}, {k: v for k, v in {**answer, "generated_at": 0}.items() if k in light})
+                self.assertFalse({"by_session", "by_project"} & set(light))
+
     def test_model_speed_metrics_sorting_and_outlier_guard(self):
         now_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
         conn = db.open_db(self.db_path)
@@ -368,6 +467,12 @@ class TestAnalyticsAndDST(unittest.TestCase):
             self.assertEqual(g["decode_tps"], 200.0)
             self.assertEqual(g["avg_ttft_ms"], 3450)
             self.assertEqual(g["avg_duration_ms"], 5000)
+            self.assertEqual(g["times"], [600, 3000, 6900, 2, 1000, 10000])
+            hours = [b for b in ov["buckets"] if b["calls"]]
+            self.assertEqual([sum(v) for v in zip(*(b["times_by_model"]["gemini-4-neon"] for b in hours))], g["times"])
+            self.assertEqual([sum(v) for v in zip(*(b["parts_by_model"]["gemini-4-neon"] for b in hours))],
+                             [g[key] for key in ("calls", "input", "cache_read", "cache_write", "output", "unpriced")])
+            self.assertFalse(any("deepseek-v4.1-flash" in b["times_by_model"] for b in hours))
 
             # claude-opus-5-5: 250 / 5s = 50.0 tok/s, no TTFT
             c = by_m["claude-opus-5-5"]
@@ -408,6 +513,58 @@ class TestAnalyticsAndDST(unittest.TestCase):
             self.assertEqual(sess["turns"][0]["tps"], 150.0)
             self.assertEqual(sess["turns"][0]["decode_tps"], 200.0)
         finally:
+            conn.close()
+
+    def test_long_prompts_cost_the_long_price_everywhere(self):
+        price = {"label": "M", "input": 1.0, "output": 10.0, "cache_read": 0.0, "cache_write": 0.0,
+                 "long": {"over": 272000, "input": 2.0, "output": 15.0, "cache_read": 0.0, "cache_write": 0.0}}
+        prices = {"providers": {}, "models": {"m": price}, "aliases": {}}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "get_prices", return_value=prices), \
+                mock.patch.object(analytics, "get_prices", return_value=prices), mock.patch.dict(config._PRICE_CACHE, clear=True):
+            path = Path(tmp) / "t.db"
+            db.init_db(path)
+            conn = db.open_db(path)
+            now = int(dt.datetime.now().timestamp() * 1000)
+            db.insert_events(conn, [
+                db.make_event("short", "codex", "s", "Codex", "openai", "m", "turn", now, 272_000, 0, 0, 100_000),
+                db.make_event("long", "codex", "s", "Codex", "openai", "m", "turn", now, 1_000_000, 0, 0, 100_000),
+            ])
+            want = (0.272 + 1.0) + (2.0 + 1.5)
+            ov = analytics.build_overview(conn, {})
+            for name, got in {
+                "totals": ov["totals"]["cost"], "range": ov["range_totals"]["cost"], "model": ov["by_model"][0]["cost"],
+                "session": ov["by_session"][0]["cost"], "machine": sum(d["cost"] for d in ov["by_device"]),
+                "bucket": sum(b["cost"] for b in ov["buckets"]), "hour": sum(h["cost"] for h in ov["hourly_profile"]),
+                "context": sum(b["cost"] for b in ov["context_histogram"]), "name": sum(n["cost"] for n in analytics.build_names(conn, {})["names"]),
+                "detail": analytics.build_session(conn, {"id": ["s"]})["totals"]["cost"],
+                "calls": sum(r["cost"] for r in analytics.build_calls(conn, {"sort": ["cost"]})["rows"]),
+            }.items():
+                self.assertAlmostEqual(got, want, places=5, msg=name)
+            self.assertEqual([r["id"] for r in analytics.build_calls(conn, {"sort": ["cost"]})["rows"]], ["long", "short"])
+            conn.close()
+
+    def test_usage_by_machine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.db"
+            db.init_db(path)
+            conn = db.open_db(path)
+            now = int(dt.datetime.now().timestamp() * 1000)
+            for i, (device, tokens) in enumerate((("laptop", 600), ("server", 300), ("account", 100))):
+                source = "cursor" if device == "account" else "claude"
+                conn.execute(db.upsert_sql(("device",)), db.make_event(
+                    "e%d" % i, source, "s%d" % i, source, "x", "m", "turn", now, tokens, 0, 0, 0) + (device,))
+            conn.execute("INSERT INTO devices (id, seen) VALUES ('laptop', ?), ('server', ?)", (now, now - 5 * 3_600_000))
+
+            both = analytics.build_overview(conn, {})
+            self.assertEqual([(d["id"], d["tokens"], d["state"]) for d in both["by_device"]],
+                             [("laptop", 600, "ok"), ("desktop", 0, "never"), ("server", 300, "stale"), ("account", 100, "account")])
+            one = analytics.build_overview(conn, {"device": ["server"]})
+            self.assertEqual(one["totals"]["tokens"], 300)
+            self.assertEqual(len(one["by_device"]), 4)  # the others stay visible
+            self.assertEqual(one["active_filters"][0]["label"], "服务器")
+            self.assertEqual(one["by_session"][0]["devices"], ["server"])
+            calls = analytics.build_calls(conn, {"device": ["laptop"]})
+            self.assertEqual([r["device"] for r in calls["rows"]], ["laptop"])
             conn.close()
 
 

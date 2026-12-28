@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""TokenView CLI entrypoint.
+"""Tally on one machine: read its logs and show the page on localhost. `hub.py` is the page for all machines."""
 
-Kept thin so launchd (see `contrib/launchd/com.tokenview.server.plist.example`) and `./run.sh` keep the exact
-same command line while all logic lives cleanly under `tokenview/`.
-"""
-
-from tokenview.http_server import main
+from tally.http_server import main
 
 if __name__ == "__main__":
     main()

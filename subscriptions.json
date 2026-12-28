@@ -51,6 +51,16 @@
       "monthly": null
     },
     {
+      "id": "grok",
+      "label": "Grok",
+      "vendor": "xAI",
+      "plan": "Grok CLI",
+      "sources": [
+        "grok"
+      ],
+      "monthly": null
+    },
+    {
       "id": "cursor",
       "label": "Cursor",
       "vendor": "Cursor",

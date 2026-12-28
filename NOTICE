@@ -5,5 +5,6 @@ Tally is a modified version of TokenView
 Copyright 2026 TokenView Contributors
 https://github.com/Fei2411/TokenView (commit 943036e3bc4d41215717bedcaa0ce5b020c240cd)
 licensed under the Apache License, Version 2.0 (see LICENSE).
+LICENSE is the official text. The copy that came with TokenView differs from it in some words and is in the git history.
 
 Every file that comes from TokenView has been changed or renamed in this project; the git history starts with TokenView's own and shows what changed.

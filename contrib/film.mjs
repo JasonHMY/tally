@@ -1,7 +1,7 @@
 // The short film of the menu bar panel, from the real page over made-up data, picture by picture. Needs Chrome and ffmpeg.
 //   TZ=America/Los_Angeles TALLY_HUB_CONFIG=/dev/null python3 server.py --demo --port 8798    (somewhere where the day is nearly over)
 //   node contrib/film.mjs en film.mp4 [seconds of single pictures instead, like 0,1.5,3]
-// For the README:  ffmpeg -i film.mp4 -vf fps=25,scale=720:-2 frames/%05d.png && img2webp -loop 0 -lossy -q 70 -m 3 -d 40 frames/*.png -o docs/screenshots/film.webp
+// For the README:  ffmpeg -i film.mp4 -vf fps=25,scale=720:-2 frames/%05d.png && img2webp -loop 0 -kmin 2 -kmax 4 -lossy -q 70 -m 4 -d 40 frames/*.png -o docs/screenshots/film.webp
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";

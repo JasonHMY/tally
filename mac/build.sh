@@ -25,18 +25,18 @@ UV_PYTHON_INSTALL_DIR="$out/python" uv python install -q --no-bin --no-config 3.
 cp -R "$out"/python/cpython-3.14.*/ "$inside/python"
 cd "$inside/python"
 rm -rf include share lib/tcl* lib/tk* lib/itcl* lib/thread* lib/libtcl* lib/libpython* lib/pkgconfig
-(cd bin && find . ! -name python3.14 -type f -delete -o -type l -delete)
+(cd bin && find . ! -name python3.14 -type f -delete -o -type l -delete && mv python3.14 python3) # Source.swift starts it by this name
 (cd lib/python3.14 && rm -rf site-packages/* ensurepip idlelib tkinter turtledemo turtle.py pydoc_data config-3.14* lib-dynload/_tkinter*)
 find "$inside" -name __pycache__ -prune -exec rm -rf {} +
 # Compiled here, since nothing may be written into a signed app. Compiled files are used without looking at the dates.
-bin/python3.14 -I -m compileall -q --invalidation-mode unchecked-hash lib/python3.14 "$inside/tally/tally"
+bin/python3 -I -m compileall -q --invalidation-mode unchecked-hash lib/python3.14 "$inside/tally/tally"
 cd "$OLDPWD"
 
 # Without an identity the hardened runtime would not let Python load its own parts.
 sign() {
   codesign --force $([ "$identity" = - ] || echo "--timestamp --options runtime") --sign "$identity" "$@" 2> "$out/sign.log" || { cat "$out/sign.log" >&2; exit 1; }
 }
-sign "$inside"/python/lib/python3.14/lib-dynload/*.so "$inside/python/bin/python3.14"
+sign "$inside"/python/lib/python3.14/lib-dynload/*.so "$inside/python/bin/python3"
 sign "$app"
 codesign --verify --deep --strict "$app"
 

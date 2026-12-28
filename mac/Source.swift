@@ -37,10 +37,11 @@ import AppKit
         let port = try freePort()
         let files = FileManager.default
         try files.createDirectory(at: Self.folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try files.createDirectory(at: Self.log.deletingLastPathComponent(), withIntermediateDirectories: true)
         files.createFile(atPath: Self.log.path, contents: nil, attributes: [.posixPermissions: 0o600])
         let resources = Bundle.main.resourceURL!
         let (server, hold, said) = (Process(), Pipe(), Pipe())
-        server.executableURL = resources.appending(path: "python/bin/python3.12")
+        server.executableURL = resources.appending(path: "python/bin/python3")
         server.arguments = ["-B", "-E", "-s", "-u", resources.appending(path: "tally/server.py").path,
                             "--port", String(port), "--data-dir", Self.folder.path, "--tied"]
         server.currentDirectoryURL = Self.folder
@@ -80,7 +81,7 @@ import AppKit
     private func freePort() throws -> Int {
         let usual = Array(47877...47896)
         for port in ([Preferences.port].filter(usual.contains) + usual) where isFree(port) {
-            Preferences.port = port
+            if port != Preferences.port { Preferences.port = port }
             return port
         }
         throw CocoaError(.featureUnsupported)

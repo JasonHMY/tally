@@ -16,6 +16,8 @@ python3 -m unittest discover -s tests -t . -v           # one after the other
 TALLY_RECONCILE=1 python3 -m unittest tests.test_http_and_reconcile -v   # also read your own logs, into a temporary database
 ```
 
+`sh mac/build.sh && sh mac/check.sh` builds the Mac app and starts it once with an empty home folder.
+
 `python3 server.py --demo --port 8798` shows the page with made-up data. While it runs, `node contrib/pictures.mjs` takes the pictures of the README.
 
 ## Updating Model Prices

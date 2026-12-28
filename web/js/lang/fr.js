@@ -159,6 +159,8 @@ export default {
   "empty.filtered": "Rien ne correspond à ces filtres",
   "empty.search": "Aucun résultat",
   "empty.30d": "Afficher 30 jours",
+  "demo": "Ces chiffres sont un exemple",
+  "demo.mine": "Voir les miens",
   "down": "Serveur injoignable",
   "down.old": "Serveur injoignable ; ces chiffres datent de {time}",
   "error": "Erreur du serveur : {msg}",

@@ -159,6 +159,8 @@ export default {
   "empty.filtered": "Nada coincide con estos filtros",
   "empty.search": "Sin resultados",
   "empty.30d": "Ver 30 días",
+  "demo": "Estas cifras son un ejemplo",
+  "demo.mine": "Ver las mías",
   "down": "No se puede conectar con el servidor",
   "down.old": "No se puede conectar con el servidor; última actualización: {time}",
   "error": "Error del servidor: {msg}",

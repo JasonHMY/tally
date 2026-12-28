@@ -1,6 +1,6 @@
 /* Tally: state, address, loading, and what a tap does. */
 
-import { inPanel, tell } from "./app.js";
+import { inApp, inPanel, tell } from "./app.js";
 import { fetchCalls, fetchConfig, fetchNames, fetchOverview, saveModelPrice, saveTimezone } from "./api.js";
 import { press, showBrand } from "./brand.js";
 import { fold } from "./buckets.js";
@@ -207,7 +207,7 @@ function searchRow() {
 }
 
 function banner(ctx) {
-  if (!failure) return "";
+  if (!failure) return inApp && config?.demo ? `<div class="banner calm"><p>${esc(t("demo"))}</p><button type="button" class="btn" data-act="app" data-val="mine">${esc(t("demo.mine"))}</button></div>` : "";
   const text = failure.status ? t("error", { msg: failure.message }) : ctx.d ? t("down.old", { time: fmtClock(ctx.d.generated_at) }) : t("down");
   return `<div class="banner" role="alert"><p>${esc(text)}</p><button type="button" class="btn" data-act="retry">${esc(t("retry"))}</button></div>`;
 }

@@ -1,5 +1,6 @@
 Tally.app holds a Python built by python-build-standalone (https://github.com/astral-sh/python-build-standalone).
 These are the licences of Python and of the libraries built into it.
+Changed: parts that Tally does not need are left out, and urllib.parse does not know the scheme Apple installs apps from the web with.
 
 
 ======== cpython ========

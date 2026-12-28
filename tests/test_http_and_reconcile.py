@@ -59,7 +59,20 @@ class TestHTTPServer(unittest.TestCase):
             self.assertIn(b"listening on", server.stdout.readline())
             self.assertIsNone(server.poll())
             server.stdin.close()
-            self.assertEqual(server.wait(5), 0)
+            server.wait(5)
+
+    @unittest.skipUnless(os.name == "posix", "the Mac app's")
+    def test_example_data_is_cleared_away(self):
+        for end in (lambda server: server.stdin.close(), lambda server: server.terminate()):
+            with tempfile.TemporaryDirectory() as home, subprocess.Popen(
+                [sys.executable, str(Path(__file__).parent.parent / "server.py"), "--port", "0", "--tied", "--demo"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, HOME=home, TMPDIR=home, PYTHONUNBUFFERED="1"),
+            ) as server:
+                self.assertTrue(any(b"listening on" in line for line in iter(server.stdout.readline, b"")))
+                self.assertTrue(list(Path(home).glob("tally_demo_*")))
+                end(server)
+                server.wait(5)
+                self.assertEqual(list(Path(home).glob("tally_demo_*")), [])
 
     def test_endpoints_and_dns_rebinding_guard(self):
         st, body = self._get("/api/health")

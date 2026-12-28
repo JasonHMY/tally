@@ -2,10 +2,17 @@ import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
+    enum Place {
+        case here, elsewhere, example
+        static var now: Place { Preferences.example ? .example : Preferences.address != nil ? .elsewhere : .here }
+    }
+
     var changed: () -> Void
+    var ask: () -> Void
     var figureChanged: () -> Void
 
-    @State private var elsewhere = Preferences.address != nil
+    @State private var place = Place.now
+    @State private var folder = Folder.url
     @State private var address = Preferences.address?.absoluteString ?? ""
     @State private var figure = Preferences.figure
     @State private var atLogin = SMAppService.mainApp.status == .enabled
@@ -14,15 +21,26 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
-                Picker(t("Data from"), selection: $elsewhere) {
-                    Text(t("This Mac")).tag(false)
-                    Text(t("Another Tally page")).tag(true)
+                Picker(t("Data from"), selection: $place) {
+                    Text(t("This Mac")).tag(Place.here)
+                    Text(t("Another Tally page")).tag(Place.elsewhere)
+                    Text(t("Example Data")).tag(Place.example)
                 }
-                .onChange(of: elsewhere) {
+                .onChange(of: place) {
                     problem = ""
-                    if !elsewhere { use(nil) } else if let url = pageAddress(address) { use(url) }
+                    switch place {
+                    case .here: use(nil)
+                    case .elsewhere: if let url = pageAddress(address) { use(url) }
+                    case .example: use(Preferences.address, example: true)
+                    }
                 }
-                if elsewhere {
+                if place == .here, Folder.isAsked {
+                    LabeledContent(t("Folder")) {
+                        if let folder { Text(verbatim: folder.path).lineLimit(1).truncationMode(.middle) }
+                        Button(t("Choose…"), action: ask)
+                    }
+                }
+                if place == .elsewhere {
                     TextField(t("Address"), text: $address, prompt: Text(verbatim: "https://tally.example"))
                         .autocorrectionDisabled()
                         .onSubmit(save)
@@ -44,8 +62,12 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 420)
         .fixedSize()
-        .onDisappear { if elsewhere { save() } }
+        .onAppear(perform: refresh)
+        .onReceive(NotificationCenter.default.publisher(for: .place)) { _ in refresh() }
+        .onDisappear { if place == .elsewhere { save() } }
     }
+
+    private func refresh() { (place, folder) = (Place.now, Folder.url) }
 
     private var wrong: String { t("This address does not work. It has to start with https://.") }
 
@@ -59,9 +81,9 @@ struct SettingsView: View {
         use(url)
     }
 
-    private func use(_ url: URL?) {
-        guard url != Preferences.address else { return }
-        Preferences.address = url
+    private func use(_ url: URL?, example: Bool = false) {
+        guard url != Preferences.address || example != Preferences.example else { return }
+        (Preferences.address, Preferences.example) = (url, example)
         changed()
     }
 

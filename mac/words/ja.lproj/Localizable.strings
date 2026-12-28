@@ -30,3 +30,13 @@
 "Icon only" = "アイコンのみ";
 "Open at login" = "ログイン時に開く";
 "This address does not work. It has to start with https://." = "このアドレスは使えません。https:// で始まる必要があります。";
+"Your coding tools keep their logs in your home folder. Tally only reads them, and nothing leaves this Mac." = "開発ツールの記録はホームフォルダにあります。\nTally は読み取るだけで、何もこの Mac の外に送りません。";
+"Allow Access…" = "アクセスを許可…";
+"Allow Tally to read your home folder." = "Tally にホームフォルダの読み取りを許可してください。";
+"Allow" = "許可";
+"Example Data" = "サンプルデータ";
+"Folder" = "フォルダ";
+"Choose…" = "選択…";
+"Every token, counted" = "すべてのトークンを数える";
+"Look at example data first" = "まずサンプルデータを見る";
+"Please choose your home folder, %@." = "ホームフォルダ「%@」を選んでください。";

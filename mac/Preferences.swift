@@ -12,6 +12,17 @@ enum Preferences {
         set { store.set(newValue?.absoluteString, forKey: "address") }
     }
 
+    /// Made-up numbers instead of either.
+    static var example: Bool {
+        get { store.bool(forKey: "example") }
+        set { store.set(newValue, forKey: "example") }
+    }
+
+    static var folder: Data? {
+        get { store.data(forKey: "folder") }
+        set { store.set(newValue, forKey: "folder") }
+    }
+
     static var figure: Figure {
         get { store.string(forKey: "figure").flatMap(Figure.init) ?? .cost }
         set { store.set(newValue.rawValue, forKey: "figure") }

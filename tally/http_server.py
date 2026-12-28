@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import signal
 import sys
 import tempfile
 import threading
@@ -207,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/api/health":
                 payload = {"ok": True, "version": VERSION, "db": str(db_path or _cfg.DB_PATH)}
             elif parsed.path == "/api/config":
-                payload = config_payload()
+                payload = {**config_payload(), "demo": getattr(self.server, "demo", False)}
             elif parsed.path in ("/api/overview", "/api/calls", "/api/names", "/api/session"):
                 if allow_ingest:
                     ensure_fresh(
@@ -256,7 +257,7 @@ def stop_with_parent():
     def wait():
         while os.read(sys.stdin.fileno(), 1024):
             pass
-        os._exit(0)
+        os.kill(os.getpid(), signal.SIGTERM)
 
     threading.Thread(target=wait, daemon=True).start()
 
@@ -281,6 +282,7 @@ def main(argv=None):
         if args.demo:
             from .demo import populate_demo_db
 
+            signal.signal(signal.SIGTERM, lambda *_: (demo_ctx and demo_ctx.cleanup(), os._exit(0)))
             demo_ctx = tempfile.TemporaryDirectory(prefix="tally_demo_")
             set_data_dir(demo_ctx.name)
             db_target = str(Path(demo_ctx.name) / "tally.db")
@@ -307,6 +309,7 @@ def main(argv=None):
             db_path=db_target,
             allow_ingest=allow_ingest,
         )
+        server.demo = args.demo
         print("Tally %s listening on http://%s:%d" % (VERSION, args.host, args.port), flush=True)
         try:
             server.serve_forever()

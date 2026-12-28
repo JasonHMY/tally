@@ -1,6 +1,8 @@
 """Incremental OpenCode ingestion tests (time_updated cursors on modern schema)."""
 
 import json
+import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -169,6 +171,22 @@ class TestOpenCodeIncremental(unittest.TestCase):
         self.conn.commit()
         rows = self._events()
         self.assertEqual(set(rows), {"opencode:msg:om1"})
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid(), "root and Windows may write there all the same")
+    def test_a_folder_that_may_only_be_read(self):
+        """As in the App Store's sandbox: SQLite cannot put its two files next to a database that was left closed."""
+        folder = self.root / "opencode"
+        folder.mkdir()
+        self.oc_db = Path(shutil.copy(self.oc_db, folder))
+        sc = sqlite3.connect(str(self.oc_db))
+        sc.execute("PRAGMA journal_mode=WAL")
+        sc.close()
+        folder.chmod(0o555)
+        try:
+            opencode.ingest(self.conn, db_path=self.oc_db)
+        finally:
+            folder.chmod(0o755)
+        self.assertEqual(self._events()["opencode:msg:m1"]["output"], 10)
 
 
 if __name__ == "__main__":

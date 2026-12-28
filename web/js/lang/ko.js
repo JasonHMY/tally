@@ -159,6 +159,8 @@ export default {
   "empty.filtered": "조건에 맞는 사용량이 없습니다",
   "empty.search": "검색 결과가 없습니다",
   "empty.30d": "30일 보기",
+  "demo": "예시 숫자입니다",
+  "demo.mine": "내 데이터 보기",
   "down": "서버에 연결할 수 없습니다",
   "down.old": "서버에 연결할 수 없습니다. 아래는 {time} 기준 수치입니다",
   "error": "서버 오류: {msg}",

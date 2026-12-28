@@ -10,10 +10,12 @@ final class PageController: NSViewController, WKNavigationDelegate, WKUIDelegate
     var act: (String) -> Void = { _ in }
 
     private lazy var web = makeWeb()
+    private let icon = NSImageView(image: NSApp.applicationIconImage)
+    private let headline = NSTextField(wrappingLabelWithString: "")
     private let word = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
     private lazy var again = NSButton(title: "", target: self, action: #selector(retry))
-    private lazy var settings = NSButton(title: "", target: self, action: #selector(openSettings))
+    private lazy var other = NSButton(title: "", target: self, action: #selector(goElsewhere))
     private var page: URL?
     private var loading: WKNavigation?
 
@@ -36,14 +38,22 @@ final class PageController: NSViewController, WKNavigationDelegate, WKUIDelegate
     }
 
     override func loadView() {
+        let large = kind == .window
         spinner.style = .spinning
         spinner.controlSize = .small
-        word.alignment = .center
+        icon.setAccessibilityElement(false)
+        headline.font = .systemFont(ofSize: large ? 28 : 20, weight: .semibold)
+        word.font = .systemFont(ofSize: large ? 15 : 13)
         word.textColor = .secondaryLabelColor
-        let buttons = NSStackView(views: [again, settings])
-        let notice = NSStackView(views: [spinner, word, buttons])
+        (headline.alignment, word.alignment) = (.center, .center)
+        again.controlSize = .large
+        other.isBordered = false
+        other.contentTintColor = .secondaryLabelColor
+        let notice = NSStackView(views: [icon, headline, word, spinner, again, other])
         notice.orientation = .vertical
         notice.spacing = 12
+        notice.setCustomSpacing(large ? 20 : 12, after: icon)
+        notice.setCustomSpacing(large ? 28 : 20, after: word)
         view = NSView()
         for child in [notice, web] {
             child.translatesAutoresizingMaskIntoConstraints = false
@@ -53,7 +63,9 @@ final class PageController: NSViewController, WKNavigationDelegate, WKUIDelegate
             web.leadingAnchor.constraint(equalTo: view.leadingAnchor), web.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             web.topAnchor.constraint(equalTo: view.topAnchor), web.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             notice.centerXAnchor.constraint(equalTo: view.centerXAnchor), notice.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            word.widthAnchor.constraint(lessThanOrEqualToConstant: 280),
+            icon.widthAnchor.constraint(equalToConstant: large ? 112 : 72), icon.heightAnchor.constraint(equalTo: icon.widthAnchor),
+            headline.widthAnchor.constraint(lessThanOrEqualToConstant: large ? 520 : 340),
+            word.widthAnchor.constraint(lessThanOrEqualToConstant: large ? 420 : 340),
         ])
         if kind == .window {
             let strip = DragStrip()
@@ -70,6 +82,9 @@ final class PageController: NSViewController, WKNavigationDelegate, WKUIDelegate
     func update() {
         guard isViewLoaded else { return }
         switch source.state {
+        case .asking:
+            leave()
+            say(t("Your coding tools keep their logs in your home folder. Tally only reads them, and nothing leaves this Mac."), asks: t("Every token, counted"))
         case .starting:
             leave()
             say(t("Reading the logs on this Mac. The first time takes a few minutes."), busy: true)
@@ -99,25 +114,32 @@ final class PageController: NSViewController, WKNavigationDelegate, WKUIDelegate
 
     private let blank = URLRequest(url: URL(string: "about:blank")!)
 
-    private func say(_ text: String, busy: Bool = false) {
+    /// `asks` is the headline of the very first screen, where the one thing to do comes before everything else.
+    private func say(_ text: String, busy: Bool = false, asks: String? = nil) {
         web.isHidden = true
-        word.stringValue = text
-        word.isHidden = text.isEmpty
+        (headline.stringValue, headline.isHidden) = (asks ?? "", asks == nil)
+        (word.stringValue, word.isHidden, icon.isHidden) = (text, text.isEmpty, text.isEmpty) // only a moment without words
         busy ? spinner.startAnimation(nil) : spinner.stopAnimation(nil)
         spinner.isHidden = !busy
-        (again.title, settings.title) = (t("Try Again"), t("Settings…"))
-        (again.isHidden, settings.isHidden) = (busy, busy)
+        again.title = asks != nil ? t("Allow Access…") : t("Try Again")
+        other.title = asks != nil ? t("Look at example data first") : t("Settings…")
+        (again.isHidden, other.isHidden) = (busy, busy)
+        again.keyEquivalent = asks != nil ? "\r" : ""
     }
 
     @objc private func retry() {
-        if case .ready(let address) = source.state { load(address) } else { source.start() }
+        switch source.state {
+        case .ready(let address): load(address)
+        case .asking: source.ask()
+        default: source.start()
+        }
     }
 
     #if DEBUG
     func run(_ script: String) { web.evaluateJavaScript(script) }
     #endif
 
-    @objc private func openSettings() { act("settings") }
+    @objc private func goElsewhere() { act(source.state == .asking ? "example" : "settings") }
 
     // MARK: the page
 

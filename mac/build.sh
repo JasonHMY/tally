@@ -27,6 +27,9 @@ cd "$inside/python"
 rm -rf include share lib/tcl* lib/tk* lib/itcl* lib/thread* lib/libtcl* lib/libpython* lib/pkgconfig
 (cd bin && find . ! -name python3.14 -type f -delete -o -type l -delete && mv python3.14 python3) # Source.swift starts it by this name
 (cd lib/python3.14 && rm -rf site-packages/* ensurepip idlelib tkinter turtledemo turtle.py pydoc_data config-3.14* lib-dynload/_tkinter*)
+# The App Store turns away every app with this name in it, used or not. Python has --with-app-store-compliance for it.
+sed -i '' "s/, 'itms-services'//; s/'itms-services', *//" "$inside/python/lib/python3.14/urllib/parse.py"
+if grep -rq itms-services "$inside"; then echo "itms-services is still in Python" >&2; exit 1; fi
 find "$inside" -name __pycache__ -prune -exec rm -rf {} +
 # Compiled here, since nothing may be written into a signed app. Compiled files are used without looking at the dates.
 bin/python3 -I -m compileall -q --invalidation-mode unchecked-hash lib/python3.14 "$inside/tally/tally"

@@ -159,6 +159,8 @@ export default {
   "empty.filtered": "Nichts passt zu diesen Filtern",
   "empty.search": "Nichts gefunden",
   "empty.30d": "30 Tage zeigen",
+  "demo": "Das sind Beispielzahlen",
+  "demo.mine": "Meine zeigen",
   "down": "Server nicht erreichbar",
   "down.old": "Server nicht erreichbar; diese Zahlen sind von {time}",
   "error": "Serverfehler: {msg}",

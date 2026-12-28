@@ -30,3 +30,13 @@
 "Icon only" = "아이콘만";
 "Open at login" = "로그인 시 열기";
 "This address does not work. It has to start with https://." = "이 주소는 사용할 수 없습니다. https://로 시작해야 합니다.";
+"Your coding tools keep their logs in your home folder. Tally only reads them, and nothing leaves this Mac." = "코딩 도구의 기록은 홈 폴더에 있습니다. Tally는 읽기만 하며, 이 Mac 밖으로 아무것도 보내지 않습니다.";
+"Allow Access…" = "접근 허용…";
+"Allow Tally to read your home folder." = "Tally가 홈 폴더를 읽도록 허용하세요.";
+"Allow" = "허용";
+"Example Data" = "예시 데이터";
+"Folder" = "폴더";
+"Choose…" = "선택…";
+"Every token, counted" = "모든 토큰을 셉니다";
+"Look at example data first" = "먼저 예시 데이터 보기";
+"Please choose your home folder, %@." = "홈 폴더 ‘%@’을(를) 선택하세요.";

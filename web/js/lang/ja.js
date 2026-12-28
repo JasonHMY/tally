@@ -159,6 +159,8 @@ export default {
   "empty.filtered": "この条件に合う使用はありません",
   "empty.search": "見つかりませんでした",
   "empty.30d": "30日を表示",
+  "demo": "これはサンプルの数値です",
+  "demo.mine": "自分のデータを見る",
   "down": "サーバーに接続できません",
   "down.old": "サーバーに接続できません。以下は {time} 時点の数値です",
   "error": "サーバーエラー：{msg}",

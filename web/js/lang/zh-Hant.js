@@ -159,6 +159,8 @@ export default {
   "empty.filtered": "這樣篩選下沒有用量",
   "empty.search": "沒有找到",
   "empty.30d": "看 30 天",
+  "demo": "這些是範例數字",
+  "demo.mine": "看我自己的",
   "down": "連不上伺服器",
   "down.old": "連不上伺服器，下面是 {time} 的數字",
   "error": "伺服器出錯了：{msg}",

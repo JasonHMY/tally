@@ -13,7 +13,7 @@ try:
 except ImportError:  # Python < 3.9
     zoneinfo = None
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 _PKG_DIR = Path(__file__).resolve().parent
 _ASSETS = _PKG_DIR / "_assets"

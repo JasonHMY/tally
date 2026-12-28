@@ -30,3 +30,13 @@
 "Icon only" = "Nur das Symbol";
 "Open at login" = "Bei der Anmeldung öffnen";
 "This address does not work. It has to start with https://." = "Diese Adresse funktioniert nicht. Sie muss mit https:// beginnen.";
+"Your coding tools keep their logs in your home folder. Tally only reads them, and nothing leaves this Mac." = "Die Programmierwerkzeuge legen ihre Protokolle in deinem Benutzerordner ab. Tally liest sie nur, und nichts verlässt diesen Mac.";
+"Allow Access…" = "Zugriff erlauben …";
+"Allow Tally to read your home folder." = "Erlaube Tally, deinen Benutzerordner zu lesen.";
+"Allow" = "Erlauben";
+"Example Data" = "Beispieldaten";
+"Folder" = "Ordner";
+"Choose…" = "Auswählen …";
+"Every token, counted" = "Jedes Token gezählt";
+"Look at example data first" = "Erst Beispieldaten ansehen";
+"Please choose your home folder, %@." = "Bitte wähle deinen Benutzerordner „%@“.";

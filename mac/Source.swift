@@ -1,8 +1,9 @@
 import AppKit
 
-/// Where the page comes from: a server started here, which reads this Mac's own logs, or another Tally's address.
+/// Where the page comes from: a server started here, which reads this Mac's own logs or makes up some, or another
+/// Tally's address.
 @MainActor final class Source {
-    enum State: Equatable { case starting, ready(URL), failed(String) }
+    enum State: Equatable { case asking, starting, ready(URL), failed(String) }
 
     private(set) var state = State.starting { didSet { if state != oldValue { changed() } } }
     var changed: () -> Void = {}
@@ -16,9 +17,29 @@ import AppKit
 
     func start() {
         stop()
-        if let address = Preferences.address { state = .ready(address); return }
+        if !Preferences.example {
+            if let address = Preferences.address { state = .ready(address); return }
+            guard Folder.open() else { state = .asking; return }
+        }
         state = .starting
         do { try serve() } catch { state = .failed(error.localizedDescription) }
+    }
+
+    /// May this Mac's logs be read? Only the version from the App Store has to ask.
+    func ask() {
+        let panel = NSOpenPanel()
+        (panel.canChooseFiles, panel.canChooseDirectories, panel.showsHiddenFiles) = (false, true, true)
+        panel.directoryURL = Folder.home
+        panel.message = t("Allow Tally to read your home folder.")
+        panel.prompt = t("Allow")
+        let check = Check()
+        panel.delegate = check
+        NSApp.activate()
+        guard withExtendedLifetime(check, { panel.runModal() }) == .OK, let url = panel.url else { return }
+        Folder.keep(url)
+        (Preferences.example, Preferences.address) = (false, nil)
+        start()
+        NotificationCenter.default.post(name: .place, object: nil)
     }
 
     func stop() {
@@ -43,7 +64,8 @@ import AppKit
         let (server, hold, said) = (Process(), Pipe(), Pipe())
         server.executableURL = resources.appending(path: "python/bin/python3")
         server.arguments = ["-B", "-E", "-s", "-u", resources.appending(path: "tally/server.py").path,
-                            "--port", String(port), "--data-dir", Self.folder.path, "--tied"]
+                            "--port", String(port), "--data-dir", Self.folder.path, "--tied"] + (Preferences.example ? ["--demo"] : [])
+        if Folder.isAsked { server.environment = ProcessInfo.processInfo.environment.merging(["HOME": Folder.home.path]) { $1 } }
         server.currentDirectoryURL = Self.folder
         server.qualityOfService = .utility
         server.standardInput = hold
@@ -99,5 +121,18 @@ import AppKit
         return withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
         }
+    }
+}
+
+extension Notification.Name {
+    /// Where the numbers come from was changed outside the settings.
+    static let place = Notification.Name("place")
+}
+
+/// Says so while the panel is still open, when it is not the home folder.
+private final class Check: NSObject, NSOpenSavePanelDelegate {
+    func panel(_ sender: Any, validate url: URL) throws {
+        guard !Folder.isHome(url) else { return }
+        throw NSError(domain: "Tally", code: 1, userInfo: [NSLocalizedDescriptionKey: String(format: t("Please choose your home folder, %@."), Folder.home.lastPathComponent)])
     }
 }

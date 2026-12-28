@@ -30,3 +30,13 @@
 "Icon only" = "只有图标";
 "Open at login" = "登录时打开";
 "This address does not work. It has to start with https://." = "这个地址用不了，要以 https:// 开头。";
+"Your coding tools keep their logs in your home folder. Tally only reads them, and nothing leaves this Mac." = "编程工具的记录都在你的个人文件夹里。\nTally 只读取，不会把任何东西传出这台 Mac。";
+"Allow Access…" = "允许读取…";
+"Allow Tally to read your home folder." = "允许 Tally 读取你的个人文件夹。";
+"Allow" = "允许";
+"Example Data" = "示例数据";
+"Folder" = "文件夹";
+"Choose…" = "选择…";
+"Every token, counted" = "每个 token 都数得清";
+"Look at example data first" = "先看看示例数据";
+"Please choose your home folder, %@." = "请选择你的个人文件夹“%@”。";

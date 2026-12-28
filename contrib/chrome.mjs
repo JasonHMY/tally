@@ -25,7 +25,8 @@ export async function startChrome() {
     await s("Page.enable");
     await s("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: scale, mobile: !panel && w < 500 });
     await s("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }, { name: "prefers-reduced-motion", value: still ? "reduce" : "no-preference" }] });
-    await s("Page.addScriptToEvaluateOnNewDocument", { source: `if (location.protocol === "http:") localStorage.setItem("tally.lang.v1", "${lang}");` + (panel ? `
+    await s("Page.addScriptToEvaluateOnNewDocument", { source: `if (location.protocol === "http:") localStorage.setItem("tally.lang.v1", "${lang}");
+      addEventListener("DOMContentLoaded", () => document.head.insertAdjacentHTML("beforeend", "<style>.banner.calm { display: none !important; }</style>"));` + (panel ? `
       if (location.hash) {
         window.webkit = { messageHandlers: { tally: { postMessage() {} } } };
         const name = () => document.documentElement?.classList.add("app", "app-panel");

@@ -92,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func askToday() {
         showToday()
-        guard case .ready(let page) = source.state, Preferences.figure != .none else { return }
+        guard case .ready(let page) = source.state, Preferences.figure != .none, !Preferences.example else { return }
         Task {
             guard let figures = await Today.ask(page), source.state == .ready(page) else { return }
             today = (figures, .now)
@@ -100,9 +100,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// A figure from yesterday, or from an hour ago, is not today's.
+    /// A figure from yesterday, or from an hour ago, is not today's, and one from the example is nobody's.
     private func showToday() {
-        let fresh = today.map { Calendar.current.isDateInToday($0.at) && $0.at.timeIntervalSinceNow > -3600 } ?? false
+        let fresh = !Preferences.example && today.map { Calendar.current.isDateInToday($0.at) && $0.at.timeIntervalSinceNow > -3600 } ?? false
         let text = fresh ? today!.figures.text(Preferences.figure) : ""
         item.button?.title = text.isEmpty ? "" : " " + text
     }
@@ -141,6 +141,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "open": openWindow()
         case "covered", "clear": panel?.frame.cover(word == "covered")
         case "settings": openSettings()
+        case "example", "mine":
+            Preferences.example = word == "example"
+            source.start()
+            NotificationCenter.default.post(name: .place, object: nil)
         default:
             let language = word == "zh" ? "zh-Hans" : word
             guard Bundle.main.localizations.contains(language), language != Preferences.language else { return }
@@ -174,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func openSettings() {
         panel?.frame.close()
         if settings == nil {
-            let view = SettingsView(changed: { [weak self] in self?.source.start() }, figureChanged: { [weak self] in self?.askToday() })
+            let view = SettingsView(changed: { [weak self] in self?.source.start() }, ask: { [weak self] in self?.source.ask() }, figureChanged: { [weak self] in self?.askToday() })
             let new = NSWindow(contentViewController: NSHostingController(rootView: view))
             new.styleMask = [.titled, .closable]
             new.title = t("Settings")

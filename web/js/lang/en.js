@@ -159,6 +159,8 @@ export default {
   "empty.filtered": "Nothing matches these filters",
   "empty.search": "Nothing found",
   "empty.30d": "Show 30 days",
+  "demo": "These numbers are made up",
+  "demo.mine": "Show mine",
   "down": "Cannot reach the server",
   "down.old": "Cannot reach the server; these numbers are from {time}",
   "error": "The server failed: {msg}",

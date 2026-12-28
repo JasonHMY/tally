@@ -275,12 +275,23 @@ def make_event(
     )
 
 
-def _sqlite_ro_uri(path):
-    return Path(os.path.abspath(str(path))).as_uri() + "?mode=ro"
+def _open_ro(path, timeout):
+    """A tool that has quit leaves its database without the files SQLite keeps next to it. SQLite makes them again even
+    to read, and where it may not (the App Store's sandbox), it has to be told that nobody writes."""
+    uri = Path(os.path.abspath(str(path))).as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError as e:
+        conn.close()
+        if "locked" in str(e) or os.path.exists(str(path) + "-wal"):
+            raise
+    return sqlite3.connect(uri + "&immutable=1", uri=True, timeout=timeout)
 
 
 def readonly_sqlite(path, timeout=5):
-    conn = sqlite3.connect(_sqlite_ro_uri(path), uri=True, timeout=timeout)
+    conn = _open_ro(path, timeout)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -291,7 +302,7 @@ def copy_sqlite_safe(src_path, dst_path, timeout=5):
     dst_path = Path(dst_path)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_path.with_name(dst_path.name + ".tmp")
-    src = sqlite3.connect(_sqlite_ro_uri(src_path), uri=True, timeout=timeout)
+    src = _open_ro(src_path, timeout)
     dst = None
     try:
         dst = sqlite3.connect(str(tmp_path), timeout=timeout)

@@ -11,7 +11,7 @@
 
 ## 开始用
 
-**Mac 应用**：把仓库克隆下来，运行 `sh mac/build.sh`（macOS 14 以上，要装 Xcode 和 [uv](https://docs.astral.sh/uv/)），再打开 `mac/build/Tally.app`。菜单栏上是今天的金额，点开就是详情。
+**Mac 应用**：把仓库克隆下来，运行 `sh mac/build.sh`（macOS 15 以上，要装 Xcode 和 [uv](https://docs.astral.sh/uv/)），再打开 `mac/build/Tally.app`。菜单栏上是今天的金额，点开就是详情。
 
 **在浏览器里用**（macOS 或 Linux，装了 [uv](https://docs.astral.sh/uv/)）：
 
@@ -44,6 +44,7 @@ uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally --demo
 ## 能看到什么
 
 - **总览**：金额、用量、速度、首次响应时间，按小时或按天，分到每家公司、每个模型。
+- **额度**：每个套餐还剩多少、什么时候恢复、照现在的速度够不够用到那时。Claude Code 和 Codex 自己就能显示；别的工具要同一台电脑上装有 [T3 Code](https://github.com/pingdotgg/t3code) 或 [CodexBar](https://github.com/steipete/CodexBar)。
 - **型号**：每次回答里写着的具体型号。
 - **会话**和**明细**：哪段对话、哪个项目用了多少，细到每一次请求。
 - **缓存**：多少输入来自缓存，钱花在了哪一部分。
@@ -58,19 +59,23 @@ uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally --demo
 
 ### 菜单栏
 
-![菜单栏上是今天的金额，点开是面板（虚构数据）](./docs/screenshots/share-mac-zh.webp)
+![菜单栏上是额度还剩多少，点开是面板（虚构数据）](./docs/screenshots/share-mac-zh.webp)
 
-应用里是同一个页面。它可以自己读这台 Mac 的日志，也可以打开另一台机器上的页面。见 [mac/](./mac/README.md)（英文）。
+应用里是同样的数字，用的都是系统自己的控件。它可以自己读这台 Mac 的日志，也可以显示另一台机器上的数字。见 [mac/](./mac/README.md)（英文）。
+
+### iPhone 和小组件
+
+还剩多少额度、用了多少，可以做成小组件放在主屏幕、锁屏和 Mac 桌面上，各有五种样式。iPhone 和 iPad 应用能看到全部内容，数字来自你的服务器，要自己用 Xcode 编译：[ios/](./ios/README.md)（英文）。
 
 ## 隐私
 
 - 日志只读，不改。
 - 只在一台电脑上用时，什么都不会送出去：页面只在 `127.0.0.1`，也不从网上加载任何东西。
-- 用了服务器汇总时，送出去的是时间、编号、工具名和模型名、数字、对话标题（有的工具拿一句摘要当标题）和项目文件夹，不送对话内容。[具体格式](./docs/protocol.md)（英文）。
+- 用了服务器汇总时，送出去的是时间、编号、工具名和模型名、数字、对话标题（有的工具拿一句摘要当标题）、项目文件夹和额度用了多少，不送对话内容。[具体格式](./docs/protocol.md)（英文）。
 
 ## 语言
 
-简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil)、Русский，网页和 Mac 应用都有，数字和日期也按各自的习惯写。打开时跟着浏览器的语言走。[改一句或添一种](./CONTRIBUTING.md#languages)（英文）。
+简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil)、Русский，网页和应用都有，数字和日期也按各自的习惯写。打开时跟着浏览器的语言走。[改一句或添一种](./CONTRIBUTING.md#languages)（英文）。
 
 ## 价格
 

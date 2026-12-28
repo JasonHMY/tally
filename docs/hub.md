@@ -33,7 +33,7 @@ sudo nano hub.json
 | `stale_hours` | how long a machine may be silent before the page says so (24) |
 | `own` | the machine the hub runs on |
 | `lang` | `en`, `zh`, `zh-Hant`, `ja`, `ko`, `es`, `fr`, `de`, `pt-BR` or `ru`; without it the page follows the browser |
-| `folders` | only for the Mac collectors: folders to read instead of the usual ones, by the variable names in the [README](../README.md#supported-tools), such as `"TALLY_CODEX_DIR": "~/.codex,~/.codex-2"` |
+| `folders` | only for the Mac collectors: folders to read instead of the usual ones, by the variable names in the [README](../README.md#supported-tools), where a tool takes several folders they are separated by `:`, such as `"TALLY_CODEX_DIR": "~/.codex:~/.codex-2"` |
 
 ## 2. Start the hub
 

@@ -52,17 +52,16 @@ const STAGE = `
   #stage .behind { box-shadow: 0 1px 2px rgb(52 32 130 / .04), 0 8px 18px -6px rgb(52 32 130 / .08); }
   #stage .bar { position: absolute; inset: 0 0 auto; height: 44px; background: rgb(255 255 255 / .42); }
   #stage .item { position: absolute; left: 50%; top: 5px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px 0 11px; border-radius: 17px; background: rgb(52 32 130 / .16); font: 500 19px system-ui; font-variant-numeric: tabular-nums; }
-  #stage svg.line { width: 25px; height: 25px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  #stage svg.line { width: 25px; height: 25px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
   #stage .panel { left: 50%; top: 52px; width: 440px; height: 640px; overflow: hidden; border-radius: 22px; transform-origin: 0 0; }
   #stage .panel img { display: block; width: 440px; }
-  #stage .panel svg { position: absolute; left: 23px; top: 11px; width: 22px; height: 22px; }`;
+  #stage .panel .tile { position: absolute; left: 24px; top: 10px; width: 24px; border-radius: 5.4px; }`;
 
-/** Script for the page: `js` takes pieces of it with `take(selector, class)`, `panel(picture, zoom)` puts the menu bar and the panel there. */
+/** Script for the page: `js` takes pieces of it with `take(selector, class)`, `panel(picture, zoom, figure)` puts the menu bar and the panel there. */
 export const onStage = (css, js) => `(async () => {
   const stage = document.createElement("div"); stage.id = "stage";
   const take = (selector, cls = "") => { const el = document.querySelector(selector).cloneNode(true); el.classList.add(...cls.split(" ").filter(Boolean)); stage.append(el); return el; };
-  const panel = (picture, zoom) => stage.insertAdjacentHTML("beforeend", '<div class="bar"><div class="item"><svg class="line" viewBox="0 0 18 18"><path d="M5 10.8L9 7l4 3.8"/></svg>' + document.querySelector(".figures b").textContent
-    + '</div></div><div class="panel" style="transform:scale(' + zoom + ') translateX(-50%)"><img src="' + picture + '"><svg class="line" viewBox="0 0 18 18"><path d="M3.6 4v10M7.2 4v10M10.8 4v10M14.4 4v10M1.6 12.6L16.4 5.4"/></svg></div>');
+  const panel = (picture, zoom, figure = document.querySelector(".figures b").textContent) => stage.insertAdjacentHTML("beforeend", '<div class="bar"><div class="item"><svg class="line" viewBox="0 0 24 24"><path d="M6.5 14.5L12 9l5.5 5.5"/></svg>' + figure + '</div></div><div class="panel" style="transform:scale(' + zoom + ') translateX(-50%)"><img src="' + picture + '"><img class="tile" src="/icon-192.png"></div>');
   ${js}
   document.head.append(Object.assign(document.createElement("style"), { textContent: ${JSON.stringify(STAGE + css)} }));
   document.body.append(stage);

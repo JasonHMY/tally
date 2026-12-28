@@ -7,13 +7,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from tally import config, db
+from tally import config, db, http_server
 from tally.http_server import make_server
 from tally.ingest import ensure_fresh
 
@@ -83,17 +84,8 @@ class TestHTTPServer(unittest.TestCase):
         self.assertEqual(st, 200)
         ov = json.loads(body)
         self.assertEqual(ov["totals"]["calls"], 2)
-        self.assertEqual(ov["sessions_total"], 2)
-        self.assertIn("heatmap", ov)
-        self.assertIn("insights", ov)
-        self.assertIn("label_en", ov["timezone"])
-        self.assertTrue(all("detail_en" in s for s in ov["sources"]))
-
-        st, body = self._get("/api/overview?range=all&lang=en")
-        self.assertEqual(st, 200)
-        ov_en = json.loads(body)
-        self.assertTrue(ov_en["insights"])
-        self.assertTrue(all(ord(ch) < 128 or ch in "–≥·" for ch in ov_en["insights"][0]["title"]))
+        self.assertEqual(len(ov["by_session"]), 2)
+        self.assertIn("id", ov["timezone"])
 
         st, body = self._get("/api/config")
         self.assertEqual(st, 200)
@@ -107,9 +99,7 @@ class TestHTTPServer(unittest.TestCase):
         st, body = self._get("/api/overview?range=custom&from=2026-11-20&to=2026-11-25")
         self.assertEqual(st, 200)
         ov_custom = json.loads(body)
-        self.assertEqual(ov_custom["range"], "custom")
-        self.assertEqual(ov_custom["from"], "2026-11-20")
-        self.assertEqual(ov_custom["to"], "2026-11-25")
+        self.assertEqual([b["key"] for b in ov_custom["buckets"]][::5], ["2026-11-20", "2026-11-25"])
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self._get("/api/overview?range=custom&from=2026-11-25&to=2026-11-20")
         self.assertEqual(ctx.exception.code, 400)
@@ -195,6 +185,64 @@ class TestHTTPServer(unittest.TestCase):
             urllib.request.urlopen(req, timeout=5)
         self.assertEqual(ctx.exception.code, 400)
         ctx.exception.close()
+
+
+class TestLocalServerGuards(TestHTTPServer):
+    test_tied_server_ends_with_its_parent = test_example_data_is_cleared_away = test_endpoints_and_dns_rebinding_guard = None
+
+    def test_headers_files_and_dates(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/js/api.js", timeout=5) as resp:
+            tag = resp.headers["ETag"]
+            self.assertEqual((resp.headers["X-Content-Type-Options"], resp.headers["X-Frame-Options"]), ("nosniff", "SAMEORIGIN"))
+        for path, headers, status in (("/js/api.js", {"If-None-Match": tag}, 304),
+                                      ("/api/overview?range=custom&from=9999-12-31", {}, 400),
+                                      ("/api/overview?range=custom&from=0001-01-01&to=0001-01-05", {}, 400),
+                                      ("/api/calls?range=custom&from=1969-01-01", {}, 400)):
+            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._get(path, headers)
+            self.assertEqual(ctx.exception.code, status)
+            ctx.exception.close()
+        self.assertNotIn(b", ", self._get("/api/health")[1])
+
+    def test_only_the_own_page_can_have_the_logs_read_at_once(self):
+        self.server.allow_ingest = True
+        with mock.patch.object(http_server, "ensure_fresh") as read, mock.patch.object(http_server.plans, "read", return_value=[]):
+            for headers, forced in (({"Sec-Fetch-Site": "cross-site"}, False), ({"Sec-Fetch-Site": "same-site"}, False),
+                                    ({"Sec-Fetch-Site": "same-origin"}, True), ({}, True)):
+                self._get("/api/overview?force=1", headers)
+                self.assertEqual(read.call_args.kwargs["force"], forced, headers)
+
+    def test_a_start_with_a_database_listens_before_the_logs_are_read(self):
+        read, release, made, real = threading.Event(), threading.Event(), [], http_server.make_server
+
+        def slow(**kwargs):
+            read.set()
+            release.wait(5)
+
+        def make(**kwargs):
+            made.append(real(**kwargs))
+            return made[-1]
+
+        with mock.patch.object(http_server, "ensure_fresh", side_effect=slow) as ingest, mock.patch.object(http_server, "make_server", make), \
+                mock.patch.object(http_server.plans, "read", return_value=[]), mock.patch("builtins.print"):
+            thread = threading.Thread(target=http_server.main, args=(["--port", "0", "--db", str(self.db_path)],), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(read.wait(3))
+                for _ in range(100):
+                    if made:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(made, "the port is closed while the logs are read")
+                url = "http://127.0.0.1:%d/api/overview?range=all&force=1" % made[0].server_address[1]
+                with urllib.request.urlopen(url, timeout=2) as resp:
+                    self.assertEqual(json.loads(resp.read())["totals"]["calls"], 2)
+                self.assertEqual(ingest.call_count, 1)  # a request does not wait for the reading
+            finally:
+                release.set()
+                if made:
+                    made[0].shutdown()
+                thread.join(5)
 
 
 class TestRealLocalDataReconciliation(unittest.TestCase):
@@ -307,11 +355,10 @@ class TestRealLocalDataReconciliation(unittest.TestCase):
                         f"Pi mismatch: actual={actual_pi:,} expected={expected_pi:,}",
                     )
 
-                # 6. Heatmap matches total calls
+                # 6. The buckets match total calls
                 from tally import analytics
                 ov = analytics.build_overview(conn, {"range": ["all"]})
-                hm_calls = sum(c["calls"] for row in ov["heatmap"] for c in row)
-                self.assertEqual(hm_calls, ov["totals"]["calls"])
+                self.assertEqual(sum(parts[0] for b in ov["buckets"] for parts in b["parts_by_model"].values()), ov["totals"]["calls"])
             finally:
                 conn.close()
 

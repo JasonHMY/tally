@@ -1,7 +1,7 @@
 /* Tally: the single calls, newest first. */
 
 import { FIGURES, waitsInSpeed } from "../figures.js";
-import { esc, fmtClock, fmtCost, fmtDay, fmtInt, fmtSpan } from "../format.js";
+import { esc, fmtClock, fmtCost, fmtDay, fmtInt, spanParts } from "../format.js";
 import { t } from "../i18n.js";
 import { card, empty, facts, machineNames, moreButton, num, row, usage } from "../parts.js";
 
@@ -25,19 +25,26 @@ export const callTime = (call) => (call.kind === "day" ? fmtDay : fmtClock)(call
 const KINDS = ["compaction", "day", "session", "memory"];
 const kindText = (c) => (c.kind === "turn" ? "" : t(KINDS.includes(c.kind) ? "kind." + c.kind : "kind.other") + (callsIn(c) > 1 ? ` ${t("count.calls", { n: fmtInt(callsIn(c)) })}` : ""));
 
+function took(c) {
+  const [text, unit] = spanParts(c.duration_ms);
+  return num(text, { name: t("d.duration"), unit, under: callTime(c) });
+}
+
 export function renderCalls(ctx) {
   const { calls, s } = ctx;
   if (!calls) return ctx.skeleton;
   if (!calls.rows.length) return empty(ctx, !!s.q.trim());
+  // On a phone there is room for one number beside a title: the one the list is sorted by.
+  const byCost = s.sort === "cost";
+  const cost = (c, more) => num(callMoney(c), { name: t("fig.cost"), ...more });
   const rows = calls.rows.map((c) => row({
     key: c.id, act: "call", val: c.id, title: c.model_label,
     sub: facts([kindText(c), s.session ? "" : c.session, s.agent ? "" : c.agent], machineNames(ctx, [c.device])),
     cells: [
-      num(callMoney(c), { cls: s.sort === "cost" ? "" : "wide" }),
-      s.sort === "duration" ? num(fmtSpan(c.duration_ms), { under: callTime(c) }) : usage(c.tokens, { under: callTime(c) }),
+      ...(byCost ? [usage(c.tokens, { cls: "wide" }), cost(c, { under: callTime(c) })] : [cost(c, { cls: "wide" }), s.sort === "duration" ? took(c) : usage(c.tokens, { under: callTime(c) })]),
       ...[["speed", callSpeed(ctx, c)], ["first", c.ttft_ms]].map(([id, n]) => {
         const [text, unit] = n ? FIGURES[id].show(n) : ["", ""];
-        return num(text, { unit, cls: "wider" });
+        return num(text, { name: t("fig." + id), unit, cls: "wider" });
       }),
     ],
   }));
@@ -46,8 +53,8 @@ export function renderCalls(ctx) {
     ? `<p class="note">${esc(t("calls.capped", { n: CALLS_MAX }))}</p>`
     : moreButton("calls", rows.length + 50, Math.min(50, left), left);
   return card({
-    id: "calls", cls: s.sort === "cost" ? "calls" : "calls titles", title: t("count.calls", { n: fmtInt(calls.totals.calls) }), rows, after,
-    heads: [{ word: t("fig.cost"), cls: s.sort === "cost" ? "" : "wide" }, t(s.sort === "duration" ? "d.duration" : "fig.tokens"),
+    id: "calls", cls: "calls titles", title: t(calls.totals.calls === 1 ? "count.call" : "count.calls", { n: fmtInt(calls.totals.calls) }), rows, after,
+    heads: [{ word: t(byCost ? "fig.tokens" : "fig.cost"), cls: "wide" }, t(byCost ? "fig.cost" : s.sort === "duration" ? "d.duration" : "fig.tokens"),
       ...["fig.speed", "fig.first"].map((word) => ({ word: t(word), cls: "wider" }))],
   });
 }

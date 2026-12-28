@@ -49,7 +49,7 @@ const STAGE = `
   #bar { position: absolute; inset: 0 0 auto; height: 33px; background: rgb(255 255 255 / .42); font: 500 13.5px system-ui, "PingFang SC"; font-variant-numeric: tabular-nums; }
   #item { position: absolute; left: 50%; top: 4px; height: 25px; padding: 0 9px 0 31px; border-radius: 13px; transform: translateX(-50%); line-height: 25px; }
   #item::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: rgb(52 32 130 / .16); opacity: var(--on, 0); }
-  #item svg { position: absolute; left: 8px; top: 3.5px; width: 18px; height: 18px; stroke-width: 1.7; }
+  #item svg { position: absolute; left: 8px; top: 3.5px; width: 18px; height: 18px; stroke-width: 2.4; }
   #clock { position: absolute; right: 0; line-height: 33px; }
   #panel, #shadow { position: absolute; left: 50px; top: 39px; width: 440px; height: 640px; border-radius: 22px; transform-origin: 220px 0; }
   #panel { overflow: hidden; background: #f5f3fb; }
@@ -65,6 +65,7 @@ const STAGE = `
   #end { top: 345px; font-size: 46px; } #free { top: 408px; font-size: 25px; font-weight: 600; letter-spacing: -.01em; } #more { top: 449px; font-size: 16px; font-weight: 500; letter-spacing: 0; color: #5b5478; } #where { top: 486px; font-size: 17px; font-weight: 500; letter-spacing: 0; color: #4a30c4; }
   #icon { position: absolute; left: 197px; top: 172px; width: 146px; height: 146px; } #icon svg { width: 100%; height: 100%; stroke: none; filter: drop-shadow(0 14px 22px rgb(52 32 130 / .28)) drop-shadow(0 2px 4px rgb(52 32 130 / .16)); }
   #strokes { position: absolute; inset: 0; width: 540px; height: 720px; }
+  #tile { position: absolute; left: 0; top: 0; width: 96px; border-radius: 21.6px; transform-origin: 0 0; }
   #hand { position: absolute; left: 0; top: 0; width: 22px; height: 28px; transform-origin: 3px 2px; filter: drop-shadow(0 1.5px 2px rgb(28 22 51 / .35)); }
   #hand path { fill: #111; stroke: #fff; stroke-width: 1.5; }
   .machine { position: absolute; top: 442px; width: 150px; text-align: center; }
@@ -87,14 +88,14 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
   localStorage.setItem("tally.shown.v1", JSON.stringify({ parts: ["chart", "machines", "models", "tools"], partsOn: ["chart", "models", "machines"] }));
   const split = (text) => (lang === "zh" ? [...text] : text.split(/(?<= )/)).map((x) => `<span>${x}</span>`).join("");
   document.body.innerHTML = `<div id="ground"></div>
-    <div id="world"><div id="bar"><div id="item"><svg id="slot" viewBox="0 0 18 18"></svg><span id="sum"></span></div><div id="clock"></div></div>
+    <div id="world"><div id="bar"><div id="item"><svg id="slot" viewBox="0 0 24 24"></svg><span id="sum"></span></div><div id="clock"></div></div>
       <div id="shadow"></div><div id="panel"><iframe src="/#range=today"></iframe></div></div>
     <div id="veil"></div>
     ${["all", "one", "time"].map((x) => `<div class="line caption" id="${x}">${split(WORDS[x])}</div>`).join("")}
     <div id="machines" class="layer"></div>
     <div class="line" id="ask">${WORDS.ask.map(split).join("<br>")}</div><div class="line" id="sumline">${split(WORDS.sum)}</div>
     <div id="icon"></div><div class="line" id="end"><span>Tally</span></div><div class="line" id="free"><span>${WORDS.end}</span></div><div class="line" id="more"><span>${WORDS.more}</span></div><div class="line" id="where"><span>github.com/JasonHMY/tally</span></div>
-    <div id="total"></div><svg id="strokes"></svg>
+    <div id="total"></div><img id="tile" src="/icon-192.png"><svg id="strokes"></svg>
     <svg id="hand" viewBox="0 0 22 28"><path d="M3 2v18.2l4.6-4.3 2.9 6.9 3.3-1.4-2.9-6.7h6.3z"/></svg>`;
   const $ = (id) => document.getElementById(id);
   const frame = document.querySelector("iframe");
@@ -138,18 +139,23 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
   near.value = near.target = 1;
 
   /* ---------- the five strokes: middle, angle, length and width, wherever they are */
-  const SLASH = Math.atan2(-7.2, 14.8);
-  const inMark = (x, y, size) => [3.6, 7.2, 10.8, 14.4].map((at) => ({ x: x + ((at - 9) * size) / 18, y, a: -Math.PI / 2, l: (10 * size) / 18, w: (1.7 * size) / 18 }))
-    .concat({ x, y, a: SLASH, l: (16.46 * size) / 18, w: (1.7 * size) / 18 });
+  const POSTS = [[4.5, 12.5, 9.8, 2.2], [8.1, 12.45, 13.1, 2.6], [12.15, 12.35, 16.5, 3.1], [16.9, 12, 20, 3.8]]; // as in small.svg
+  const inMark = (x, y, size) => {
+    const u = size / 24, at = (px, py) => ({ x: x + (px - 12) * u, y: y + (py - 12) * u });
+    return POSTS.map(([px, py, h, w]) => ({ ...at(px, py), a: -Math.PI / 2, l: (h - w) * u, w: w * u, cut: 0 }))
+      .concat({ ...at(12.25, 10.4), a: Math.atan2(-9, 19.3), l: 21.3 * u, w: 1.5 * u, cut: 0.85 * u });
+  };
   const inIcon = (() => { // as in icon.svg
     const u = 146 / 1024, at = (x, y) => [197 + x * u, 172 + y * u];
-    const posts = [[183, 573, 382, 90], [340, 574, 540, 120], [542, 573, 742, 156], [792, 540, 948, 200]].map(([x, y, h, w]) => { const [px, py] = at(x, y); return { x: px, y: py, a: -Math.PI / 2, l: (h - w) * u, w: w * u }; });
+    const posts = [[183, 573, 382, 90], [340, 574, 540, 120], [542, 573, 742, 156], [792, 540, 948, 200]].map(([x, y, h, w]) => { const [px, py] = at(x, y); return { x: px, y: py, a: -Math.PI / 2, l: (h - w) * u, w: w * u, cut: 0 }; });
     const [x, y] = at(536, 477);
-    return posts.concat({ x, y, a: Math.atan2(-486, 1040), l: 960 * u, w: 62 * u });
+    return posts.concat({ x, y, a: Math.atan2(-486, 1040), l: 960 * u, w: 62 * u, cut: 34 * u });
   })();
-  const between = (p, q, k, arc = 0) => ({ x: mix(p.x, q.x, k) + arc * Math.sin(Math.PI * k), y: mix(p.y, q.y, k), a: mix(p.a, q.a, k), l: mix(p.l, q.l, k), w: mix(p.w, q.w, k) });
+  const between = (p, q, k, arc = 0) => ({ x: mix(p.x, q.x, k) + arc * Math.sin(Math.PI * k), y: mix(p.y, q.y, k), a: mix(p.a, q.a, k), l: mix(p.l, q.l, k), w: mix(p.w, q.w, k), cut: mix(p.cut, q.cut, k) });
   const draw = (all, colour) => {
-    $("strokes").innerHTML = all.map((s) => { const [dx, dy] = [(Math.cos(s.a) * s.l) / 2, (Math.sin(s.a) * s.l) / 2]; return s.l < 0.3 ? "" : `<path d="M${s.x - dx} ${s.y - dy}L${s.x + dx} ${s.y + dy}" stroke-width="${s.w}"/>`; }).join("");
+    const line = (s, more = 0) => { const [dx, dy] = [(Math.cos(s.a) * s.l) / 2, (Math.sin(s.a) * s.l) / 2]; return s.l < 0.3 ? "" : `<path d="M${s.x - dx} ${s.y - dy}L${s.x + dx} ${s.y + dy}" stroke-width="${s.w + more}"/>`; };
+    const light = all[4];
+    $("strokes").innerHTML = light ? `<mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="720"><rect width="${W}" height="720" fill="#fff" stroke="none"/><g stroke="#000">${line(light, 2 * light.cut)}</g></mask><g mask="url(#cut)">${all.slice(0, 4).map((s) => line(s)).join("")}</g>${line(light)}` : "";
     $("strokes").style.color = colour;
   };
 
@@ -239,7 +245,7 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
 
       /* the strokes: from the machines into the mark, into the menu bar, into the panel and back, into the icon */
       const box = $("item").getBoundingClientRect(), way = strokes.value;
-      const from = [box.left / zoom - (W / 2) * (1 / zoom - 1) + 8, 7.5, 18], to = [73, 50, 22];
+      const from = [box.left / zoom - (W / 2) * (1 / zoom - 1) + 8, 7.5, 18], to = [73.33, 48.08, 27.56]; // where the icon lies around them, see Marks.swift
       const [l, t, s] = from.map((v, i) => v + (to[i] - v) * way);
       const atHome = inMark(W / 2 + (l + s / 2 - W / 2) * zoom, (t + s / 2) * zoom - 60 * off, s * zoom);
       const big = inMark(W / 2, 298, 150);
@@ -247,7 +253,7 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
       const all = big.map((target, i) => {
         const start = T.strokes[i], machine = MACHINES[FROM[i]][1] + 75 + (FROM[i] < 2 ? (i % 2 ? 9 : -9) : 0);
         const grown = Math.min(1, Math.max(0, (now - start) / 0.12));
-        const rest = { x: machine, y: (FROM[i] === 2 ? 424 : 440) - 17 * grown, a: -Math.PI / 2, l: 26 * grown, w: 8 };
+        const rest = { x: machine, y: (FROM[i] === 2 ? 424 : 440) - 17 * grown, a: -Math.PI / 2, l: 26 * grown, w: 8, cut: 0 };
         const k = go(start + 0.08, 9.5);
         const s1 = between(rest, target, k, [-26, -14, 10, 20, 34][i]);
         const s2 = between(s1, atHome[i], moved);
@@ -257,8 +263,9 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
       const into = go(T.icon, 9), white = Math.min(1, into * 1.5), gone = leave(T.again);
       if (now >= T.strokes[0] && now < T.icon + 1.2) draw(all, `rgb(${mix(28, 255, white)} ${mix(22, 253, white)} ${mix(51, 255, white)})`);
       else draw([], "");
-      $("strokes").style.opacity = 1 - leave(T.icon + 0.8, 0.24);
-      $("slot").innerHTML = open && way > 0.7 ? '<path d="M5 10.8L9 7l4 3.8"/>' : "";
+      $("strokes").style.opacity = now > T.icon ? 1 - leave(T.icon + 0.8, 0.24) : 1 - Math.min(1, Math.max(0, (way - 0.3) * 2.2));
+      put($("tile"), { x: W / 2 + (l + (s * 0.58) / 24 - W / 2) * zoom, y: (t + (s * 0.8) / 24) * zoom, s: (s * zoom * 20.9) / 24 / 96, o: now > T.icon ? 0 : Math.min(1, way * 2.2) });
+      $("slot").innerHTML = open && way > 0.7 ? '<path d="M6.5 14.5L12 9l5.5 5.5"/>' : "";
       $("item").style.setProperty("--on", Math.min(1, Math.max(card.value, way) * 3));
 
       /* the sum: it grows with each machine and ends as the figure in the menu bar */

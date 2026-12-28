@@ -343,16 +343,17 @@
 }
 
 /* ---------- Tally's own, everything above is the design system's file ----------
-   In this page colour stands for the company behind a model and for nothing else, warnings aside. The four are the
-   system's own and pass the colour-blind check against each other. */
+   In this page colour stands for the company behind a model and for nothing else, warnings aside. They are the companies'
+   own: Claude's orange from Anthropic's brand guidelines, the blue of Google's own Antigravity and Gemini marks. OpenAI and
+   xAI both have only black and white; xAI steps back to a grey, or nobody could tell them apart. */
 :root {
-  --company-anthropic: var(--color-data-activity);
-  --company-openai: var(--color-data-nutrition);
-  --company-google: var(--color-data-sleep);
-  --company-xai: var(--color-data-body);
-  --company-other: #8e8e93;
+  --company-anthropic: #d97757;
+  --company-openai: #0d0d0d;
+  --company-google: #3186ff;
+  --company-xai: #71767b;
+  --company-other: #949499;
   --color-text-aurora: rgb(60 60 67 / 0.92); /* text-2 falls below 4.5:1 on the aurora */
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --color-text-aurora: rgb(235 235 245 / 0.66); }
+  :root:not([data-theme="light"]) { --company-openai: #f5f5f5; --company-xai: #9ba1a6; --company-other: #68686c; --color-text-aurora: rgb(235 235 245 / 0.66); }
 }

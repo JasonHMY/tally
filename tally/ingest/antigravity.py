@@ -18,9 +18,13 @@ from ..db import (
 )
 from .utils import dedupe_paths, env_paths, file_signature, iso_ms, parse_file_uri, t3_userdata_dirs
 
+# What the app itself says when the model is switched. This leaves the machine as the name of a model, so nothing a
+# person typed may pass for it.
 MODEL_SWITCH_RE = re.compile(
-    r"The user changed setting `Model Selection` from [^\n`]*? to ([^\n`]+?)\.(?:\s+No need|\s*(?:</USER_SETTINGS_CHANGE>|$))"
+    r"<USER_SETTINGS_CHANGE>(?:(?!</USER_SETTINGS_CHANGE>).)*?The user changed setting `Model Selection` from "
+    r"[^\n`]*? to ([A-Za-z0-9 ._()-]{1,64}?)\.(?=\s+No need|\s*</USER_SETTINGS_CHANGE>)", re.S
 )
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>.*</USER_REQUEST>", re.S)
 MODEL_BLOB_RE = re.compile(
     rb"(gemini-[0-9a-z.\-]+|claude-[0-9a-z.\-]+|gpt-[0-9a-z.\-]+|swe-[0-9a-z.\-]+)"
 )
@@ -422,11 +426,9 @@ def parse_antigravity(path, conversation, conv_db_path=None, event_prefix="antig
             if src == "USER_EXPLICIT":
                 content = obj.get("content")
                 if isinstance(content, str) and "Model Selection" in content:
-                    match = MODEL_SWITCH_RE.search(content)
+                    match = MODEL_SWITCH_RE.search(USER_REQUEST_RE.sub("", content))
                     if match:
-                        picked = match.group(1).strip()
-                        if picked and len(picked) < 80 and "*?" not in picked and "\\" not in picked:
-                            current_model = picked
+                        current_model = match.group(1).strip() or current_model
 
             is_model_turn = src == "MODEL"
             is_checkpoint = typ == "CHECKPOINT"

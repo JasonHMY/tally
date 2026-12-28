@@ -14,7 +14,7 @@ Counted on your own machine, from the logs that are already there.</p>
 
 ## Start
 
-**Mac app.** Build it from a clone with `sh mac/build.sh` (macOS 14 or newer, with Xcode and [uv](https://docs.astral.sh/uv/)), then open `mac/build/Tally.app`. Today's figure is in the menu bar, the details are one click away.
+**Mac app.** Build it from a clone with `sh mac/build.sh` (macOS 15 or newer, with Xcode and [uv](https://docs.astral.sh/uv/)), then open `mac/build/Tally.app`. Today's figure is in the menu bar, the details are one click away.
 
 **In the browser**, on macOS or Linux, with [uv](https://docs.astral.sh/uv/):
 
@@ -47,6 +47,7 @@ A laptop, a desktop, a server: each has its own logs, and none knows what the ot
 ## What it shows
 
 - **Overview**: cost, tokens, speed and time to the first token, by hour or day, for each company and model.
+- **Limits**: what is left of each plan, when it starts again, and whether it will last until then at this pace. For Claude Code and Codex by itself; for others where [T3 Code](https://github.com/pingdotgg/t3code) or [CodexBar](https://github.com/steipete/CodexBar) runs on the same machine.
 - **Models**: the model ID each answer was signed with.
 - **Sessions** and **Calls**: which conversation and project used how much, down to the single request.
 - **Cache**: how much of the input came from the cache, and what the rest costs.
@@ -61,19 +62,23 @@ It can only show what a tool writes into its log. A provider that changes a mode
 
 ### In the menu bar
 
-![Today's figure in the menu bar and the panel under it (made-up data)](./docs/screenshots/share-mac.webp)
+![What is left of a plan in the menu bar, and the panel under it (made-up data)](./docs/screenshots/share-mac.webp)
 
-The app shows the same page, reads the logs itself, or opens the page of another machine. See [mac/](./mac/README.md).
+The app shows the same numbers with the controls of the system. It reads the logs itself, or takes the numbers of another machine. See [mac/](./mac/README.md).
+
+### iPhone and widgets
+
+What is left of your plans and what you have used, as widgets on the home screen, the lock screen and the desktop of the Mac, each in five styles. The app for iPhone and iPad shows all of it, from your hub. You build it yourself with Xcode: [ios/](./ios/README.md).
 
 ## Privacy
 
 - The logs are only read, never changed.
 - On one machine nothing leaves it: the page is served on `127.0.0.1` and loads nothing from the internet.
-- With a hub, a machine sends times, IDs, tool and model names, numbers, conversation titles (some tools write a one-line summary as the title) and project folders, never the conversation itself. [The exact format](./docs/protocol.md).
+- With a hub, a machine sends times, IDs, tool and model names, numbers, conversation titles (some tools write a one-line summary as the title), project folders and how full your plans are, never the conversation itself. [The exact format](./docs/protocol.md).
 
 ## Languages
 
-English, 简体中文, 繁體中文, 日本語, 한국어, Español, Français, Deutsch, Português (Brasil) and Русский, in the page and in the Mac app, with numbers and dates as each of them writes them. The page starts in the language of your browser. [Correcting or adding one](./CONTRIBUTING.md#languages).
+English, 简体中文, 繁體中文, 日本語, 한국어, Español, Français, Deutsch, Português (Brasil) and Русский, in the page and in the apps, with numbers and dates as each of them writes them. The page starts in the language of your browser. [Correcting or adding one](./CONTRIBUTING.md#languages).
 
 ## Prices
 

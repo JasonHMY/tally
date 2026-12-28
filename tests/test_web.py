@@ -4,6 +4,8 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -32,6 +34,12 @@ assert.equal(FIGURES.speed.of(blind), 78);
 assert.equal(FIGURES.first.of(blind), null);
 assert.ok(waitsInSpeed(blind) && !waitsInSpeed(both));
 assert.equal(FIGURES.speed.of(sumOf([])), null);
+// Two calls of 100 tokens in five seconds, one of them without the time of its first output. That made 100 a second and 20.
+const timed = { times: [100, 1000, 4000, 1, 100, 5000] }, whole = { times: [0, 0, 0, 0, 100, 5000] };
+assert.deepEqual([timed, whole].map(FIGURES.speed.of), [100, 20]);
+const ranks = (flipped) => [{ sum: sumOf([]) }, { sum: whole }, { sum: { times: [10, 1000, 1, 1, 10, 1001] } }, { sum: { times: [0, 0, 0, 0, 900, 1000] } }, { sum: timed }].sort(order("speed", flipped)).map((x) => FIGURES.speed.of(x.sum));
+assert.deepEqual(ranks(false), [100, 10, 900, 20, null]); // each kind by itself
+assert.deepEqual(ranks(true), [10, 100, 20, 900, null]);
 assert.deepEqual(FIGURES.hit.show(0.9999), [">99.9", "%"]); // the same everywhere, and never 100 when something is missing
 assert.equal(figureText("hit", 0.9999), ">99.9%");
 assert.equal(figureText("first", 1250).replace(/\\s/, " "), "1.3 秒");
@@ -53,6 +61,13 @@ assert.equal(FIGURES.cost.of(sumOf([{ tokens: 5, unpriced: 5 }])), null);
 const up = [30, null, 0, 10].map((n) => ({ sum: { cost: n || 0, unpriced: n === null ? 1 : 0 } })).sort(order("cost", true)).map((x) => FIGURES.cost.of(x.sum));
 assert.deepEqual(up, [0, 10, 30, null]);
 
+// A call that was billed without tokens is money like any other, and what lacks a price is said next to what has one.
+const { lacksPrice, money } = await import(process.argv[1] + "/parts.js");
+assert.equal(money({ tokens: 0, cost: 2.5, unpriced: 0 }), "$2.50");
+assert.equal(money({ tokens: 9, cost: 2.5, unpriced: 4, priced: true }), "$2.50+");
+assert.deepEqual([money({ tokens: 0, cost: 0 }), money({ tokens: 9, cost: 0, unpriced: 9 }), money({ tokens: 9, cost: 0, unpriced: 0 })], ["", "没有价格", "免费"]);
+assert.deepEqual([{ priced: true, unpriced: 4 }, { priced: true, unpriced: 0 }, { priced: false, unpriced: 0 }].map(lacksPrice), [true, false, true]);
+
 // One line shows one kind of speed: an hour without a known first output is left out of it.
 const row = (key, times) => ({ key, last: key, buckets: [{ by_model: { m: 1 }, cost_by_model: {}, parts_by_model: { m: [1, 0, 0, 0, 0, 0] }, times_by_model: { m: times } }] });
 const line = [row("a", [100, 1000, 5, 1, 100, 2000]), row("b", [0, 0, 0, 0, 100, 25000])];
@@ -70,7 +85,8 @@ console.log(JSON.stringify(words));
 NUMBERS = """
 import assert from "node:assert/strict";
 Object.defineProperty(globalThis, "navigator", { value: { languages: process.argv[2].split(",") } });
-const { getLang, langOf, setLang } = await import(process.argv[1] + "/i18n.js");
+const { getLang, langOf, ready, setLang } = await import(process.argv[1] + "/i18n.js");
+await ready;
 const f = await import(process.argv[1] + "/format.js");
 const plain = (text) => text.replace(/[\\u00a0\\u202f]/g, "_");
 assert.deepEqual(["zh-CN", "zh-HK", "zh-Hant-TW", "pt-PT", "en-GB", "nl"].map(langOf), ["zh", "zh-Hant", "zh-Hant", "pt-BR", "en", undefined]);
@@ -79,7 +95,47 @@ for (const id of ["en", "zh", "ko", "de", "es"]) {
   await setLang(id);
   said.push([f.fmtTokens(345e6), f.fmtTokens(99999999), f.fmtCost(1234.5), f.fmtCost(0.001), f.fmtPct(0.99999, 1), f.fmtSpan(1300), f.fmtBucket({ key: "2020-03-09" }, "day")].map(plain).join(" "));
 }
+// The scale of a chart, where 1,00,000 is a hundred thousand. And the hour of a day in the other half of the year.
+await setLang("en");
+said.push(["$1,00,000", "$2.00", "$1.60", "1.0B", "100.0%"].map(f.fmtRound).join(" "));
+f.setZone("system", { zone: "Europe/Berlin", offset: "UTC+02:00" });
+said.push(f.fmtClock(Date.UTC(2020, 0, 5, 12)).slice(-5) + f.fmtClock(Date.UTC(2020, 6, 5, 12)).slice(-5));
+f.setZone("system", { zone: "", offset: "UTC+02:00" });
+said.push(f.fmtClock(Date.UTC(2020, 0, 5, 12)).slice(-5));
 console.log(JSON.stringify(said));
+"""
+
+# The apps count and write as the page does: the same sums in both.
+ALIKE_PAGE = """
+Object.defineProperty(globalThis, "navigator", { value: { languages: ["nl"] } });
+const { setLang } = await import(process.argv[1] + "/i18n.js");
+const f = await import(process.argv[1] + "/format.js");
+const { first } = await import(process.argv[1] + "/limits.js");
+const { numbers, plans } = JSON.parse(process.argv[2]);
+const said = {};
+for (const id of ["en", "zh", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt-BR", "ru"]) {
+  await setLang(id);
+  said[{ zh: "zh-Hans" }[id] || id] = [...numbers.map(f.fmtTokens), ...numbers.map(f.fmtCost), ...numbers.map((n) => f.spanParts(Math.max(6e4, n))[0])];
+}
+said.first = plans.map((x) => { const w = first(x); return w.scope + w.minutes; });
+console.log(JSON.stringify(said));
+"""
+ALIKE_APP = """
+import Foundation
+struct Asked: Decodable { var numbers: [Double], plans: [Snapshot.Plan], now: Double }
+let asked = try JSONDecoder().decode(Asked.self, from: Data(CommandLine.arguments[1].utf8))
+var said: [String: [String]] = [:]
+for id in ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt-BR", "ru"] {
+    let n = Numbers(language: id)
+    said[id] = asked.numbers.map(n.tokens) + asked.numbers.map(n.money) + asked.numbers.map { n.span($0, short: true) }
+}
+said["first"] = asked.plans.map { Snapshot(generated_at: 0, midnight: 0, limits: [$0], days: []).plans(at: asked.now)[0].first }.map { "\\($0.scope)\\(Int($0.minutes))" }
+let twins = Snapshot(generated_at: 0, midnight: 0, limits: [asked.plans[0], asked.plans[1]], days: []).plans(at: asked.now)
+said["twins"] = twins.map(\\.name) + twins.map(\\.id) + [Numbers(language: "en").day("2020-03-09"), Numbers(language: "de").month("2020-03-09")]
+said["shares"] = [[0, 0, 0, 0, 0], [99.2, 0.8, 0, 0, 0], [99.7, 0.3, 0, 0, 0], [50, 30, 20, 0, 0], [50, 30, 19, 0.5, 0.5], [40, 10, 20, 30, 0], [0, 0, 0, 0, 5]].map { (sums: [Double]) in
+    Snapshot.shares(Array(zip(["a", "b", "c", "d", "other"], sums)), most: 3).map { "\\($0.0) \\((($0.1 * 10).rounded() / 10).formatted(.number.locale(.init(identifier: "en"))))" }.joined(separator: ", ")
+}
+print(String(decoding: try JSONEncoder().encode(said), as: UTF8.self))
 """
 
 # Picked quickly one after the other, damaged, picked in another tab, or without its file.
@@ -98,7 +154,8 @@ module.registerHooks({ resolve(name, context, next) {
   if (away.has(id)) throw new Error("offline");
   return next(id ? `${name}?${++n}` : name, context);
 } });
-const { followLang, getLang, setLang, startIn, t } = await import(at + "/i18n.js");
+const { followLang, getLang, ready, setLang, startIn, t } = await import(at + "/i18n.js");
+await ready;
 const now = () => [getLang(), kept.get("tally.lang.v1")];
 assert.equal(getLang(), "en"); // French cannot be had
 assert.equal(await followLang(), false);
@@ -155,6 +212,47 @@ draw(2e6); go(0.3); draw(7);
 assert.match(b.innerHTML, /<small>[KM]<\\/small>$/);
 draw(7); // a refresh on the way
 assert.equal(go(null), "7");
+draw(900); shows({ figures: [{ id: "tokens", n: 5, html }] }); b.innerHTML = html(5); flow(view, true);
+assert.equal(go(0.5), "5"); // another page has not moved here from the last one
+console.log("true");
+"""
+
+
+LIMITS = """
+import assert from "node:assert/strict";
+const lib = process.argv[1];
+const kept = { parts: ["chart", "tools", "models", "machines"], partsOn: ["models", "tools"], figures: ["cost"], figuresOn: ["cost"], colours: { openai: "#10a37f", google: "red", nobody: "#123456" } };
+globalThis.localStorage = { getItem: (key) => (key === "tally.shown.v1" ? JSON.stringify(kept) : null), setItem() {} };
+await (await import(lib + "/i18n.js")).setLang("en");
+const { limitsCard, limitSheet } = await import(lib + "/limits.js");
+const HOUR = 3600000, now = Date.now();
+const ctx = (used, left, minutes = 300, more = []) => ({ width: 900, d: { limits: [{ provider: "openai", name: "Codex", plan: "Pro", at: now, windows: [{ scope: "", minutes, used, resets: left && now + left * HOUR }, ...more] }] } });
+const card = (...x) => limitsCard(ctx(...x)), sheet = (...x) => limitSheet(ctx(...x), "openai0").html;
+
+assert.equal(limitsCard({ width: 900, d: {} }), ""); // a server that knows none
+assert.match(card(40, 2), /--left:60%/); // what is left is shown, not what is used
+assert.match(sheet(30, 2), /Left<\\/dt><dd>70%.*Even pace<\\/dt><dd>40%/); // three of five hours are gone
+assert.doesNotMatch(card(60, 2), /Runs out/); // at an even pace
+assert.match(card(90, 2), /Runs out in 20min/); // 90 in three hours: the last 10 take 20 minutes, and it starts again in 120
+assert.doesNotMatch(card(100, 2), /Runs out/);
+assert.match(card(100, 2), /full/);
+const later = limitsCard({ width: 900, d: { limits: [{ provider: "openai", name: "Codex", plan: "Pro", at: now - 3 * HOUR, windows: [{ scope: "", minutes: 300, used: 50, resets: now + HOUR }] }] } });
+assert.doesNotMatch(later, /Runs out/); // by then it was full, or not: nobody has looked since
+assert.match(later, /3\\sh ago/);
+assert.match(card(100, -1), /--left:100%/); // its time has come: nobody has used any of it yet
+assert.match(sheet(100, -1), /Left<\\/dt><dd>100%.*Starts with next call/);
+assert.doesNotMatch(sheet(0, null), /Even pace/); // it starts with the next call
+const opus = (used) => ({ scope: "Opus", minutes: 10080, used, resets: now + 84 * HOUR });
+assert.doesNotMatch(card(50, 84, 10080, [opus(48)]), /Opus/);
+assert.match(sheet(50, 84, 10080, [opus(48)]), /Opus/); // in the sheet there is everything
+assert.doesNotMatch(card(100, 84, 10080, [opus(70)]), /Opus|Runs out/); // nothing is left for them either
+assert.match(card(50, 84, 10080, [opus(70)]), /Opus/); // these models run out first
+
+// A part that is new since somebody arranged the page comes in where it starts.
+const { prefs, shown } = await import(lib + "/prefs.js");
+assert.deepEqual(prefs.parts, ["chart", "limits", "tools", "models", "machines"]);
+assert.deepEqual(shown("parts"), ["limits", "tools", "models"]);
+assert.deepEqual(prefs.colours, { openai: "#10a37f" }); // only a colour, and only of a company that has one
 console.log("true");
 """
 
@@ -175,6 +273,9 @@ class WebTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         return json.loads(run.stdout)
 
+    def test_limits(self):
+        self.assertTrue(self.node(LIMITS))
+
     def test_the_language_that_was_picked(self):
         self.assertTrue(self.node(PICKED))
 
@@ -193,20 +294,49 @@ class WebTests(unittest.TestCase):
         code = "".join(p.read_text() for p in WEB.rglob("*.js") if p.parent.name != "lang")
         self.assertEqual(set(re.findall(r'\bt\("([^"]+[^".])"[,)]', code)) - set(words["en"]), set())
 
+    def test_all_scripts_are_fetched_at_once(self):
+        scripts = {"/js/%s" % p.relative_to(WEB).as_posix() for p in WEB.rglob("*.js") if p.parent.name != "lang"}
+        self.assertEqual(set(re.findall(r'modulepreload" href="([^"]+)"', (WEB.parent / "index.html").read_text())), scripts)
+
+    def test_icons_have_one_source(self):
+        for file in (*WEB.rglob("*.js"), WEB.parent / "index.html"):
+            if file.name not in ("icons.js", "board.js"):  # the chart is drawn in board.js
+                self.assertNotIn("<svg", file.read_text(), file.name)
+        self.assertEqual((WEB / "board.js").read_text().count("<svg"), 1)
+        shapes = (WEB / "icons.js").read_text()
+        self.assertIn('down: "%s"' % re.search(r' d="([^"]+)"', (WEB.parent / "chevron.svg").read_text())[1], shapes)
+        for file in (ROOT / "app/Assets.xcassets").glob("*/*.svg"):
+            self.assertIn('%s: "%s"' % (file.stem, re.search(r' d="([^"]+)"', file.read_text())[1]), shapes.replace("|", ""))
+        small, swift = (ROOT / "contrib/icon/small.svg").read_text(), (ROOT / "mac/Marks.swift").read_text()
+        numbers = lambda text: [float(n) for n in re.findall(r"[0-9.]+", text)]
+        posts = [numbers(" ".join(x)) for x in re.findall(r'<rect x="(.+?)" y="(.+?)" width="(.+?)" height="(.+?)" rx', small)]
+        self.assertEqual(posts, [numbers(x) for x in re.findall(r"CGRect\((x: \d[^/)]+)\)", swift)])
+        self.assertEqual(sorted(numbers(x) for x in re.findall(r'data-light="(.+?)"', small)), sorted(numbers(x) for x in re.findall(r"= line\((.+?)\)", swift)))
+
     def test_the_app_names_whole_actions(self):
         # NSText.copy alone is the copy of any object, and Command-C ended the app.
         for file in (ROOT / "mac").glob("*.swift"):
             self.assertEqual(re.findall(r"#selector\(NS\w+\.\w+\)", file.read_text()), [], file.name)
 
     def test_the_app_has_every_word(self):
-        used = set(re.findall(r'\bt\("([^"]+)"\)', "".join(p.read_text() for p in (ROOT / "mac").glob("*.swift"))))
-        files = sorted((ROOT / "mac/words").glob("*/Localizable.strings"))
+        source = lambda folder: "".join(p.read_text() for p in (ROOT / folder).glob("*.swift"))
+        used = set(re.findall(r'\bt\("([^"]+)"[),]', "".join(map(source, ("mac", "ios", "app", "widgets", "shared")))))
+        used |= set(re.findall(r'"([A-Z][^"\\]*)"', source("widgets").partition("// MARK: the two")[0].rpartition("// MARK: what can be chosen")[2]))
+        used |= set(re.findall(r'(?:text: |\? |: |Name\(|description\()"([A-Z][^"]*)"', source("widgets").partition("// MARK: the two")[2]))
+        files = sorted((ROOT / "shared/words").glob("*/Localizable.strings"))
         self.assertEqual(len(files), len(self.node(WORDS)) - 1)  # English is in the source
         for file in files:
             words = dict(re.findall(r'^"(.+?)" = "(.+)";$', file.read_text(), re.M))
             self.assertEqual(set(words), used, file.parent.name)
             for english, text in words.items():
                 self.assertEqual(english.count("%@"), text.count("%@"), (file.parent.name, english))
+
+    def test_the_app_has_the_words_of_the_page(self):
+        subprocess.run(["node", ROOT / "contrib/words.mjs", "--check"], check=True, capture_output=True)
+        code = "".join(p.read_text() for folder in ("app", "mac", "ios") for p in (ROOT / folder).glob("*.swift"))
+        keys, used = set(self.node(WORDS)["en"]), {key for said in re.findall(r"\b(?:say|Fact)\(([^()]+)", code) for key in re.findall(r'(?<!== )"([a-z][\w.]*)"(?!:)', said)}
+        self.assertGreater(len(used), 50)
+        self.assertEqual({key for key in used if key not in keys and not (key.endswith(".") and any(k.startswith(key) for k in keys))}, set())
 
     def test_numbers_and_dates_as_people_write_them(self):
         self.assertEqual(self.node(NUMBERS, "nl,es-MX,en-GB"), [
@@ -216,7 +346,34 @@ class WebTests(unittest.TestCase):
             "3.5억 1.0억 $1,235 <$0.01 >99.9% 1.3초 2020년_3월_9일",
             "345M 100M 1.235_$ <0,01_$ >99,9_% 1,3_s 9.3.2020",
             "345M 100M $1,235 <$0.01 >99.9% 1.3_s 9/3/2020",
+            "$1,00,000 $2 $1.60 1B 100%", "13:0014:00", "14:00",
         ])
+
+    @unittest.skipUnless(shutil.which("xcrun"), "needs Xcode")
+    def test_the_apps_say_the_same(self):
+        now, hour = time.time() * 1000, 3_600_000
+        window = lambda scope, minutes, used, left: {"scope": scope, "minutes": minutes, "used": used, "resets": left and now + left * hour}
+        plan = lambda *windows, ago=0: {"provider": "openai", "name": "Codex", "plan": "Pro", "at": now - ago * hour, "windows": list(windows)}
+        asked = json.dumps({"now": now, "numbers": [0, 0.001, 7, 99.4, 1234.5, 99_960, 999_999, 345e6, 99_999_999, 1.3e9, 23.4e9, 38 * 60e3, 2.3 * hour, 9.96 * hour, 47.7 * hour, 3.6 * 24 * hour, 5 * 24 * hour], "plans": [
+            plan(window("", 300, 20, 2), window("", 10080, 55, 84)), # the least left
+            plan(window("", 300, 90, 2), window("", 10080, 95, 1)), # runs out first
+            plan(window("", 300, 100, 2), window("Opus", 10080, 100, 84), window("", 10080, 80, 160)),
+            plan(window("", 300, 60, 1), window("", 10080, 61, 100), ago=3), # that time has come
+            plan(window("", 300, 0, None), window("", 10080, 3, 100)),
+        ]})
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "main.swift").write_text(ALIKE_APP)
+            made = subprocess.run(["xcrun", "swiftc", "-swift-version", "6", folder + "/main.swift", ROOT / "shared/Snapshot.swift", ROOT / "shared/Numbers.swift", "-o", folder + "/say"], capture_output=True, text=True)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            app = json.loads(subprocess.run([folder + "/say", asked, "-AppleLanguages", "(nl)"], capture_output=True, text=True, check=True).stdout)
+        page = self.node(ALIKE_PAGE, asked)
+        self.assertEqual(app["twins"][:4], ["Codex Pro", "Codex Pro 2", "openai Codex Pro", "openai Codex Pro 2"])  # both can be chosen
+        self.assertRegex(" ".join(app["twins"][4:]), "Mar.* März$")
+        self.assertEqual(app["shares"], ["", "a 99.2, other 0.8", "a 99.7", "a 50, b 30, c 20", "a 50, b 30, other 20", "a 40, d 30, other 30", "other 5"])
+        bare = lambda text: re.sub(r"\s", "", text)
+        for language, said in page.items():
+            for here, there in zip(said, app[language], strict=True):
+                self.assertTrue(bare(there).startswith(bare(here)), (language, here, there)) # a span is followed by its unit
 
 
 if __name__ == "__main__":

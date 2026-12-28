@@ -190,3 +190,27 @@ def populate_demo_db(db_path, days=14, seed=42, now_ms=None):
         conn.close()
 
     return {"events": len(events), "sessions": len(sessions)}
+
+
+def limits(now_ms=None):
+    """Made-up plans to go with it: one with room, one that will not last its week, one hardly used."""
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    hour = 3_600_000
+
+    def plan(provider, name, tag, *windows, age=2):
+        return {"provider": provider, "name": name, "plan": tag, "at": now - age * 60_000, "windows": [
+            {"scope": scope, "minutes": minutes, "used": used, "resets": now + int(left * hour) if left else None}
+            for scope, minutes, used, left in windows]}
+
+    found = [
+        plan("anthropic", "Claude", "Max", ("", 300, 46, 2.3), ("", 10_080, 38, 87), ("Opus", 10_080, 61, 87)),
+        plan("openai", "Codex", "Pro", ("", 300, 18, 3.6), ("", 10_080, 71, 76)),
+        plan("google", "Antigravity", "Ultra", ("", 300, 7, 4.2), ("", 10_080, 24, 120)),
+    ]
+    if os.environ.get("TALLY_DEMO_EDGE") == "1":
+        found += [
+            plan("openai", "Codex", "Business", ("", 300, 100, 0.4), ("", 10_080, 3.2, 166.5), age=190),
+            plan("google", "Antigravity", "", ("", 300, 0, None), ("Claude and GPT", 300, 88, 1.1), ("", 10_080, 0, None)),
+            plan("github", "Copilot", "Enterprise", ("", 43_200, 99.6, 400)),
+        ]
+    return found

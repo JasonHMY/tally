@@ -21,7 +21,8 @@ def project_path(project):
 
 def project_key(project):
     """One name for a project: its copies, subfolders and places on other machines count together. A name stays itself."""
-    path = project_path(project).split("/.claude/worktrees/")[0].rstrip("/")
+    path = project_path(project).split("/.claude/worktrees/")[0]
+    path = path.rstrip("/") or path[:1]  # "/" is a folder too
     if _SCRATCH_RE.match(path + "/"):
         return SCRATCH
     for pattern in _PROJECT_RES:

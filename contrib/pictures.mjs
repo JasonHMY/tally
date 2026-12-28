@@ -1,7 +1,8 @@
 // Takes the pictures of the README and three larger ones to tell people about it, all from made-up data. Needs Chrome.
 //   TZ=America/Los_Angeles TALLY_HUB_CONFIG=/dev/null python3 server.py --demo --port 8798    (somewhere where the day is nearly over)
 //   node contrib/pictures.mjs [name of one of them]
-import { writeFileSync } from "node:fs";
+// The panel of the Mac app is not a page: MAC_PANEL=<folder with en.png and zh.png, 880 by 1280> puts pictures of it under a menu bar.
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { onStage, sleep, startChrome } from "./chrome.mjs";
 
@@ -42,8 +43,9 @@ await Promise.all(overviews.concat([["en", ""], ["zh", "-zh"]].map(async ([lang,
     #stage .used { left: 70px; top: 46px; width: 1000px; opacity: .62; }
     #stage .rare { left: 60px; top: 110px; width: 590px; zoom: 1.75; }`, `
     take("[data-key=names]", "used behind"); take("[data-key=rare]", "rare");`) });
-  if (only && only !== `share-mac${end}`) return;
-  const panel = await shoot({ hash: "#range=today", w: 440, h: 640, scale: 4, lang, panel: true, format: "png" });
-  await picture(`share-mac${end}`, { ...wide, hash: "#range=today", then: onStage("", `panel("data:image/png;base64,${panel.toString("base64")}", 1.4);`) });
+  if (!process.env.MAC_PANEL) return;
+  const panel = readFileSync(`${process.env.MAC_PANEL}/${lang}.png`).toString("base64");
+  // every point of it is a point of the picture; 29%: what the menu bar says of the made-up plans
+  await picture(`share-mac${end}`, { ...wide, scale: 4 / 3, hash: "#range=today", then: onStage("#stage .panel { top: 54px; }", `panel("data:image/png;base64,${panel}", 1.5, "29%");`) });
 })));
 await chrome.stop();

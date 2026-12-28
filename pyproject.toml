@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tally"
-version = "2.2.0"
+version = "2.3.0"
 description = "What your AI coding tools use: tokens, cost, speed and the exact model that answered. Local, no dependencies."
 readme = "README.md"
 license = { file = "LICENSE" }

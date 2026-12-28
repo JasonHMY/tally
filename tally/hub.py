@@ -3,6 +3,7 @@
 import datetime as dt
 import errno
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -22,10 +23,10 @@ from typing import cast
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
-from . import analytics, config, db
+from . import analytics, config, db, limits
 from .analytics import HOUR_MS
-from .http_server import MIME, resolve_static
-from .ingest import DAILY_SOURCES, SOURCE_INFO
+from .http_server import MIME, compact, resolve_static, tag_of
+from .ingest import DAILY_SOURCES
 
 HOME_ZONE, OWN = config.HUB["timezone"], config.HUB["own"]
 MB = 1024 * 1024
@@ -44,6 +45,13 @@ HOURLY_SQL = analytics.group_sql(
     ("time / %d * %d AS time" % (HOUR_MS, HOUR_MS), "device", "source", "session", "agent", "provider",
      "model", "raw_model", "fingerprint", "kind", analytics.BRACKET_SQL + " AS bracket"),
     "time >= ? AND time < ?", detail=True,
+)
+# The writes that change what an answer shows. A heartbeat only moves "last seen", which the overview alone shows.
+WATCHED = (
+    ("data", "INSERT ON events", ""), ("data", "UPDATE ON events", ""), ("data", "INSERT ON sessions", ""),
+    ("data", "UPDATE ON sessions", "WHEN old.title<>new.title OR old.project<>new.project"),
+    ("data", "INSERT ON meta", "WHEN new.k NOT GLOB 'import:*'"),
+    ("seen", "INSERT ON devices", ""), ("seen", "UPDATE ON devices", ""),
 )
 
 
@@ -89,27 +97,19 @@ def store_events(conn, rows, device):
     conn.execute("CREATE TEMP TRIGGER added AFTER INSERT ON events BEGIN SELECT touch_hour(new.time); END")
     conn.execute("CREATE TEMP TRIGGER changed AFTER UPDATE ON events BEGIN "
                  "SELECT touch_hour(old.time), touch_hour(new.time); END")
+    # A whole account is nobody's machine. But what the server's own files say, others may have written: it stays the server's.
     conn.executemany(UPSERT, (
-        (*row, "account" if row[1] in config.ACCOUNT_SOURCES else device, calls)
+        (*row, "account" if row[1] in config.ACCOUNT_SOURCES and device != OWN else device, calls)
         for row, calls in rows
     ))
     refresh_hours(conn, sorted(touched))
+    if touched and min(touched) < time.time() * 1000 - analytics.DAY_MS:
+        db.meta_set(conn, "older", time.time_ns())  # the widgets' sums of older days no longer hold
 
 
 def mark_seen(conn, device, ms):
     conn.execute("INSERT INTO devices(id, seen) VALUES (?, ?) ON CONFLICT(id) DO UPDATE "
                  "SET seen=excluded.seen WHERE seen<>excluded.seen", (device, ms))
-
-
-def hub_sources(conn):
-    labels = {info["id"]: info["label"] for info in SOURCE_INFO}
-    rows = conn.execute("SELECT source, SUM(n), COUNT(DISTINCT session) FROM hourly GROUP BY source")
-    return [
-        {"id": source, "label": labels.get(source, source), "state": "ok", "calls": count, "sessions": sessions,
-         "excluded": 0, "detail": f"累计 {count:,} 次调用 · {sessions:,} 个会话",
-         "detail_en": f"{count:,} calls · {sessions:,} sessions"}
-        for source, count, sessions in rows
-    ]
 
 
 def integer(value, low=0, high=10**12):
@@ -144,8 +144,13 @@ def valid_session(row):
             and all(text_field(v, 0, limit) for v, limit in zip(row, (40, 200, 80, 500))))
 
 
+def known_limits(conn):
+    rows = conn.execute("SELECT v FROM meta WHERE k GLOB 'limits:*'").fetchall()
+    return limits.merge([plan for (kept,) in rows for plan in json.loads(kept)])
+
+
 def store_push(conn, body):
-    if not isinstance(body, dict) or body.keys() != {"v", "device", "events", "sessions"}:
+    if not isinstance(body, dict) or body.keys() - {"limits"} != {"v", "device", "events", "sessions"}:
         raise ValueError
     device, events, sessions = body["device"], body["events"], body["sessions"]
     if not integer(body["v"], 1, 1) or device not in config.SENDERS:
@@ -155,6 +160,13 @@ def store_push(conn, body):
     now = time.time_ns() // 10**6
     if not all(valid_event(row, now) for row in events) or not all(map(valid_session, sessions)):
         raise ValueError
+    if "limits" in body:
+        plans = body["limits"]
+        if not isinstance(plans, list) or len(plans) > 40:
+            raise ValueError
+        known = [x for x in (limits.received(plan, now) for plan in plans) if x]
+        if db.meta_json(conn, "limits:" + device) != known:
+            db.meta_set_json(conn, "limits:" + device, known)
     if events:
         store_events(conn, ((row, calls_in(row)) for row in events), device)
     conn.executemany(
@@ -182,7 +194,9 @@ def daily_event(source, row, now):
         return None
     if day.isoformat() != row["day"]:
         return None
-    noon = dt.datetime.combine(day, dt.time(12), ZoneInfo(HOME_ZONE))
+    fixed = config.parse_fixed_offset(HOME_ZONE)
+    home = fixed[1] if fixed else None if HOME_ZONE.lower() in ("", "system", "local") else ZoneInfo(HOME_ZONE)
+    noon = dt.datetime.combine(day, dt.time(12), home)
     # Noon stands for the whole day. Before noon that would be in the future, where no chart looks.
     when = min(int(noon.timestamp() * 1000), now)
     key = ":".join((source, row["day"], row["provider"], row["model"], row["kind"]))
@@ -245,7 +259,8 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
     def __init__(self, path, owner):
         self.socket_path = path
         self.owner = owner
-        self.origin = os.environ.get("TALLY_ORIGIN") or config.HUB["origin"]
+        # As a browser writes it in the Origin header.
+        self.origin = (os.environ.get("TALLY_ORIGIN") or config.HUB["origin"]).rstrip("/").lower()
         if not self.origin or self.origin == "null":
             raise ValueError
         self.import_dir = os.environ.get("TALLY_COLLECT_DIR") or os.environ.get("TALLY_IMPORT_DIR", "/var/lib/tally-collect/out")
@@ -253,7 +268,8 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
         self.stop = threading.Event()
         self.write_lock = threading.Lock()
         self.compute_lock = threading.Lock()
-        self.revision = 0
+        self.cache_lock = threading.Lock()
+        self.revision = self.seen_revision = 0
         self.cache = OrderedDict()
         self.bound = None
         super().__init__(path, HubHandler)
@@ -287,48 +303,71 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
     @contextmanager
     def write(self):
         with self.write_lock, closing(db.open_db()) as conn:
+            changed = set()
+            conn.create_function("shown", 1, changed.add)
+            for number, (what, event, when) in enumerate(WATCHED):
+                conn.execute("CREATE TEMP TRIGGER shown%d AFTER %s %s BEGIN SELECT shown('%s'); END" % (number, event, when, what))
             with conn:
                 yield conn
-            if conn.total_changes:
-                self.revision += 1
+            self.revision += "data" in changed
+            self.seen_revision += "seen" in changed
 
     def save_setting(self, key, value):
         with self.write() as conn:
             db.meta_set_json(conn, key, value)
 
-    def answer(self, path, query):
-        with self.compute_lock:
-            files = (config.PRICES_PATH, config.USER_PRICES_PATH, config.SUBSCRIPTIONS_PATH, config.USER_SUBSCRIPTIONS_PATH)
-            key = (path, query, config.zone_id(), tuple(map(config._file_sig, files)), self.revision)
+    def cache_key(self, path, query):
+        files = (config.PRICES_PATH, config.USER_PRICES_PATH, config.SUBSCRIPTIONS_PATH, config.USER_SUBSCRIPTIONS_PATH)
+        return (path, query, config.zone_id(), tuple(map(config._file_sig, files)), self.revision,
+                path == "/api/overview" and self.seen_revision)
+
+    def kept(self, key):
+        with self.cache_lock:
             cached = self.cache.get(key)
             if cached and time.monotonic() < cached[0]:
                 self.cache.move_to_end(key)
                 return cached[1]
+
+    def answer(self, path, query):
+        # What is ready goes out at once, also while something else is being added up.
+        ready = self.kept(self.cache_key(path, query))
+        if ready:
+            return ready
+        with self.compute_lock:
+            key = self.cache_key(path, query)
+            ready = self.kept(key)  # somebody may have asked for the same
+            if ready:
+                return ready
             args = parse_qs(query)
             # "Today" and the hours of a chart move on. A zone's midnight is at a full quarter of an hour.
             now = time.time()
             until = min(now + 300, now // 900 * 900 + 900)
             with closing(db.open_db()) as conn:
                 conn.execute("BEGIN")
-                if path == "/api/overview":
-                    payload = analytics.build_overview(conn, args, hourly=True, sources=hub_sources)
+                if path in ("/api/overview", "/api/glance"):
+                    payload = (analytics.build_overview(conn, args, hourly=True) if path == "/api/overview"
+                               else analytics.build_glance(conn, hourly=True))
+                    payload["limits"] = known_limits(conn)
                 elif path == "/api/calls":
-                    payload = analytics.build_calls(conn, args)
+                    payload = analytics.build_calls(conn, args, hourly=True)
                 elif path == "/api/names":
                     payload = analytics.build_names(conn, args, hourly=True)
                 else:
                     payload = analytics.build_session(conn, args)
-            packed = gzip.compress(json.dumps(payload, ensure_ascii=False).encode(), compresslevel=3)
+            packed = gzip.compress(compact(payload), compresslevel=3)
             if path != "/api/session" and len(packed) <= 32 * MB:
                 # The page computes relative time itself. Expire when a device changes state.
                 for row in payload.get("by_device", ()):
                     limit = config.DEVICE_BY_ID.get(row["id"], {}).get("stale_hours")
                     if limit and row["state"] == "ok":
                         until = min(until, row["last_sync"] / 1000 + limit * 3600)
-                self.cache[key] = (time.monotonic() + until - time.time(), packed)
-                self.cache.move_to_end(key)
-                while len(self.cache) > 24 or sum(len(v[1]) for v in self.cache.values()) > 32 * MB:
-                    self.cache.popitem(last=False)
+                for plan in payload.get("limits", ()):
+                    until = min([until] + [w["resets"] / 1000 for w in plan["windows"] if w["resets"]])
+                with self.cache_lock:
+                    self.cache[key] = (time.monotonic() + until - time.time(), packed)
+                    self.cache.move_to_end(key)
+                    while len(self.cache) > 24 or sum(len(v[1]) for v in self.cache.values()) > 32 * MB:
+                        self.cache.popitem(last=False)
             return packed
 
     def import_file(self, directory, name, source=None):
@@ -449,25 +488,32 @@ class HubHandler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def send_body(self, body, status=200, mime="application/json; charset=utf-8", packed=False):
+        # Whoever asks again for what has not changed gets no second copy. It may keep one, but must ask each time.
+        tag = tag_of(body) if status == 200 and self.command in ("GET", "HEAD") else None
+        if tag and self.headers.get("If-None-Match") == tag:
+            status, body = 304, b""
         encode = accepts_gzip(self.headers.get("Accept-Encoding", "") if hasattr(self, "headers") else "")
-        encode = encode and (packed or len(body) > 2048) and not mime.startswith(("image/png", "image/x-icon"))
+        encode = status != 304 and encode and (packed or len(body) > 2048) and not mime.startswith(("image/png", "image/x-icon"))
         if encode and not packed:
             body = gzip.compress(body, compresslevel=3)
-        elif packed and not encode:
+        elif packed and body and not encode:
             body = gzip.decompress(body)
         self.send_response(status)
-        self.send_header("Content-Type", mime)
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "private, no-cache" if tag else "no-store")
         self.send_header("Vary", "Accept-Encoding")
-        if encode:
-            self.send_header("Content-Encoding", "gzip")
-        self.send_header("Content-Length", str(len(body)))
+        if tag:
+            self.send_header("ETag", tag)
+        if status != 304:
+            self.send_header("Content-Type", mime)
+            if encode:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def send_json(self, payload, status=200):
-        self.send_body(json.dumps(payload, ensure_ascii=False).encode(), status)
+        self.send_body(compact(payload), status)
 
     def send_error(self, code, message=None, explain=None):
         error = "internal error" if code == 500 else self.responses[code][0]
@@ -505,7 +551,7 @@ class HubHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "version": config.VERSION})
         elif url.path == "/api/config":
             self.send_json(config.config_payload())
-        elif url.path in ("/api/overview", "/api/calls", "/api/names", "/api/session"):
+        elif url.path in ("/api/overview", "/api/glance", "/api/calls", "/api/names", "/api/session"):
             self.send_body(self.hub.answer(url.path, url.query), packed=True)
         else:
             file = resolve_static(url.path)

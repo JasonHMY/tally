@@ -4,7 +4,7 @@ import json
 
 from ..config import HOME
 from ..db import insert_events, make_event, meta_json, meta_set_json, upsert_sessions
-from .utils import LineScan, dedupe_paths, env_paths, iso_ms, openbot_account_paths
+from .utils import LineScan, dedupe_paths, env_paths, has_numbers, iso_ms, openbot_account_paths
 
 GROK_SESSIONS = HOME / ".grok/sessions"
 
@@ -49,7 +49,7 @@ def _turn_events(obj, session, fallback_ms):
             cached,
             written,
             part.get("outputTokens"),  # already includes reasoningTokens
-            reported_cost=None if ticks is None else ticks / 1e10,
+            reported_cost=ticks / 1e10 if ticks else None,  # 0 says no price, not that it was free
             duration_ms=part.get("apiDurationMs"),
         )
 
@@ -73,7 +73,7 @@ def ingest(conn, sessions_root=None):
             if b'"usage"' not in raw or b"_x.ai/session/update" not in raw:
                 continue
             try:
-                events.extend(_turn_events(json.loads(raw), session, fallback_ms))
+                events.extend(filter(has_numbers, _turn_events(json.loads(raw), session, fallback_ms)))
             except ValueError:
                 continue
         insert_events(conn, events)

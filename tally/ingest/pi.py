@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..config import HOME
 from ..db import insert_events, make_event, meta_json, meta_set, meta_set_json, upsert_sessions
-from .utils import dedupe_paths, env_paths, is_dsbot_temp_dir, iso_ms, read_new_lines
+from .utils import LineScan, dedupe_paths, env_paths, is_dsbot_temp_dir, iso_ms
 
 PI_SESSIONS = HOME / ".pi/agent/sessions"
 OMP_SESSIONS = HOME / ".omp/agent/sessions"
@@ -128,8 +128,13 @@ def _discover_pi_files(sessions_root):
     return files, excluded_dirs
 
 
+def _new_state(path):
+    return {"offset": 0, "line": 0, "session": _session_id_from_path(path), "cwd": "", "title": "", "model": "",
+            "provider": "", "excluded": False}
+
+
 def _ingest_pi_tree(conn, root, source="pi", agent="Pi"):
-    """Ingest a Pi-compatible tree-JSONL sessions directory incrementally with clean rebuild on rewrite."""
+    """Ingest a Pi-compatible tree-JSONL sessions directory incrementally; a rewritten session is counted again."""
     if not root.exists():
         return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
 
@@ -140,64 +145,40 @@ def _ingest_pi_tree(conn, root, source="pi", agent="Pi"):
 
     files, excluded_dirs = _discover_pi_files(root)
 
-    # Phase 1: detect appends or truncations/rewrites
-    pending = []
-    rewritten = False
-    for path in files:
-        key = meta_prefix + str(path)
-        state = meta_json(conn, key) or {
-            "offset": 0,
-            "line": 0,
-            "session": _session_id_from_path(path),
-            "cwd": "",
-            "title": "",
-            "model": "",
-            "provider": "",
-            "excluded": False,
-        }
+    states = {path: meta_json(conn, meta_prefix + str(path)) or _new_state(path) for path in files}
+
+    # When a file was rewritten its session is counted again from its files. What other sessions said stays counted,
+    # whether their files are still there or not.
+    scans, again = {}, set()
+    for path, state in states.items():
         try:
-            lines, offset, reset = read_new_lines(path, state["offset"])
+            scans[path] = LineScan(path, state)
         except OSError:
             continue
-        if reset:
-            rewritten = True
-        if lines or reset:
-            pending.append((path, state, lines, offset))
+        if scans[path].reset:
+            again.add(state["session"])
+    for session in again:
+        conn.execute("DELETE FROM events WHERE source=? AND session=?", (source, session))
+        conn.execute("DELETE FROM sessions WHERE source=? AND id=?", (source, session))
 
-    if rewritten:
-        conn.execute("DELETE FROM events WHERE source=?", (source,))
-        conn.execute("DELETE FROM sessions WHERE source=?", (source,))
-        conn.execute("DELETE FROM meta WHERE k LIKE ?", (meta_prefix + "%",))
-        pending = []
-        for path in files:
+    pending = []
+    for path, lines in scans.items():
+        state = states[path]
+        redo = state["session"] in again
+        if redo:
+            state = _new_state(path)
             try:
-                lines, offset, _ = read_new_lines(path, 0)
+                lines = LineScan(path, state)
             except OSError:
                 continue
-            if lines:
-                pending.append(
-                    (
-                        path,
-                        {
-                            "offset": 0,
-                            "line": 0,
-                            "session": _session_id_from_path(path),
-                            "cwd": "",
-                            "title": "",
-                            "model": "",
-                            "provider": "",
-                            "excluded": False,
-                        },
-                        lines,
-                        offset,
-                    )
-                )
+        if lines.changed or redo:
+            pending.append((path, state, lines))
 
     total_events = 0
     seen_sessions = set()
-    excluded_sessions = set(meta_json(conn, excl_list_key) or []) if not rewritten else set()
+    excluded_sessions = set(meta_json(conn, excl_list_key) or []) - again
 
-    for path, state, lines, offset in pending:
+    for path, state, lines in pending:
         try:
             fallback_ms = int(path.stat().st_mtime * 1000)
         except OSError:
@@ -392,7 +373,7 @@ def _ingest_pi_tree(conn, root, source="pi", agent="Pi"):
             conn,
             meta_prefix + str(path),
             {
-                "offset": offset,
+                **lines.mark,
                 "line": line_no,
                 "session": session,
                 "cwd": cwd,

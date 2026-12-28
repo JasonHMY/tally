@@ -48,7 +48,8 @@ async function show(id) {
   locale = asked.find((tag) => tag.includes("-") && langOf(tag) === id) ?? LANGS[id].locale;
 }
 
-await show(read(LS_LANG) ?? first).catch(() => show("en"));
+/** The words are there. The page asks for its numbers meanwhile. */
+export const ready = show(read(LS_LANG) ?? first).catch(() => show("en"));
 
 export const getLang = () => lang;
 export const getLocale = () => locale;

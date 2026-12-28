@@ -18,7 +18,7 @@ TALLY_RECONCILE=1 python3 -m unittest tests.test_http_and_reconcile -v   # also 
 
 `sh mac/build.sh && sh mac/check.sh` builds the Mac app and starts it once with an empty home folder.
 
-`python3 server.py --demo --port 8798` shows the page with made-up data. While it runs, `node contrib/pictures.mjs` takes the pictures of the README.
+`python3 server.py --demo --port 8798` shows the page with made-up data. While it runs, `node contrib/pictures.mjs` takes the pictures of the README from it; the panel of the Mac app comes from a folder (see the head of that file).
 
 ## Updating Model Prices
 
@@ -37,11 +37,11 @@ For personal overrides without dirtying git, edit prices in the UI (saved to `da
 
 ## Languages
 
-A correction is a line in `web/js/lang/<id>.js` (the page) or `mac/words/<id>.lproj/Localizable.strings` (the Mac app). A new language:
+A correction is a line in `web/js/lang/<id>.js` (the page and the apps; run `node contrib/words.mjs` afterwards) or `shared/words/<id>.lproj/Localizable.strings` (what only the apps and the widgets say). A new language:
 
 1. Copy `web/js/lang/en.js` to `web/js/lang/<id>.js` and translate it. Keep the keys, their order and what is in `{braces}`; keep the words short, the panel is 440 points wide.
-2. Add it to `LANGS` in `web/js/i18n.js`, with its own name and its locale. Numbers and dates follow from the locale.
-3. For the Mac app, copy a folder in `mac/words`, translate it, and add the language to `CFBundleLocalizations` in `mac/Info.plist`.
+2. Add it to `LANGS` in `web/js/i18n.js`, with its own name and its locale. Numbers and dates follow from the locale. Then run `node contrib/words.mjs`.
+3. For the apps, copy a folder in `shared/words`, translate it, and add the language to `CFBundleLocalizations` in `mac/Info.plist` and `ios/project.yml`.
 4. Run the tests: they find missing keys and placeholders. Then look at every view of the page in the new language, in a narrow window too.
 
 ## License

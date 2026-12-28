@@ -1,15 +1,21 @@
 import AppKit
 import SwiftUI
+import WidgetKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let source = Source()
+    private let desk = Desk.shared
     private lazy var item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private var panel: (frame: Panel, page: PageController)?
+    private var panel: Panel?
     private var strokes = Marks.full { didSet { drawIcon() } }
     private var slot = Panel.Slot.strokes { didSet { drawIcon() } }
     private var window: NSWindow?
     private var settings: NSWindow?
-    private var today: (figures: Today, at: Date)?
+    private var sights: (panel: Sight?, window: Sight?)
+    private var today: (data: Overview, at: Date)?
+    private var left = Date.distantPast // when the widgets were left their numbers
+    private var asking: Task<Void, Never>?
+    private var clock: Timer?
     private var counting: Timer?
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -18,7 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         drawIcon()
         item.button?.imagePosition = .imageLeading
-        item.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        let digits = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        item.button?.font = digits.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 0) } ?? digits
         item.button?.setAccessibilityLabel("Tally")
         item.button?.target = self
         item.button?.action = #selector(pressed)
@@ -27,21 +34,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.mainMenu = mainMenu()
         source.changed = { [weak self] in self?.sourceChanged() }
         source.start()
-        sourceChanged()
-        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.askToday() } }
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(askToday), name: NSWorkspace.didWakeNotification, object: nil)
+        if source.state == .starting { sourceChanged() } // as it was before, so nobody has said so
+        wake()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(rest), name: NSWorkspace.screensDidSleepNotification, object: nil)
         if !atLogin { openWindow() }
         #if DEBUG // so that the panel can be looked at without a hand on the mouse
         if let word = ProcessInfo.processInfo.environment["TALLY_SHOW"] {
             window?.close()
             Task {
                 try? await Task.sleep(for: .seconds(1))
-                guard word == "panel" else { return act(word) }
+                guard word == "panel" else { return word == "settings" ? openSettings() : openWindow() }
                 pressed()
-                if let script = ProcessInfo.processInfo.environment["TALLY_RUN"] {
-                    try? await Task.sleep(for: .seconds(1.5))
-                    panel?.page.run(script)
-                }
                 guard let open = Double(ProcessInfo.processInfo.environment["TALLY_OPEN"] ?? "") else { return }
                 try? await Task.sleep(for: .seconds(open))
                 pressed()
@@ -50,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #endif
     }
 
-    func applicationWillTerminate(_ note: Notification) { source.stop() }
+    func applicationWillTerminate(_ note: Notification) { source.quit() }
 
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
         openWindow()
@@ -58,10 +62,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func sourceChanged() {
-        panel?.page.update()
-        (window?.contentViewController as? PageController)?.update()
+        if case .ready(let page) = source.state {
+            if desk.page == page { desk.forget() } // the server was started again: what it said before is asked for anew
+            desk.page = page
+            Task { if window == nil { await desk.need(desk.overview(), as: Overview.self) } } // so that they are there when the panel opens
+        } else { desk.page = nil }
         count(source.state == .starting)
-        today = nil
+        if Store.belongs(to: Preferences.address) { WidgetCenter.shared.reloadAllTimelines() }
+        asking?.cancel()
+        (today, left, asking) = (nil, .distantPast, nil)
         askToday()
     }
 
@@ -90,20 +99,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func askToday() {
+    /// Nobody looks at a menu bar that is dark.
+    @objc private func rest() {
+        clock?.invalidate()
+        asking?.cancel()
+        (clock, asking) = (nil, nil)
+    }
+
+    @objc private func wake() {
+        clock?.invalidate()
+        clock = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.askToday() } }
+        clock?.tolerance = 30
+        askToday()
+    }
+
+    private func askToday() {
         showToday()
-        guard case .ready(let page) = source.state, Preferences.figure != .none, !Preferences.example else { return }
-        Task {
-            guard let figures = await Today.ask(page), source.state == .ready(page) else { return }
-            today = (figures, .now)
-            showToday()
+        guard case .ready(let page) = source.state, !Preferences.example, asking == nil else { return }
+        asking = Task {
+            for pause in [2, 4, 4, 8, 8, 16, 0] { // just awake, there is no network yet
+                let (heard, left) = (await hearToday(), await leaveNumbers(from: page))
+                if Task.isCancelled { return }
+                if heard, left { break }
+                try? await Task.sleep(for: .seconds(pause))
+            }
+            if !Task.isCancelled { asking = nil }
         }
+    }
+
+    /// Whether today's figures are known. They are the page's own question, so that one answer does for both.
+    private func hearToday() async -> Bool {
+        guard Preferences.figure != .none, (today?.at ?? .distantPast).timeIntervalSinceNow < -60 else { return true }
+        let query = Query(path: "api/overview", items: Scope().items.merging(["range": Span.today.rawValue, "device": "", "lists": "0"]) { $1 })
+        // An answer that came too late leaves an older one kept, which is not today's figure as of now.
+        guard await desk.load(query, as: Overview.self), !Task.isCancelled, let data: Overview = desk.kept(query) else { return false }
+        today = (data, .now)
+        showToday()
+        return true
+    }
+
+    /// The widgets ask nobody, they show what is left for them here. Where there are none, once an hour is enough.
+    /// Says no when nobody answered, or not with the numbers.
+    private func leaveNumbers(from page: URL) async -> Bool {
+        guard Store.folder != nil, left.timeIntervalSinceNow < -240 else { return true }
+        let shown = await withCheckedContinuation { done in WidgetCenter.shared.getCurrentConfigurations { done.resume(returning: (try? $0.get().isEmpty) == false) } }
+        guard shown || left.timeIntervalSinceNow < -3600 else { return true }
+        guard let data = await Store.ask(page), !Task.isCancelled, let new = Store.keep(data) else { return false }
+        left = .now
+        if new { WidgetCenter.shared.reloadAllTimelines() }
+        return true
     }
 
     /// A figure from yesterday, or from an hour ago, is not today's, and one from the example is nobody's.
     private func showToday() {
-        let fresh = !Preferences.example && today.map { Calendar.current.isDateInToday($0.at) && $0.at.timeIntervalSinceNow > -3600 } ?? false
-        let text = fresh ? today!.figures.text(Preferences.figure) : ""
+        let fresh = !Preferences.example && today.map { Clock.split($0.at.timeIntervalSince1970 * 1000).day == Clock.today && $0.at.timeIntervalSinceNow > -3600 } ?? false
+        let text = fresh ? today!.data.text(Preferences.figure) : ""
         item.button?.title = text.isEmpty ? "" : " " + text
     }
 
@@ -111,20 +161,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let event = NSApp.currentEvent
         if event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true { return showMenu() }
         if panel == nil {
-            let page = PageController(.panel, source: source)
-            page.act = { [weak self] in self?.act($0) }
-            let frame = Panel(item, page: page.view)
-            frame.slot = { [weak self] in
+            let sight = Sight()
+            let view = NSHostingView(rootView: PanelView(source: source, sight: sight, open: { [weak self] in self?.openWindow() }, settings: { [weak self] in self?.openSettings() }).environment(desk))
+            view.sizingOptions = []
+            let new = Panel(item, page: view)
+            new.count = { [weak self] in self?.strokes ?? Marks.full }
+            new.slot = { [weak self] in
                 if self?.slot != $0 { self?.slot = $0 }
                 self?.item.button?.highlight($0 != .strokes)
             }
-            panel = (frame, page)
+            sight.watch(view.window)
+            (panel, sights.panel) = (new, sight)
         }
-        panel?.frame.toggle()
-        askToday()
+        panel?.toggle()
+        if panel?.isOpen == true { askToday() }
     }
 
     private func showMenu() {
+        panel?.close()
         let menu = NSMenu()
         menu.addItem(withTitle: t("Open Tally"), action: #selector(openWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: t("Settings…"), action: #selector(openSettings), keyEquivalent: ",").target = self
@@ -135,62 +189,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.menu = nil
     }
 
-    /// What the page asks for.
-    private func act(_ word: String) {
-        switch word {
-        case "open": openWindow()
-        case "covered", "clear": panel?.frame.cover(word == "covered")
-        case "settings": openSettings()
-        case "example", "mine":
-            Preferences.example = word == "example"
-            source.start()
-            NotificationCenter.default.post(name: .place, object: nil)
-        default:
-            let language = word == "zh" ? "zh-Hans" : word
-            guard Bundle.main.localizations.contains(language), language != Preferences.language else { return }
-            Preferences.language = language
-            NSApp.mainMenu = mainMenu()
-            showToday()
-        }
-    }
-
     // MARK: windows. The app is in the Dock while one is open.
 
     @objc private func openWindow() {
-        panel?.frame.close()
+        panel?.close()
         if window == nil {
-            let page = PageController(.window, source: source)
-            page.act = { [weak self] in self?.act($0) }
-            let new = NSWindow(contentViewController: page)
+            let sight = Sight()
+            let new = NSWindow(contentViewController: bridged(WindowView(source: source, sight: sight, settings: { [weak self] in self?.openSettings() })))
             new.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-            new.titlebarAppearsTransparent = true
-            new.titleVisibility = .hidden
             new.title = "Tally"
-            new.contentMinSize = NSSize(width: 400, height: 480)
+            new.contentMinSize = NSSize(width: 720, height: 480)
+            sight.watch(new)
             new.setContentSize(NSSize(width: 1180, height: 800))
             new.center()
             new.setFrameAutosaveName("Tally")
-            window = new
+            (window, sights.window) = (new, sight)
         }
         show(window)
     }
 
     @objc private func openSettings() {
-        panel?.frame.close()
+        panel?.close()
         if settings == nil {
-            let view = SettingsView(changed: { [weak self] in self?.source.start() }, ask: { [weak self] in self?.source.ask() }, figureChanged: { [weak self] in self?.askToday() })
-            let new = NSWindow(contentViewController: NSHostingController(rootView: view))
-            new.styleMask = [.titled, .closable]
+            let general = General(source: source, figureChanged: { [weak self] in self?.askToday() })
+            let new = NSWindow(contentViewController: bridged(SettingsView { general }))
+            new.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
             new.title = t("Settings")
+            (new.contentMinSize, new.contentMaxSize) = (NSSize(width: 480, height: 360), NSSize(width: 480, height: 2000))
+            new.setContentSize(NSSize(width: 480, height: min(760, (NSScreen.main?.visibleFrame.height ?? 760) - 80)))
             new.center()
             settings = new
+            Task { new.makeFirstResponder(nil) } // or the address is marked, ready to be typed over
         }
         show(settings)
+    }
+
+    /// Its title and what is in its bar come from the view.
+    private func bridged(_ view: some View) -> NSViewController {
+        let host = NSHostingController(rootView: view.environment(desk))
+        host.sceneBridgingOptions = .all
+        host.sizingOptions = []
+        return host
     }
 
     private func show(_ window: NSWindow?) {
         window?.delegate = self
         window?.isReleasedWhenClosed = false
+        #if DEBUG // looked at by a script, behind the windows of whoever works here
+        if ProcessInfo.processInfo.environment["TALLY_AWAY"] != nil, let window {
+            (window.level, window.collectionBehavior) = (NSWindow.Level(Int(CGWindowLevelForKey(.desktopIconWindow)) + 1), [.stationary, .ignoresCycle])
+            return window.orderFrontRegardless()
+        }
+        #endif
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
@@ -199,42 +249,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillClose(_ note: Notification) {
         let closed = note.object as? NSWindow
         if closed === window { window = nil }
-        if closed === settings { settings = nil }
+        if closed === settings {
+            settings?.makeFirstResponder(nil) // an address that was only typed counts too
+            settings = nil
+        }
         if window == nil, settings == nil { NSApp.setActivationPolicy(.accessory) }
     }
 
     @objc private func reload() {
-        if let panel, panel.frame.isOpen { return panel.page.reload() }
-        (NSApp.keyWindow?.contentViewController as? PageController)?.reload()
+        if case .failed = source.state { source.start() } else { desk.turn += 1 }
+    }
+
+    @objc private func pick(_ item: NSMenuItem) { turn(to: Tab.allCases[(Int(item.keyEquivalent) ?? 1) - 1]) }
+
+    private func turn(to tab: Tab) {
+        let isInPanel = panel?.isOpen == true
+        if !isInPanel { openWindow() }
+        (isInPanel ? sights.panel : sights.window)?.tab = tab
+    }
+
+    @objc private func search() {
+        turn(to: .sessions)
+        Task { // the field comes with the page
+            for _ in 0..<20 {
+                if let window = NSApp.keyWindow, let field = window.contentView?.superview?.searchField { window.makeFirstResponder(field); return }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
     }
 
     // MARK: menus
 
     private func mainMenu() -> NSMenu {
         let bar = NSMenu()
-        func add(_ title: String, _ items: [(String, Selector, String)?]) {
+        @discardableResult func add(_ title: String, _ items: [(String, Selector, String)?]) -> NSMenu {
             let menu = NSMenu(title: title)
             for entry in items {
                 guard let (name, action, key) = entry else { menu.addItem(.separator()); continue }
                 menu.addItem(withTitle: name, action: action, keyEquivalent: key)
             }
             bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+            return menu
         }
+        let others = #selector(NSApplication.hideOtherApplications(_:))
         add("Tally", [
             (t("About Tally"), #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""), nil,
             (t("Settings…"), #selector(openSettings), ","), nil,
-            (t("Hide Tally"), #selector(NSApplication.hide(_:)), "h"),
+            (t("Hide Tally"), #selector(NSApplication.hide(_:)), "h"), (t("Hide Others"), others, "h"),
+            (t("Show All"), #selector(NSApplication.unhideAllApplications(_:)), ""), nil,
             (t("Quit Tally"), #selector(NSApplication.terminate(_:)), "q"),
-        ])
+        ]).items.first { $0.action == others }?.keyEquivalentModifierMask = [.command, .option]
         add(t("Edit"), [
             (t("Undo"), Selector(("undo:")), "z"), (t("Redo"), Selector(("redo:")), "Z"), nil,
             (t("Cut"), #selector(NSText.cut(_:)), "x"), (t("Copy"), #selector(NSText.copy(_:)), "c"),
-            (t("Paste"), #selector(NSText.paste(_:)), "v"), (t("Select All"), #selector(NSText.selectAll(_:)), "a"),
+            (t("Paste"), #selector(NSText.paste(_:)), "v"), (t("Select All"), #selector(NSText.selectAll(_:)), "a"), nil,
+            (say("search.sessions"), #selector(search), "f"),
         ])
-        add(t("View"), [(t("Reload"), #selector(reload), "r")])
-        add(t("Window"), [
+        add(t("View"), Tab.allCases.enumerated().map { ($1.name, #selector(pick), String($0 + 1)) } + [nil, (t("Reload"), #selector(reload), "r")])
+        NSApp.windowsMenu = add(t("Window"), [
             (t("Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m"), (t("Close"), #selector(NSWindow.performClose(_:)), "w"),
         ])
         return bar
+    }
+}
+
+private extension NSView {
+    var searchField: NSSearchField? {
+        for view in subviews { if let found = view as? NSSearchField ?? view.searchField { return found } }
+        return nil
     }
 }

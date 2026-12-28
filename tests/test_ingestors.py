@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -35,7 +36,7 @@ from tally.ingest import (
     sqlite_agents,
     vibe,
 )
-from tally.ingest.utils import is_dsbot_temp_dir, parse_file_uri
+from tally.ingest.utils import is_dsbot_temp_dir, iso_ms, parse_file_uri
 
 
 class TestUtils(unittest.TestCase):
@@ -52,6 +53,17 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(parse_file_uri("/Users/demo/projects/Foo/"), "/Users/demo/projects/Foo")
         self.assertEqual(parse_file_uri("file:///C:/Users/demo/My%20App/"), "C:/Users/demo/My App")
         self.assertTrue(is_dsbot_temp_dir(r"C:\Users\demo\AppData\Local\Temp\dsb-cc-xyz"))
+
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "the zone of a test cannot be chosen on Windows")
+    def test_times_without_a_zone_are_utc_and_numbers_may_be_text(self):
+        self.addCleanup(time.tzset)  # after the environment is back
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Tokyo"}):
+            time.tzset()
+            self.assertEqual(iso_ms("2026-11-26 05:00:00"), 1795669200000)  # how SQLite writes CURRENT_TIMESTAMP
+        self.assertEqual([iso_ms(v) for v in ("1795669200000", "1795669200", "1795669200.5")],
+                         [1795669200000, 1795669200000, 1795669200500])
+        self.assertNotEqual(iso_ms("20261126"), 20261126000)  # a date, not seconds
 
 
 class TestIngestorsSynthetic(unittest.TestCase):
@@ -161,6 +173,23 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual(srow["project"], "/Users/demo/projects/Tally")
         finally:
             conn.close()
+
+    def test_antigravity_takes_no_model_name_from_a_question(self):
+        root = self.root / "ag_asked"
+        said = "The user changed setting `Model Selection` from A to my secret plan. No need to say."
+        tag = "<USER_SETTINGS_CHANGE>\n%s\n</USER_SETTINGS_CHANGE>"
+        for cid, content in (("plain", "<USER_REQUEST>\n%s\n</USER_REQUEST>" % said),
+                             ("quoted", "<USER_REQUEST>\n%s\n</USER_REQUEST>" % (tag % said)),
+                             ("bare", said)):
+            logs = root / "brain" / cid / ".system_generated/logs"
+            logs.mkdir(parents=True)
+            (logs / "transcript.jsonl").write_text("".join(json.dumps(line) + "\n" for line in (
+                {"step_index": 0, "source": "USER_EXPLICIT", "content": content},
+                {"step_index": 1, "source": "MODEL", "input_tokens": 1, "output_tokens": 1},
+            )), encoding="utf-8")
+        with closing(db.open_db(self.db_path)) as conn:
+            antigravity.ingest(conn, roots=[("ide", root)])
+            self.assertEqual({r[0] for r in conn.execute("SELECT raw_model FROM events")}, {"unknown"})
 
     def test_codex_zst_and_dsbot_exclusion(self):
         if _stdlib_zstd is None:
@@ -329,16 +358,18 @@ class TestIngestorsSynthetic(unittest.TestCase):
         log.write_text(
             json.dumps({"method": "session/update", "params": {"update": {"content": "says \"usage\""}}}) + "\n"
             + turn("p1", dict(one, modelUsage={"grok-4.7-build": one}))
+            + turn("p0", {"inputTokens": 0, "outputTokens": 0, "costUsdTicks": 0})
         )
         conn = db.open_db(self.db_path)
         try:
             grok.ingest(conn, sessions_root=root)
             grok.ingest(conn, sessions_root=root)
             with open(log, "a") as handle:
-                handle.write(turn("p2", one))
+                handle.write(turn("p2", dict(one, costUsdTicks=0)))  # no price said: the table has one
             grok.ingest(conn, sessions_root=root)
             rows = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id")]
             self.assertEqual([r["id"] for r in rows], ["grok:sess-1:p1:grok-4.7-build", "grok:sess-1:p2:unknown"])
+            self.assertIsNone(rows[1]["reported_cost"])
             first = rows[0]
             self.assertEqual((first["input"], first["cache_read"], first["output"]), (29333, 1536, 396))
             self.assertAlmostEqual(first["reported_cost"], 0.06181)
@@ -475,6 +506,11 @@ class TestIngestorsSynthetic(unittest.TestCase):
                 },
             }),),
         )
+        # No numbers, once as a call of its own and once as a second copy of one that has them.
+        for row, req in ((5, "req4"), (6, "req1")):
+            metrics = {"input_tokens": 0, "output_tokens": 0}
+            said = {"role": "assistant", "metadata": {"request_id": req, "metrics": metrics}}
+            sc.execute("INSERT INTO message_nodes VALUES (?, 's1', 1795000004, ?)", (row, json.dumps(said)))
         sc.commit()
         sc.close()
 
@@ -487,6 +523,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual(len(rows), 3)
             self.assertEqual([r["model"] for r in rows], ["swe-2-flash-max", "swe-2.1", "swe-2.1-ultrafast"])
             self.assertTrue(all(r["session"] == "s1" for r in rows))
+            self.assertEqual(conn.execute("SELECT input FROM events WHERE id='devin:req1'").fetchone()[0], 100)
         finally:
             conn.close()
 
@@ -700,6 +737,32 @@ class TestIngestorsSynthetic(unittest.TestCase):
         finally:
             conn.close()
 
+
+    def test_pi_a_shorter_file_leaves_other_sessions_counted(self):
+        root = self.root / "pi_history"
+        (root / "p").mkdir(parents=True)
+        said = lambda n: json.dumps({"type": "message", "id": "m%d" % n, "message": {
+            "role": "assistant", "model": "gpt-5", "usage": {"input": 10, "output": n}}}) + "\n"
+        for sid in ("gone", "cut", "kept"):
+            (root / "p" / (sid + ".jsonl")).write_text(said(1) + said(2), encoding="utf-8")
+        with closing(db.open_db(self.db_path)) as conn:
+            db.keep_rows(conn)  # as the collector does: what is deleted is told to the hub as not counting
+            pi.ingest(conn, sessions_root=root)
+            (root / "p/gone.jsonl").unlink()  # rotated away: what it said stays
+            (root / "p/cut.jsonl").write_text(said(2), encoding="utf-8")
+            pi.ingest(conn, sessions_root=root)
+            counted = [r[0] for r in conn.execute("SELECT id FROM events WHERE calls>0 ORDER BY id")]
+            self.assertEqual(counted, ["pi:cut:m2", "pi:gone:m1", "pi:gone:m2", "pi:kept:m1", "pi:kept:m2"])
+            for other in (3, 45):  # another file of the same size, and one that is longer
+                (root / "p/cut.jsonl").write_text(said(other) + (said(6) if other > 9 else ""), encoding="utf-8")
+                os.utime(root / "p/cut.jsonl", (other, other))
+                pi.ingest(conn, sessions_root=root)
+                counted = [r[0] for r in conn.execute("SELECT id FROM events WHERE calls>0 AND session='cut' ORDER BY id")]
+                self.assertEqual(counted, ["pi:cut:m3"] if other == 3 else ["pi:cut:m45", "pi:cut:m6"])
+            (root / "p/cut.jsonl").write_text("", encoding="utf-8")
+            pi.ingest(conn, sessions_root=root)
+            pi.ingest(conn, sessions_root=root)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE calls>0").fetchone()[0], 4)
 
     def test_antigravity_gen_metadata_per_step_fingerprints(self):
         def _varint(v):
@@ -1001,16 +1064,22 @@ class TestIngestorsSynthetic(unittest.TestCase):
             },
         ]), encoding="utf-8")
 
+        kilo_log = self.root / "kilo/tasks/t/ui_messages.json"
+        kilo_log.parent.mkdir(parents=True)
+        kilo_log.write_text(json.dumps([{"type": "say", "say": "api_req_started", "tokensIn": 1}]), encoding="utf-8")
+
         conn = db.open_db(self.db_path)
         try:
             res = cline_family.ingest(
                 conn,
                 cline_dirs=[self.root / "cline" / "tasks"],
                 roo_dirs=[self.root / "roo" / "tasks"],
-                kilo_dirs=[],
+                kilo_dirs=[self.root / "kilo/tasks"],
             )
             conn.commit()
-            self.assertEqual(res["events"], 2)
+            self.assertEqual(res["events"], 3)
+            when = conn.execute("SELECT time FROM events WHERE source='kilo_code'").fetchone()[0]
+            self.assertEqual(when, kilo_log.stat().st_mtime_ns // 10**6)  # the hub takes no call without a time
             cr = conn.execute("SELECT * FROM events WHERE source='cline'").fetchone()
             self.assertEqual(cr["model"], "claude-sonnet-4-6")
             self.assertEqual(cr["provider"], "anthropic")

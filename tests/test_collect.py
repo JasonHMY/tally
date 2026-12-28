@@ -45,6 +45,10 @@ class TestCollect(unittest.TestCase):
         db.init_db()
         self.conn = db.open_db()
         self.addCleanup(self.conn.close)
+        self.limits, self.unread = [], False
+        known = mock.patch.object(collect.plans, "look", lambda conn: (self.limits, self.unread))  # never those of whoever runs this
+        known.start()
+        self.addCleanup(known.stop)
 
     def test_ingest_reports_both_exceptions_and_errors(self):
         def broken(conn):
@@ -150,6 +154,26 @@ class TestCollect(unittest.TestCase):
         self.assertEqual(self.batches, [(["1", "2"], ["a", "b"]), (["2"], ["a"]), ([], [])])
         self.assertEqual(self.saved["2"][10], 90)
         self.assertEqual(self.sessions["a"][2:], ["changed", "/p"])
+
+    def test_limits_go_last_and_alone(self):
+        self.hub()
+        bodies = []
+        self.status = lambda body: bodies.append(body) or (400 if "limits" in body else 200)
+        self.limits = [{"provider": "openai"}]
+        db.insert_events(self.conn, [event(1)])
+        self.assertIn("push-limits-HTTP-400", self.collect(fail=True))  # a hub that does not know them yet
+        self.assertEqual([body.get("limits") for body in bodies], [None, self.limits])
+        self.assertEqual(self.batches, [(["1"], []), ([], [])])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM events WHERE dirty=1").fetchone()[0], 0)
+
+    def test_no_limits_any_more_is_said_once(self):
+        self.hub()
+        bodies = []
+        self.status = lambda body: bodies.append(body.get("limits")) or 200
+        for self.limits, self.unread, said in (([], False, []), ([{"provider": "openai"}], False, [[{"provider": "openai"}]]), ([], True, []), ([], False, [[]]), ([], False, [])):
+            bodies.clear()
+            self.collect()
+            self.assertEqual([x for x in bodies if x is not None], said)
 
     def test_lost_ack_and_server_errors(self):
         self.hub()
@@ -269,37 +293,6 @@ class TestCollect(unittest.TestCase):
         self.assertIn("broken", line)
         self.assertIn("1", self.saved)
 
-    def test_old_calls_get_the_model_asked_for_once(self):
-        def read(conn):
-            calls.append(1)
-            if fail:
-                raise OSError("private")
-            db.insert_events(conn, [db.make_event(i, "claude", "s", "A", "anthropic", "claude-opus-5-6", "turn", FEB, 5, 0, 0, 1,
-                                                  raw_model="claude-opus-5-6 (high)", fingerprint="claude-opus-5-6") for i in ("claude1", "claude2")])
-
-        old = [db.make_event(i, "claude", "s", "A", "anthropic", "claude-opus-5-6", "turn", FEB, 7, 0, 0, 1) for i in ("claude1", "claude3")]
-        calls, fail = [], True
-        with self.conn:
-            db.insert_events(self.conn, old)
-            self.conn.execute("UPDATE events SET dirty=0")
-
-        def run():
-            with mock.patch.object(collect.claude, "ingest", read), mock.patch.object(ingest, "INGESTORS", ()), \
-                    contextlib.redirect_stdout(io.StringIO()) as out:
-                collect.main(["--out", str(self.root / "out")])
-            return out.getvalue(), [tuple(r) for r in self.conn.execute("SELECT id, input, raw_model FROM events ORDER BY id")]
-
-        said, rows = run()
-        self.assertIn("failed=asked-OSError", said)
-        self.assertEqual(rows, [("claude1", 7, "claude-opus-5-6"), ("claude3", 7, "claude-opus-5-6")])
-        fail = False
-        said, rows = run()
-        self.assertIn("ok", said)
-        self.assertEqual(rows, [("claude1", 7, "claude-opus-5-6 (high)"), ("claude3", 7, "claude-opus-5-6")])
-        run()
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(list(self.root.glob("again*")), [])
-
     def test_titles(self):
         self.hub()
         titles = ["sk-test", "ghp_example", "AKIA1234567890ABCDEF", "PASSWORD = anything",
@@ -387,6 +380,20 @@ class TestCollect(unittest.TestCase):
         self.assertEqual(list(map(json.loads, gzip.decompress(rewritten).splitlines())),
                          [list(event(2, 123)), list(event(3))])
 
+    def test_a_line_too_long_is_left_out_and_nothing_else(self):
+        out = self.root / "out"
+        long = db.make_event("long", "codex", "s", "Codex", "openai", "m" * 4096, "turn", FEB - 2, 1, 0, 0, 1)
+        db.insert_events(self.conn, [long, event(1, ms=FEB - 1), event(2)])
+        line = self.collect(out=True, fail=True)
+        self.assertIn("rejected=1", line)
+        self.assertIn("out-invalid", line)
+        self.assertEqual({p.name for p in out.iterdir()}, {"2024-01.jsonl.gz", "2024-02.jsonl.gz", "heartbeat"})
+        january = gzip.decompress((out / "2024-01.jsonl.gz").read_bytes())
+        self.assertEqual(json.loads(january), list(event(1, ms=FEB - 1)))
+        dirty = self.conn.execute("SELECT id, dirty FROM events WHERE dirty")
+        self.assertEqual([tuple(r) for r in dirty], [("long", 2)])
+        self.collect(out=True)
+
     def test_log_trimming(self):
         logs = self.root / "logs"
         logs.mkdir()
@@ -427,7 +434,8 @@ class TestInstall(unittest.TestCase):
             run("git", "init", "-q")
             first = commit("# first")
             (root / "collect.py").write_text("uncommitted")
-            (root / "hub.json").write_text(json.dumps({"folders": {"TALLY_CODEX_DIR": "~/.codex,~/.codex-2"}}))
+            cloud = "~/Library/com~apple~CloudDocs/codex"  # only a leading ~ is the home folder
+            (root / "hub.json").write_text(json.dumps({"folders": {"TALLY_CODEX_DIR": "~/.codex,%s:~" % cloud}}))
             run(script, "laptop", url)
             self.assertEqual((base / "current").resolve(), (base / "releases" / first).resolve())
             self.assertEqual((base / "current/collect.py").read_text(), "# first")
@@ -436,12 +444,17 @@ class TestInstall(unittest.TestCase):
             self.assertEqual(job["ProgramArguments"][1:], ["-B", str(base / "current/collect.py"),
                                                            "--push", url, "--device", "laptop"])
             self.assertEqual(job["EnvironmentVariables"]["TALLY_DATA_DIR"], str(base))
-            self.assertEqual(job["EnvironmentVariables"]["TALLY_CODEX_DIR"], "%s/.codex,%s/.codex-2" % (home, home))
+            self.assertEqual(job["EnvironmentVariables"]["TALLY_CODEX_DIR"],
+                             "%s/.codex,%s:%s" % (home, cloud.replace("~", str(home), 1), home))
             self.assertNotIn("TALLY_CLAUDE_DIR", job["EnvironmentVariables"])
             self.assertEqual((job["StartInterval"], job["RunAtLoad"], job["ProcessType"], job["Nice"], job["LowPriorityIO"]),
                              (600, True, "Background", 10, True))
             self.assertEqual(Path(job["StandardOutPath"]).parent, base / "logs")
             self.assertEqual(Path(job["StandardErrorPath"]).parent, base / "logs")
+            for wrong in (("--rollback", url), ("--uninstall", url), ("", url), ("a b", url)):
+                with self.assertRaises(subprocess.CalledProcessError) as refused:
+                    run(script, *wrong)
+                self.assertEqual(refused.exception.returncode, 2, wrong)
             (base / "tally.db").write_text("keep")
             second = commit("# second")
             for _ in range(2):

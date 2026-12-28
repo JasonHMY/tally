@@ -19,7 +19,7 @@ async function request(path, { params, body, signal } = {}) {
     if (value !== undefined && value !== null && value !== "") url.searchParams.set(key, String(value));
   }
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
-  const init = { cache: "no-store", signal: signal ? either(signal, timeout) : timeout };
+  const init = { cache: "no-cache", signal: signal ? either(signal, timeout) : timeout };
   if (body) Object.assign(init, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const response = await fetch(url, init);
   if (!response.ok) {

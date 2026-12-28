@@ -13,7 +13,7 @@ try:
 except ImportError:  # Python < 3.9
     zoneinfo = None
 
-VERSION = "2.2"
+VERSION = "2.4"
 
 _PKG_DIR = Path(__file__).resolve().parent
 _ASSETS = _PKG_DIR / "_assets"
@@ -321,6 +321,17 @@ def zone_id():
     return CONFIG.get("timezone") or "system"
 
 
+def zone_name():
+    """The IANA name of the zone that is counted in, "" when there is none to give."""
+    name = zone_id()
+    if name.lower() in ("system", "local"):
+        name = os.environ.get("TZ")
+        if name is None:
+            name = os.path.realpath("/etc/localtime")
+        name = name.lstrip(":").split("zoneinfo/")[-1]
+    return _ensure_zone_index()[1].get(name.lower(), "")
+
+
 def zone_label(lang="zh"):
     zid = zone_id()
     key = "label_en" if lang == "en" else "label"
@@ -357,24 +368,6 @@ def zone_offset(ms):
     return int(dt.datetime.fromtimestamp(ms / 1000.0, found).utcoffset().total_seconds())
 
 
-def zone_has_dst():
-    """True if the configured zone observes Daylight Saving Time (variable UTC offset)."""
-    found = zone()
-    if found is None:
-        return False
-    year = dt.datetime.now(dt.timezone.utc).year
-    jan = dt.datetime(year, 1, 15, tzinfo=found).utcoffset()
-    jul = dt.datetime(year, 7, 15, tzinfo=found).utcoffset()
-    return jan != jul
-
-
-def zone_clock(ms):
-    """Format an epoch-millisecond instant in the configured zone."""
-    found = zone()
-    moment = dt.datetime.fromtimestamp(ms / 1000.0, found) if found else dt.datetime.fromtimestamp(ms / 1000.0)
-    return moment.strftime("%Y-%m-%d %H:%M")
-
-
 def zone_clock_dt(ms):
     """Epoch milliseconds -> naive datetime on the configured zone's clock."""
     found = zone()
@@ -394,6 +387,7 @@ def config_payload():
     offset_sec = int(active_offset.total_seconds()) if active_offset is not None else 0
     return {
         "timezone": zone_id(),
+        "zone": zone_name(),
         "lang": HUB["lang"],
         "label": zone_label("zh"),
         "label_en": zone_label("en"),
@@ -564,7 +558,7 @@ def subscription_by_id(sub_id):
 # --------------------------------------------------------------------------
 
 _CLAUDE_RE = re.compile(r"(opus|sonnet|haiku|fable)[ -](\d+)(?:[.-](\d{1,2})(?!\d))?")
-_GPT_RE = re.compile(r"gpt[ -](\d+)[.-](\d+)[ -](sol|astra|terra|luna)")
+_GPT_RE = re.compile(r"gpt[ -](\d+)(?:[.-](\d+))?[ -](sol|astra|terra|luna)")
 
 
 def canonical_model(raw):
@@ -634,7 +628,12 @@ def canonical_model(raw):
     # OpenAI / Codex models (handles both 6.2 and 6-2 hyphenated IDs from Devin)
     m = _GPT_RE.search(low)
     if m:
-        return "gpt-%s.%s-%s" % m.groups()
+        major, minor, tier = m.groups()
+        # Only an effort, a mode or a date may follow: "gpt-6-astra-mini" is another model.
+        name = "gpt-%s%s-%s" % (major, "." + minor if minor else "", tier)
+        rest = re.sub(r" ?\((?:%s)\)" % "|".join(EFFORTS), "", low[m.end():])
+        if _same_model(name, low[:m.start()] + name + rest):
+            return name
     if "auto-review" in low:
         return "codex-auto-review"
 
@@ -934,7 +933,7 @@ def save_model_price(body, persist=None):
             "output": out,
             "cache_read": cr,
             "cache_write": cw,
-            "cache_write_1h": cw1,
+            "cache_write_1h": entry.get("cache_write_1h", cw),
             "assumed": assumed,
         },
     }

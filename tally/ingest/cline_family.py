@@ -203,7 +203,7 @@ def _ingest_extension(conn, ext_cfg, custom_dirs=None):
                 m_cwd = _CWD_TAG_RE.search(req_text)
                 if m_cwd:
                     project = m_cwd.group(1).strip()
-            ts_ms = iso_ms(msg.get("ts"))
+            ts_ms = iso_ms(msg.get("ts")) or sig[0] // 10**6  # else the file's time: the hub takes no call without one
             final_model = model or default_model or "unknown"
             final_prov = provider or default_prov or "unknown"
             ev_id = "%s:%s:%s" % (source, sid, str(msg.get("ts") or idx) + "-" + str(idx))

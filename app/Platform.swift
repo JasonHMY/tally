@@ -1,0 +1,162 @@
+import Charts
+import SwiftUI
+
+// What the two systems have different names or habits for.
+
+private struct InPanel: EnvironmentKey { static let defaultValue = false }
+private struct OnShow: EnvironmentKey { static let defaultValue = true }
+private struct Roomy: EnvironmentKey { static let defaultValue = true }
+
+extension EnvironmentValues {
+    /// The panel under the Mac's menu bar has the colours and the controls at its own head.
+    var isInPanel: Bool { get { self[InPanel.self] } set { self[InPanel.self] = newValue } }
+    /// Nobody is asked for numbers that nobody sees.
+    var isOnShow: Bool { get { self[OnShow.self] } set { self[OnShow.self] = newValue } }
+    /// Whether the numbers of a row have room beside its name.
+    var isWide: Bool {
+        #if os(macOS)
+        !isInPanel
+        #else
+        horizontalSizeClass == .regular
+        #endif
+    }
+    /// Whether all the columns of a wide list have room. Said once for the page: a Mac lays out a whole list, and to try it in every row takes seconds.
+    var isRoomy: Bool { get { self[Roomy.self] } set { self[Roomy.self] = newValue } }
+    /// Whether the type is too large for what stands side by side otherwise.
+    var isStacked: Bool { dynamicTypeSize.isAccessibilitySize || (!isWide && dynamicTypeSize >= .xxLarge) }
+}
+
+#if os(macOS)
+let arrowWidth = 17.0 // of a row that leads somewhere, with the room before it
+let canGrow = false // the type, by the settings of the system
+#else
+let arrowWidth = 21.0
+let canGrow = true
+#endif
+
+extension Color {
+    #if os(macOS)
+    static let line = Color(nsColor: .separatorColor)
+    #else
+    static let line = Color(uiColor: .separator)
+    #endif
+}
+
+extension View {
+    /// A button that is a whole row. A Mac would draw the button around it.
+    @ViewBuilder func wholeRow() -> some View {
+        #if os(macOS)
+        buttonStyle(.plain)
+        #else
+        tint(.primary)
+        #endif
+    }
+
+    /// Which bar of a chart is looked at: the one under the finger, or under the pointer without pressing.
+    func looks(at bar: Binding<String?>) -> some View {
+        #if os(macOS)
+        chartOverlay { chart in
+            GeometryReader { room in
+                Color.clear.contentShape(.rect).onContinuousHover { phase in
+                    guard case .active(let point) = phase, let plot = chart.plotFrame.map({ room[$0] }), plot.contains(point) else { return bar.wrappedValue = nil }
+                    bar.wrappedValue = chart.value(atX: point.x - plot.minX, as: String.self)
+                }
+            }
+        }
+        #else
+        chartXSelection(value: bar)
+        #endif
+    }
+
+    @ViewBuilder func smallTitle() -> some View {
+        #if os(macOS)
+        self
+        #else
+        navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+
+    /// The way back from a page. In a window that is not SwiftUI's own the system leaves its button out.
+    @ViewBuilder func leadsBack() -> some View {
+        #if os(macOS)
+        modifier(Back())
+        #else
+        self
+        #endif
+    }
+
+    /// The last row of a long list brings the next ones when it is seen. A Mac makes all rows at once, so it is not enough that it is there.
+    @ViewBuilder func atEnd(_ isLast: Bool, _ more: @escaping () -> Void) -> some View {
+        if isLast { onScrollVisibilityChange(threshold: 0.01) { if $0 { more() } } } else { self }
+    }
+
+    /// In the bar of the window, or in the panel over the rows.
+    @ViewBuilder func searches(_ text: Binding<String>) -> some View {
+        #if os(macOS)
+        modifier(Finder(text: text))
+        #else
+        searchable(text: text, prompt: say("search.sessions"))
+        #endif
+    }
+}
+
+#if os(macOS)
+private struct Back: ViewModifier {
+    @Environment(\.isInPanel) private var isInPanel
+    @Environment(\.dismiss) private var dismiss
+
+    func body(content: Content) -> some View {
+        content.navigationBarBackButtonHidden().toolbar {
+            if !isInPanel {
+                ToolbarItem(placement: .navigation) { Button { dismiss() } label: { Label(t("Back"), systemImage: "chevron.left") }.keyboardShortcut("[") }
+            }
+        }
+    }
+}
+
+private struct Finder: ViewModifier {
+    @Binding var text: String
+    @Environment(\.isInPanel) private var isInPanel
+
+    func body(content: Content) -> some View {
+        if isInPanel {
+            content.safeAreaInset(edge: .top, spacing: 0) { SearchField(text: $text).padding(.horizontal, 20).padding(.vertical, 6) }
+        } else { content.searchable(text: $text, prompt: say("search.sessions")) }
+    }
+}
+
+/// The system's own, which SwiftUI only puts into the bar of a window.
+private struct SearchField: NSViewRepresentable {
+    @Binding var text: String
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.placeholderString = say("search.sessions")
+        field.controlSize = .large
+        field.delegate = context.coordinator
+        return field
+    }
+    func updateNSView(_ field: NSSearchField, context: Context) { if field.stringValue != text { field.stringValue = text } }
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        @Binding var text: String
+        init(text: Binding<String>) { _text = text }
+        func controlTextDidChange(_ note: Notification) { text = (note.object as? NSSearchField)?.stringValue ?? "" }
+    }
+}
+#endif
+
+#if os(macOS)
+/// The system's own bar turns grey in a window behind others. The company's colour says whose bar it is, so it stays.
+struct LeftGauge: GaugeStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Capsule().fill(Tint.track).frame(height: 6).overlay(alignment: .leading) {
+            GeometryReader { room in Capsule().fill(.tint).frame(width: configuration.value > 0 ? max(room.size.height, room.size.width * configuration.value) : 0) }
+        }
+    }
+}
+extension GaugeStyle where Self == LeftGauge { static var left: LeftGauge { LeftGauge() } }
+#else
+extension GaugeStyle where Self == AccessoryLinearCapacityGaugeStyle { static var left: Self { .accessoryLinearCapacity } }
+#endif

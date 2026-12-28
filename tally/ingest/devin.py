@@ -15,7 +15,7 @@ from ..db import (
     readonly_sqlite,
     upsert_sessions,
 )
-from .utils import is_dsbot_temp_dir, platform_data_candidates
+from .utils import has_numbers, is_dsbot_temp_dir, platform_data_candidates
 
 DEVIN_DB = HOME / ".local/share/devin/cli/sessions.db"
 
@@ -150,26 +150,27 @@ def ingest(conn, db_path=None):
                 created = int(row["created_at"] or 0)
                 if 0 < created < 10**11:
                     created *= 1000
-                batch.append(
-                    make_event(
-                        "devin:%s" % (row["req"] or "row:%s" % row["row_id"]),
-                        "devin",
-                        sid,
-                        "Devin",
-                        "devin",
-                        raw_model,
-                        "turn",
-                        created,
-                        int(metrics.get("input_tokens") or 0),
-                        int(metrics.get("cache_read_tokens") or 0),
-                        int(metrics.get("cache_creation_tokens") or 0),
-                        int(metrics.get("output_tokens") or 0),
-                        raw_model=raw_model,
-                        fingerprint=gen_fp or raw_model,
-                        duration_ms=metrics.get("total_time_ms"),
-                        ttft_ms=metrics.get("ttft_ms"),
-                    )
+                event = make_event(
+                    "devin:%s" % (row["req"] or "row:%s" % row["row_id"]),
+                    "devin",
+                    sid,
+                    "Devin",
+                    "devin",
+                    raw_model,
+                    "turn",
+                    created,
+                    int(metrics.get("input_tokens") or 0),
+                    int(metrics.get("cache_read_tokens") or 0),
+                    int(metrics.get("cache_creation_tokens") or 0),
+                    int(metrics.get("output_tokens") or 0),
+                    raw_model=raw_model,
+                    fingerprint=gen_fp or raw_model,
+                    duration_ms=metrics.get("total_time_ms"),
+                    ttft_ms=metrics.get("ttft_ms"),
                 )
+                if not has_numbers(event):
+                    continue
+                batch.append(event)
                 total_events += 1
                 if len(batch) >= 1000:
                     insert_events(conn, batch)

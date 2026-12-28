@@ -1,0 +1,45 @@
+# The iPhone and iPad app, and the widgets for them and for the Mac.   cd ios && xcodegen && open Tally.xcodeproj
+# Whoever signs it says as whom: DEVELOPMENT_TEAM=… after xcodebuild, or the team in Xcode.
+name: Tally
+options:
+  bundleIdPrefix: com.jasonhmy
+  deploymentTarget: { iOS: "18.0", macOS: "15.0" }
+  developmentLanguage: en
+settings:
+  base:
+    SWIFT_VERSION: "6"
+    MARKETING_VERSION: "0"
+    CURRENT_PROJECT_VERSION: "0"
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+    TALLY_GROUP: group.com.jasonhmy.tally
+    "TALLY_GROUP[sdk=macosx*]": $(DEVELOPMENT_TEAM).com.jasonhmy.tally
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    LOCALIZATION_PREFERS_STRING_CATALOGS: NO
+targets:
+  Tally:
+    type: application
+    platform: iOS
+    sources: [App.swift, Address.swift, ../app, ../shared, { path: ../contrib/icon/Tally.icon, buildPhase: resources }, { path: ../web/icon-512.png, buildPhase: resources }]
+    dependencies: [{ target: TallyWidgets }]
+    info: { path: build/App.plist, properties: { CFBundleDisplayName: Tally, CFBundleLocalizations: [en, zh-Hans, zh-Hant, ja, ko, es, fr, de, pt-BR, ru], CFBundleShortVersionString: $(MARKETING_VERSION), CFBundleVersion: $(CURRENT_PROJECT_VERSION), TallyGroup: $(TALLY_GROUP), TallyAddress: $(TALLY_ADDRESS), NSAppTransportSecurity: { NSAllowsLocalNetworking: true }, UILaunchScreen: {}, UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false }, UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight], "UISupportedInterfaceOrientations~ipad": [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight] } }
+    entitlements: { path: build/App.entitlements, properties: { com.apple.security.application-groups: [$(TALLY_GROUP)] } }
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.jasonhmy.tally
+      PROVISIONING_PROFILE_SPECIFIER: $(APP_PROFILE)
+      SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+      ASSETCATALOG_COMPILER_APPICON_NAME: Tally
+      TARGETED_DEVICE_FAMILY: "1,2"
+  TallyWidgets:
+    type: app-extension
+    supportedDestinations: [iOS, macOS]
+    platform: auto
+    sources: [../widgets, ../shared]
+    dependencies: [{ sdk: WidgetKit.framework }, { sdk: SwiftUI.framework }]
+    info: { path: build/Widgets.plist, properties: { CFBundleDisplayName: Tally, CFBundleLocalizations: [en, zh-Hans, zh-Hant, ja, ko, es, fr, de, pt-BR, ru], CFBundleShortVersionString: $(MARKETING_VERSION), CFBundleVersion: $(CURRENT_PROJECT_VERSION), TallyGroup: $(TALLY_GROUP), TallyAddress: $(TALLY_ADDRESS), NSAppTransportSecurity: { NSAllowsLocalNetworking: true }, NSExtension: { NSExtensionPointIdentifier: com.apple.widgetkit-extension } } }
+    entitlements: { path: build/Widgets.entitlements, properties: { com.apple.security.application-groups: [$(TALLY_GROUP)] } }
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.jasonhmy.tally.widgets
+      "PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]": $(WIDGETS_PROFILE)
+      "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": mac.entitlements
+      SKIP_INSTALL: YES

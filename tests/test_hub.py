@@ -157,6 +157,35 @@ class TestHub(unittest.TestCase):
         with closing(db.open_db()) as conn:
             return [tuple(row) for row in conn.execute(sql)]
 
+    def test_limits(self):
+        now, week = time.time_ns() // 10**6, 7 * 86_400_000
+        window = {"scope": "", "minutes": 10080, "used": 57.2, "resets": now + week // 2}
+        plan = {"provider": "anthropic", "name": "Claude", "plan": "Max", "at": now - 1000, "windows": [window]}
+        shown = lambda: self.fetch("/api/overview?range=all")[1]["limits"]
+        self.assertEqual(shown(), [])
+        self.assertEqual(self.push({**batch(), "limits": [plan]}), (200, {"ok": True, "events": 0, "sessions": 0}))
+        self.assertEqual(shown(), [plan])
+        later = {**plan, "plan": "", "at": now, "windows": [{**window, "used": 58}]}
+        self.assertEqual(self.push({**batch(device="desktop"), "limits": [later]})[0], 200)
+        self.assertEqual(shown(), [{**later, "plan": "Max"}])
+        glance = self.fetch("/api/glance")[1]
+        self.assertEqual((glance["limits"], len(glance["days"])), (shown(), hub.analytics.GLANCE_DAYS))
+        for wrong in (None, {}, [plan] * 41, [[]], [{**plan, "email": "x"}], [{**plan, "plan": 5}],
+                      [{**plan, "at": now + 10**9}], [{**plan, "windows": []}], [{**plan, "windows": [window] * 13}],
+                      *([{**plan, "windows": [{**window, **bad}]}] for bad in (
+                          {"used": 101}, {"used": True}, {"used": "5"}, {"used": None}, {"minutes": 0}, {"resets": 5}, {"more": 1}, {"scope": None}))):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(self.push({**batch(event("bad")), "limits": wrong})[0], 400)
+        self.assertEqual(self.push(batch(event()))[0], 200)  # without them, what is known stays
+        self.assertEqual(shown(), [{**later, "plan": "Max"}])
+        self.assertEqual(self.push({**batch(device="desktop"), "limits": []})[0], 200)
+        self.assertEqual(shown(), [plan])
+        # Words that no plan, tool or model is called by are not shown, and do not stop the rest.
+        odd = [{**plan, "plan": "Alice", "windows": [window, {**window, "scope": "a@example.invalid"}]}, {**plan, "name": "Alice"}, {**plan, "windows": [{**window, "scope": "\ud800"}]}]
+        self.assertEqual(self.push({**batch(), "limits": odd})[0], 200)
+        self.assertEqual(shown(), [{**plan, "plan": ""}])
+        self.assertEqual(self.rows("SELECT id FROM events"), [("e1",)])
+
     def test_identity_and_health(self):
         health = {"ok": True, "version": config.VERSION}
         self.assertEqual(self.fetch("/healthz", logins=()), (200, health))
@@ -186,8 +215,9 @@ class TestHub(unittest.TestCase):
             plain = request(self.sock, path, headers={"Accept-Encoding": "gzip;q=0, *;q=1"})
             status, headers, data = request(self.sock, path, headers={"Accept-Encoding": "br, gzip"})
             self.assertEqual(status, 200)
-            self.assertEqual(headers["Content-Encoding"], "gzip")
-            self.assertEqual(gzip.decompress(data), plain[2])
+            packed = len(plain[2]) > 2048  # smaller is not worth it
+            self.assertEqual(headers["Content-Encoding"], "gzip" if packed else None)
+            self.assertEqual(gzip.decompress(data) if packed else data, plain[2])
             if path == "/":
                 self.assertIn("script-src 'self';", headers["Content-Security-Policy"])
                 self.assertIn("style-src 'self' 'unsafe-inline'", headers["Content-Security-Policy"])
@@ -305,7 +335,7 @@ class TestHub(unittest.TestCase):
         lines = [json.dumps(event()), "{", "a" * 9000, "[]", json.dumps(event("e2", "cursor"))]
         month.write_bytes(gzip.compress("\n".join(lines).encode()))
         self.server.import_files()
-        self.assertEqual(self.rows("SELECT id, device FROM events ORDER BY id"), [("e1", "server"), ("e2", "account")])
+        self.assertEqual(self.rows("SELECT id, device FROM events ORDER BY id"), [("e1", "server"), ("e2", "server")])
         self.assertEqual(self.rows("SELECT id, seen FROM devices"), [("server", heartbeat.stat().st_mtime_ns // 10**6)])
         meta = json.loads(self.rows("SELECT v FROM meta WHERE k LIKE '%2025-01.jsonl.gz'")[0][0])
         self.assertEqual(meta["bad"], 3)
@@ -316,6 +346,13 @@ class TestHub(unittest.TestCase):
         self.server.import_files()
         self.assertEqual(self.rows("SELECT input, device FROM events WHERE id='e1'"), [(90, "server")])
 
+    def test_server_files_cannot_change_an_account(self):
+        self.push(batch(event("c", "cursor")))
+        self.inbox.mkdir()
+        (self.inbox / "2025-01.jsonl.gz").write_bytes(gzip.compress(json.dumps(event("c", "cursor", tokens=0)).encode()))
+        self.server.import_files()
+        self.assertEqual(self.rows("SELECT input, device, calls FROM events"), [(42, "account", 1)])
+
     def test_cache_and_sources(self):
         overview = "/api/overview?range=all"
         calls = "/api/calls?range=all"
@@ -323,12 +360,12 @@ class TestHub(unittest.TestCase):
         with mock.patch.object(hub.analytics, "build_overview", wraps=hub.analytics.build_overview) as build:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 results = list(pool.map(self.fetch, [overview] * 4))
-            self.assertTrue(all(item[1]["sources"] == [] for item in results))
+            self.assertTrue(all(item[1]["by_agent"] == [] for item in results))
             self.assertEqual(build.call_count, 1)
             self.push(batch(event()))
             data = self.fetch(overview)[1]
             self.assertEqual(data["totals"]["input"], 42)
-            self.assertEqual([s["id"] for s in data["sources"]], ["codex"])
+            self.assertEqual([a["source"] for a in data["by_agent"]], ["codex"])
             self.assertEqual(self.fetch(calls)[1]["total"], 1)
             status, headers, body = request(self.sock, overview, headers={"Accept-Encoding": "gzip"})
             self.assertEqual((status, headers["Content-Encoding"]), (200, "gzip"))
@@ -416,11 +453,137 @@ class TestHub(unittest.TestCase):
             self.assertLess(conn.execute("SELECT count(*) FROM hourly").fetchone()[0], 1200)
             for query in queries:
                 with self.subTest(query=query):
-                    raw = hub.analytics.build_overview(conn, parse_qs(query), sources=hub.hub_sources)
+                    raw = hub.analytics.build_overview(conn, parse_qs(query))
                     status, actual = self.fetch("/api/overview?" + query)
                     self.assertEqual(status, 200)
                     for name, value in raw.items():
                         self.assertEqual(actual[name], value, name)
+                    calls = query + "&limit=5&q=" + ("s1" if "kind" in query else "")
+                    raw = hub.analytics.build_calls(conn, parse_qs(calls))
+                    with mock.patch.object(hub.analytics, "group_sql", wraps=hub.analytics.group_sql) as asked:
+                        self.assertEqual(self.fetch("/api/calls?" + calls), (200, raw))
+                    self.assertTrue(asked.call_args.kwargs["hourly"])  # every call of a month is too much to add up each time
+
+    def test_sums_by_hour_in_every_zone_of_whole_hours(self):
+        """Also with summer time, and since 1970 in Singapore. Half hours and quarters are added up call by call."""
+        at = lambda *utc: int(dt.datetime(2026, *utc, tzinfo=dt.timezone.utc).timestamp() * 1000)
+        changes = {"America/New_York": [at(3, 8, 7), at(11, 1, 6)], "Europe/Berlin": [at(3, 29, 1), at(10, 25, 1)],
+                   "Australia/Sydney": [at(4, 4, 16), at(10, 3, 16)], "Asia/Singapore": [at(5, 1, 12)],
+                   "Asia/Kolkata": [at(5, 1, 12)], "Australia/Lord_Howe": [at(4, 4, 15), at(10, 3, 15, 30)],
+                   "America/St_Johns": [at(3, 8, 5, 30), at(11, 1, 4, 30)]}
+        rows = [event("%s-%d" % (change, n), tokens=1 + n % 7) for change in sorted({c for found in changes.values() for c in found})
+                for n in range(150)]
+        for row in rows:
+            change, n = (int(part) for part in row[0].split("-"))
+            row[9] = change + (n - 75) * 1_700_000
+        self.assertEqual(self.push(batch(*rows, sessions=[["codex", "s1", "Title", "/project"]]))[0], 200)
+
+        def answers(hourly, queries):
+            found = [hub.analytics.build_overview(conn, query, hourly=hourly) for query in queries]
+            found += [hub.analytics.build_calls(conn, query, hourly=hourly) for query in queries]
+            found += [hub.analytics.build_names(conn, query, hourly=hourly) for query in queries]
+            hub.analytics._glance.clear()
+            found.append(hub.analytics.build_glance(conn, hourly=hourly))
+            return [{key: value for key, value in answer.items() if key != "generated_at"} for answer in found]
+
+        with closing(db.open_db()) as conn:
+            for zone, instants in changes.items():
+                fits = zone not in ("Asia/Kolkata", "Australia/Lord_Howe", "America/St_Johns")
+                with self.subTest(zone=zone), mock.patch.dict(config.CONFIG, timezone=zone):
+                    self.assertTrue(all(hub.analytics.hours_fit(start) is fits for start in (0, instants[0])))
+                    for change in instants:
+                        after = config.zone_clock_dt(change + 26 * 3_600_000)
+                        day = lambda n: [(after.date() + dt.timedelta(days=n)).isoformat()]
+                        queries = [{"range": [value]} for value in ("24h", "today", "30d", "all")]
+                        queries += [{"range": ["custom"], "from": day(first), "to": day(0)} for first in (-1, -2, -6)]
+                        with mock.patch.object(hub.analytics, "zone_now", return_value=after):
+                            self.assertEqual(answers(True, queries), answers(False, queries))
+
+    def test_an_answer_that_is_ready_waits_for_no_other(self):
+        ready = self.fetch("/api/overview")
+        started, resume, build = threading.Event(), threading.Event(), hub.analytics.build_calls
+
+        def slow(*args, **kwargs):
+            started.set()
+            resume.wait(5)
+            return build(*args, **kwargs)
+
+        with mock.patch.object(hub.analytics, "build_calls", slow), ThreadPoolExecutor(max_workers=2) as pool:
+            pool.submit(self.fetch, "/api/calls")
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(pool.submit(self.fetch, "/api/overview").result(2), ready)
+            finally:
+                resume.set()
+
+    def test_only_what_an_answer_shows_throws_it_away(self):
+        now = time.time_ns() // 10**6
+        window = {"scope": "", "minutes": 10080, "used": 57.0, "resets": now + 86_400_000}
+        plans = [{"provider": "anthropic", "name": "Claude", "plan": "Max", "at": now, "windows": [window]}]
+        same = {**batch(event(), sessions=[["codex", "s1", "Title", "/p"]]), "limits": plans}
+        self.push(same)
+        self.inbox.mkdir()
+        (self.inbox / "heartbeat").touch()
+        asked = ["/api/overview", "/api/glance", "/api/calls", "/api/names"]
+        for target in asked:
+            self.fetch(target)
+        with mock.patch.object(hub.analytics, "build_overview", wraps=hub.analytics.build_overview) as overview, \
+                mock.patch.object(hub.analytics, "build_glance", wraps=hub.analytics.build_glance) as glance, \
+                mock.patch.object(hub.analytics, "build_calls", wraps=hub.analytics.build_calls) as calls:
+            def built(body):
+                if body:
+                    self.assertEqual(self.push(body)[0], 200)
+                for target in asked:
+                    self.fetch(target)
+                found = (overview.call_count, glance.call_count, calls.call_count)
+                for one in (overview, glance, calls):
+                    one.reset_mock()
+                return found
+
+            self.assertEqual(built(same), (1, 0, 0))  # it says when a machine was last heard of
+            self.server.import_files()
+            self.assertEqual(built(None), (1, 0, 0))
+            self.assertEqual(built({**same, "limits": [{**plans[0], "windows": [{**window, "used": 58.0}]}]}), (1, 1, 1))
+            self.assertEqual(built({**same, "sessions": [["codex", "s1", "Another", ""]]}), (1, 1, 1))
+            self.assertEqual(built(batch(event(tokens=43))), (1, 1, 1))
+
+    def test_old_days_that_arrive_late_are_on_the_widget_at_once(self):
+        old, new = event("old"), event("new")
+        new[9] = time.time_ns() // 10**6
+        old[9] = new[9] - 10 * 86_400_000
+        tokens = lambda: sum(n for day in self.fetch("/api/glance")[1]["days"] for n in day["tokens"].values())
+        self.push(batch(new))
+        self.assertEqual(tokens(), 58)
+        self.push(batch(old, device="desktop"))
+        self.assertEqual(tokens(), 116)
+
+    def test_etags(self):
+        for target in ("/js/main.js", "/api/overview?range=all", "/api/config"):
+            with self.subTest(target=target), mock.patch.object(config, "zone_now", return_value=dt.datetime(2026, 12, 28)):
+                _, headers, body = request(self.sock, target, headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(headers["Cache-Control"], "private, no-cache")
+                status, again, nothing = request(self.sock, target, headers={"Accept-Encoding": "gzip", "If-None-Match": headers["ETag"]})
+                self.assertEqual((status, again["ETag"], nothing), (304, headers["ETag"], b""))
+                self.assertEqual(request(self.sock, target, headers={"If-None-Match": 'W/"other"'})[0], 200)
+        self.assertNotIn(b", ", request(self.sock, "/api/health")[2])
+        tag = request(self.sock, "/api/overview?range=all")[1]["ETag"]
+        self.push(batch(event()))
+        self.assertEqual(request(self.sock, "/api/overview?range=all", headers={"If-None-Match": tag})[0], 200)
+        self.assertIsNone(request(self.sock, "/nothing")[1]["ETag"])
+
+    def test_an_origin_as_it_may_be_written(self):
+        for written in (PAGE["Origin"] + "/", "HTTPS://Tally.Example.invalid:8443"):
+            with mock.patch.dict(os.environ, TALLY_ORIGIN=written, TALLY_SOCKET=str(self.root / "o.sock")):
+                other = hub.make_server()
+            other.server_close()
+            self.assertEqual(other.origin, PAGE["Origin"])
+
+    def test_a_day_of_a_hub_that_is_not_set_to_a_city(self):
+        row = dict.fromkeys(hub.DAILY_FIELDS, 1) | {"day": "2026-12-20", "provider": "openai", "model": "gpt-5", "kind": "own"}
+        noon = dt.datetime(2026, 12, 20, 12)
+        for zone, expected in (("UTC+08:00", noon.replace(tzinfo=dt.timezone(dt.timedelta(hours=8)))), ("system", noon), ("UTC", noon.replace(tzinfo=dt.timezone.utc))):
+            with self.subTest(zone=zone), mock.patch.object(hub, "HOME_ZONE", zone):
+                self.assertEqual(hub.daily_event("coach", row, time.time_ns() // 10**6)[0][9], int(expected.timestamp() * 1000))
 
     def test_daily_totals(self):
         self.exports.mkdir()
@@ -441,11 +604,7 @@ class TestHub(unittest.TestCase):
         self.assertEqual(json.loads(self.rows("SELECT v FROM meta WHERE k LIKE '%coach.json'")[0][0])["bad"], 5)
         overview = self.fetch("/api/overview?range=all")[1]
         self.assertEqual(overview["totals"]["calls"], 2)
-        self.assertEqual(overview["totals"]["avg_context"], 40080)
-        self.assertEqual(overview["totals"]["max_context"], 40080)
-        self.assertEqual(overview["context_histogram"][1]["calls"], 2)
-        self.assertEqual(overview["by_subscription"][0]["label"], "Coach")
-        self.assertEqual(overview["sources"][0]["calls"], 2)
+        self.assertEqual([(a["source"], a["calls"]) for a in overview["by_agent"]], [("coach", 2)])
         calls = self.fetch("/api/calls?range=all&sort=context")[1]
         self.assertEqual((calls["total"], calls["totals"]["calls"], calls["rows"][0]["context"]), (1, 2, 40080))
         session = self.fetch("/api/session?source=coach&id=own")[1]

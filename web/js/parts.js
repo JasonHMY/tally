@@ -2,6 +2,11 @@
 
 import { esc, fmtCost, fmtInt, fmtPct, fmtSince, tokenParts } from "./format.js";
 import { getLang, listed, t } from "./i18n.js";
+import { isUsed } from "./figures.js";
+import { COLOURED } from "./prefs.js";
+
+/* A company keeps its colour everywhere. */
+export const colour = (id) => `var(--company-${COLOURED.includes(id) ? id : "other"})`;
 
 /** Its own name is in Chinese or in English. */
 export function machineName(row) {
@@ -27,31 +32,26 @@ export function syncText(row) {
 
 export const isSilent = (row) => row.state === "stale" || row.state === "never";
 
-/** Labels of the models that have no price, over the whole range. */
-const unpriced = (data) => new Set((data?.focus_options?.models || []).filter((m) => !m.priced).map((m) => m.label));
-
-/**
- * Money for a row made of several models. The server counts a model without a price as 0 and says in `unpriced` how
- * many tokens that were, so 0 is only shown as free when every model has a price.
- */
-export function money(ctx, x, models) {
-  if (!x.tokens) return "";
-  const none = x.unpriced === undefined && models ? unpriced(ctx.d) : null;
-  const missing = none ? models.some((m) => none.has(m)) : x.unpriced > 0;
-  if (x.priced === false || (missing && !x.cost)) return t("cost.none");
-  return x.cost ? fmtCost(x.cost) + (missing ? "+" : "") : t("cost.free");
+/** The server counts what has no price as 0 and says in `unpriced` how many tokens that were. */
+export function money(x) {
+  if (!isUsed(x)) return "";
+  if (!x.cost) return t(x.priced === false || x.unpriced > 0 ? "cost.none" : "cost.free");
+  return fmtCost(x.cost) + (x.unpriced > 0 ? "+" : "");
 }
+
+/** Some calls of a model can come with their cost while the others wait for a price. */
+export const lacksPrice = (m) => !m.priced || m.unpriced > 0;
 
 export const usage = (n, more) => {
   const [text, unit] = tokenParts(n);
-  return num(text, { unit, ...more });
+  return num(text, { name: t("fig.tokens"), unit, ...more });
 };
 
 export const share = (part, whole) => (whole ? fmtPct(part / whole) : "");
 
-/** One number of a row. */
-export const num = (text, { unit = "", under = "", cls = "" } = {}) =>
-  `<span class="num ${cls}${text ? "" : " none"}"><b>${text ? esc(text) + (unit ? `<small>${esc(unit)}</small>` : "") : "–"}</b>${under ? `<em>${esc(under)}</em>` : ""}</span>`;
+/** One number of a row. name: its column, for those who only hear the row. */
+export const num = (text, { name = "", unit = "", under = "", cls = "" } = {}) =>
+  `<span class="num ${cls}${text ? "" : " none"}">${name && `<span class="sr">${esc(name)} </span>`}<b>${text ? esc(text) + (unit ? `<small>${esc(unit)}</small>` : "") : "–"}</b>${under ? `<em>${esc(under)}</em>` : ""}</span>`;
 
 /** A row of a table. cells: what num() gives, in the columns of the table's head. */
 export function row({ key, act, val, title, mark = "", sub = "", warn, dot, cells, pressed, cls = "" }) {

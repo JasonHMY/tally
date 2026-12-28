@@ -7,7 +7,7 @@ const NB = "\u00a0";
 export const group = (n, digits = 0, least = 0, more) => n.toLocaleString(getLocale(), { maximumFractionDigits: digits, minimumFractionDigits: least, ...more });
 
 /** A number and its unit, which never part: 1.2 亿, 1,3 s. No room in 1.2B, 40/s and 1.2억, and in English nowhere. */
-export const join = (n, unit) => n + (unit && !/^[%/KMB]/.test(unit) && !["en", "ja", "ko"].includes(getLang()) ? NB : "") + unit;
+export const join = (n, unit) => n + (unit && !/^([%/]|[KMB]$)/.test(unit) && !["en", "ja", "ko"].includes(getLang()) ? NB : "") + unit;
 
 export const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -53,12 +53,18 @@ export function fmtPct(value, digits = 0) {
   return percent(ratio, digits);
 }
 
+/** For a scale: $2,000 and 1.5 B stay, $2.00 is $2 and 1.0 B is 1 B. */
+export function fmtRound(text) {
+  const { value } = new Intl.NumberFormat(getLocale()).formatToParts(1.1).find((x) => x.type === "decimal");
+  return text.replace(new RegExp(`[${value}]0+(?!\\d)`), "");
+}
+
 export const fmtSpeed = (tps) => (tps ? t("d.speedValue", { n: group(tps) }).replace(" ", NB) : "");
 
-/** A length of time, for calls and sessions. */
-export function fmtSpan(ms) {
-  if (!ms || ms < 0) return "";
-  const span = (n, unit) => join(group(n, n < 10 ? 1 : 0), t("span." + unit));
+/** A length of time as [number, unit]. */
+export function spanParts(ms) {
+  if (!ms || ms < 0) return ["", ""];
+  const span = (n, unit) => [group(n, n < 10 ? 1 : 0), t("span." + unit)];
   const sec = ms / 1000;
   if (sec < 1) return span(Math.round(ms), "ms");
   if (sec < 60) return span(sec, "s");
@@ -66,6 +72,8 @@ export function fmtSpan(ms) {
   if (sec < 172800) return span(sec / 3600, "h");
   return span(sec / 86400, "d");
 }
+
+export const fmtSpan = (ms) => join(...spanParts(ms));
 
 /** How long since a machine was heard from, without 前/ago. */
 export function fmtSince(ms) {
@@ -78,8 +86,9 @@ export function fmtSince(ms) {
 /* The server decides where a day starts, so clocks are shown in its zone, not the phone's. */
 let zone;
 
-export function setZone(id, offset) {
-  const name = !id || id === "system" ? offset : id;
+/** at: the settings of the server. An offset alone is the one of today, an hour off in the other half of the year. */
+export function setZone(id, at) {
+  const name = !id || id === "system" ? at?.zone || at?.offset : id;
   const fixed = /^(?:UTC|GMT)?([+-]\d{2}:\d{2})$/.exec(name || "");
   zone = fixed ? fixed[1] : name || undefined;
   try {

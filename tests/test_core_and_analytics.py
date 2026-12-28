@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -61,6 +62,13 @@ class TestConfigAndPricing(unittest.TestCase):
                 expected_prov,
                 f"infer_provider({got!r})",
             )
+
+    def test_a_model_without_a_minor_version(self):
+        for raw, expected in (("gpt-6-astra-high", "gpt-6-astra"), ("GPT-6 Astra (High)", "gpt-6-astra"), ("GPT-6 Sol XHigh Thinking", "gpt-6-sol"),
+                              ("gpt-6-astra (ultra)", "gpt-6-astra"), ("openai/gpt-6-luna-20261001", "gpt-6-luna")):
+            self.assertEqual(config.canonical_model(raw), expected, raw)
+        for other in ("gpt-6-astra-mini", "gpt-6.3-astra-mini", "gpt-6-solar", "gpt-6-luna-2", "gpt-6-astra (preview of 7)"):
+            self.assertEqual(config.canonical_model(other), other)
 
     def test_a_new_model_never_borrows_an_older_version_price(self):
         prices = {"models": {"claude-opus-5": {"input": 5}, "gpt-6.2-sol": {"input": 2}, "gpt-5": {"input": 1}}, "aliases": {}}
@@ -179,7 +187,6 @@ class TestAnalyticsAndDST(unittest.TestCase):
             ])
             conn.commit()
             with mock.patch.dict(config.CONFIG, {"timezone": "America/Los_Angeles"}):
-                self.assertTrue(config.zone_has_dst())
                 groups = analytics.fetch_groups(conn, 0, bucket="day")
                 buckets = {g.bucket: g.input for g in groups}
                 self.assertEqual(buckets.get("2026-10-31"), 100)
@@ -187,6 +194,109 @@ class TestAnalyticsAndDST(unittest.TestCase):
                 self.assertNotIn("2026-10-30", buckets)
         finally:
             conn.close()
+
+    def test_the_last_24_hours_and_the_hours_of_a_day_around_a_clock_change(self):
+        at = lambda *utc: int(dt.datetime(2026, 3, *utc, tzinfo=dt.timezone.utc).timestamp() * 1000)
+        with mock.patch.dict(config.CONFIG, {"timezone": "America/New_York"}):
+            with mock.patch.object(analytics, "zone_now", return_value=dt.datetime(2026, 3, 9, 1, 30)):  # 05:30 UTC
+                info = analytics.parse_range({"range": ["24h"]})
+                self.assertEqual(info["start"], at(8, 6))
+                keys = analytics.bucket_keys("hour", info["start"], ())
+                self.assertEqual((len(keys), keys[0], keys[-1]), (24, "2026-03-08 01", "2026-03-09 01"))
+                self.assertNotIn("2026-03-08 02", keys)  # the clock never said it
+            with mock.patch.object(analytics, "zone_now", return_value=dt.datetime(2026, 3, 8, 23, 0)):
+                start = analytics.parse_range({"range": ["today"]})["start"]
+                self.assertEqual(len(analytics.bucket_keys("hour", start, ())), 23)
+        with mock.patch.dict(config.CONFIG, {"timezone": "Australia/Lord_Howe"}), \
+                mock.patch.object(analytics, "zone_now", return_value=dt.datetime(2026, 10, 4, 23, 10)):  # half an hour is left out
+            start = analytics.parse_range({"range": ["today"]})["start"]
+            self.assertEqual(analytics.bucket_keys("hour", start, ()), ["2026-10-04 %02d" % hour for hour in range(24)])
+
+    def test_the_name_of_the_zone(self):
+        for chosen, name in (("Australia/Sydney", "Australia/Sydney"), ("UTC", "UTC"), ("UTC+08:00", ""), ("Mars/Olympus", "")):
+            with mock.patch.dict(config.CONFIG, {"timezone": chosen}):
+                self.assertEqual(config.config_payload()["zone"], name)
+        with mock.patch.dict(config.CONFIG, {"timezone": "system"}):
+            with mock.patch.dict(os.environ, {"TZ": ":Europe/Berlin"}):
+                self.assertEqual(config.config_payload()["zone"], "Europe/Berlin")
+            with mock.patch.dict(os.environ, {"TZ": "AEST-10"}):
+                self.assertEqual(config.config_payload()["zone"], "")
+
+    def test_sessions_name_every_machine_and_a_missing_price_is_not_hidden(self):
+        conn = db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        now = int(time.time() * 1000)
+        db.insert_events(conn, [db.make_event("e%d" % i, "tool", "s", "Tool", "openai", "model-x", "turn", now - i, 10, 0, 0, 10,
+                                              reported_cost=None if i else 0.5) for i in range(3)])
+        for i, device in enumerate(("a", "b", "c")):
+            conn.execute("UPDATE events SET device=? WHERE id=?", (device, "e%d" % i))
+        ov = analytics.build_overview(conn, {})
+        self.assertEqual(ov["by_session"][0]["devices"], ["a", "b", "c"])
+        model = ov["by_model"][0]
+        self.assertEqual((model["priced"], model["unpriced"], model["reported_cost"]), (True, 40, False))
+        self.assertEqual([m["priced"] for m in ov["focus_options"]["models"]], [False])
+        self.assertEqual(analytics.build_session(conn, {"id": ["s"]})["totals"]["unpriced"], 40)
+
+    def test_the_root_folder_is_a_project(self):
+        conn = db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        db.insert_events(conn, [db.make_event("a", "claude", "s", "Claude Code", "anthropic", "claude-opus-5-6", "turn", int(time.time() * 1000), 1, 0, 0, 0)])
+        db.upsert_sessions(conn, [("claude", "s", "", "/")])
+        self.assertEqual([(p["id"], p["label"]) for p in analytics.build_overview(conn, {})["by_project"]], [("/", "/")])
+        self.assertEqual(analytics.build_overview(conn, {"project": ["/"]})["totals"]["calls"], 1)
+
+    def test_a_country_that_changed_its_clocks_for_good(self):
+        """Almaty went from six to five hours ahead on 1 March 2024, with no summer time before or after."""
+        ts = int(dt.datetime(2024, 2, 25, 18, 30, tzinfo=dt.timezone.utc).timestamp() * 1000)  # 00:30 on the 26th
+        conn = db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        db.insert_events(conn, [db.make_event("e", "claude", "s", "Claude Code", "anthropic", "claude-opus-5-5", "turn", ts, 1, 0, 0, 0)])
+        with mock.patch.dict(config.CONFIG, {"timezone": "Asia/Almaty"}):
+            self.assertEqual([g.bucket for g in analytics.fetch_groups(conn, 0, bucket="day")], ["2024-02-26"])
+
+    def test_a_better_name_for_a_model_is_due_for_the_next_push(self):
+        conn = db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        db.insert_events(conn, [db.make_event("e", "codex", "s", "Codex", "openai", "gpt-6-astra", "turn", 1_795_000_000_000, 1, 0, 0, 0)])
+        conn.execute("UPDATE events SET model='gpt-6-astra-high', dirty=0")
+        conn.commit()
+        db.init_db(self.db_path)
+        self.assertEqual(tuple(conn.execute("SELECT model, dirty FROM events").fetchone()), ("gpt-6-astra", 1))
+        conn.execute("UPDATE events SET dirty=0")
+        conn.commit()
+        db.init_db(self.db_path)
+        self.assertEqual(conn.execute("SELECT dirty FROM events").fetchone()[0], 0)
+
+    def test_glance(self):
+        """The same sums as on the page, day by day, and the older days are not added up again each time."""
+        noon = config.zone_now().replace(hour=0, minute=0, second=0, microsecond=0)
+        ago = lambda days: config.zone_ms(dt.datetime(noon.year, noon.month, noon.day) - dt.timedelta(days=days)) + 1000
+        call = lambda key, days, provider="anthropic", model="claude-opus-5-5", tokens=1_000_000: db.make_event(
+            key, "claude", "s", "Claude Code", provider, model, "turn", ago(days), tokens, 0, 0, 0)
+        conn = db.open_db(self.db_path)
+        self.addCleanup(conn.close)
+        db.insert_events(conn, [call("a", 0), call("b", 1), call("c", 10), call("d", 10, "openai", "gpt-6.3-astra"),
+                                call("e", 10, "deepseek", "deepseek-v4.1-flash"), call("f", 400), call("g", -1),
+                                call("k", 20, "deepseek", "deepseek-v4.1-flash", 1)])
+        glance = analytics.build_glance(conn)
+        self.assertEqual(config.zone_clock_dt(glance["midnight"]).isoformat()[:16], (noon.date() + dt.timedelta(days=1)).isoformat() + "T00:00")
+        days = glance["days"]
+        self.assertEqual((len(days), days[-1]["key"]), (analytics.GLANCE_DAYS, noon.date().isoformat()))
+        self.assertEqual({day["key"]: day["tokens"] for day in days if day["tokens"]}, {
+            config.zone_clock_dt(ago(20)).date().isoformat(): {"other": 1},
+            config.zone_clock_dt(ago(10)).date().isoformat(): {"anthropic": 1_000_000, "openai": 1_000_000, "other": 1_000_000},
+            config.zone_clock_dt(ago(1)).date().isoformat(): {"anthropic": 1_000_000}, noon.date().isoformat(): {"anthropic": 1_000_000}})
+        page = {b["key"]: sum(b["cost_by_model"].values()) for b in analytics.build_overview(conn, {"range": ["30d"]})["buckets"]}
+        for day in days[-30:]:
+            self.assertAlmostEqual(sum(day["cost"].values()), page[day["key"]], places=6)
+        self.assertAlmostEqual(days[-21]["cost"]["other"] * 1_000_000, days[-11]["cost"]["other"], places=9) # nothing is rounded before it is added up
+        db.insert_events(conn, [call("h", 0), call("i", 1)])
+        with mock.patch.object(analytics, "fetch_groups", wraps=analytics.fetch_groups) as added:
+            days = analytics.build_glance(conn)["days"]
+        self.assertEqual(added.call_count, 1)
+        self.assertEqual([days[-1 - n]["tokens"]["anthropic"] for n in (0, 1, 10)], [2_000_000, 2_000_000, 1_000_000])
+        db.insert_events(conn, [call("j", 10)])  # the logs of older days are read after the first look
+        self.assertEqual(analytics.build_glance(conn)["days"][-11]["tokens"]["anthropic"], 2_000_000)
 
     def test_reported_cost_and_deterministic_provider(self):
         now_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
@@ -212,15 +322,12 @@ class TestAnalyticsAndDST(unittest.TestCase):
             self.assertTrue(by_model["grok-bot-default"]["priced"])
             self.assertTrue(by_model["grok-bot-default"]["reported_cost"])
             self.assertAlmostEqual(by_model["grok-bot-default"]["cost"], 2.5, places=6)
-            self.assertEqual(ov["sessions_total"], 3)
+            self.assertEqual(len(ov["by_session"]), 3)
             self.assertFalse(ov["sessions_truncated"])
             self.assertNotIn("saved", ov["totals"])
             self.assertNotIn("no_cache_cost", ov["totals"])
-            # Regression check: 7x24 heatmap & 24h hourly profile MUST match total calls (not silently 0)
-            heatmap_calls = sum(cell["calls"] for row in ov["heatmap"] for cell in row)
-            hourly_calls = sum(slot["calls"] for slot in ov["hourly_profile"])
-            self.assertEqual(heatmap_calls, 3)
-            self.assertEqual(hourly_calls, 3)
+            # Regression check: the buckets MUST match total calls (not silently 0)
+            self.assertEqual(sum(parts[0] for b in ov["buckets"] for parts in b["parts_by_model"].values()), 3)
 
             # Calls sorting by cost should put $4.00 rows before $2.50 row
             calls = analytics.build_calls(conn, {"range": ["7d"], "sort": ["cost"], "dir": ["desc"]})
@@ -385,18 +492,11 @@ class TestAnalyticsAndDST(unittest.TestCase):
             ])
             conn.commit()
             with mock.patch.dict(config.CONFIG, {"timezone": "UTC"}):
-                # Multi-day custom range: Nov 11..Nov 13 -> ONLY Nov 12 included; previous Nov 8..Nov 10 -> Nov 10!
+                # Multi-day custom range: Nov 11..Nov 13 -> ONLY Nov 12 included
                 ov = analytics.build_overview(conn, {"range": ["custom"], "from": ["2026-11-11"], "to": ["2026-11-13"]})
-                self.assertEqual(ov["range"], "custom")
-                self.assertEqual(ov["from"], "2026-11-11")
-                self.assertEqual(ov["to"], "2026-11-13")
                 self.assertEqual(ov["unit"], "day")
                 self.assertEqual(ov["totals"]["calls"], 1)
-                self.assertEqual(ov["range_totals"]["calls"], 1)
                 self.assertEqual([b["key"] for b in ov["buckets"]], ["2026-11-11", "2026-11-12", "2026-11-13"])
-                self.assertEqual(ov["previous"]["calls"], 1)
-                self.assertEqual(sum(c["calls"] for row in ov["heatmap"] for c in row), 1)
-                self.assertEqual(sum(b["calls"] for b in ov["context_histogram"]), 1)
 
                 calls = analytics.build_calls(conn, {"range": ["custom"], "from": ["2026-11-11"], "to": ["2026-11-13"]})
                 self.assertEqual(calls["total"], 1)
@@ -433,11 +533,11 @@ class TestAnalyticsAndDST(unittest.TestCase):
                     db.insert_events(conn, [db.make_event("e%d" % i, "claude", "s%d" % i, "Claude Code", "anthropic", "claude-opus-5-6", "turn", now, 1, 0, 0, 0)])
                     db.upsert_sessions(conn, [("claude", "s%d" % i, "t", path)])
                 answer = analytics.build_overview(conn, {"range": ["24h"]})
-                self.assertEqual([(p["id"], p["tokens"], p["sessions"]) for p in answer["by_project"]], [("Shop", 6, 6), ("Other", 1, 1)])
+                self.assertEqual([(p["id"], p["tokens"]) for p in answer["by_project"]], [("Shop", 6), ("Other", 1)])
                 for picked in ("Shop", same[2]):
                     self.assertEqual(analytics.build_overview(conn, {"range": ["24h"], "project": [picked]})["totals"]["tokens"], 6)
                 light = analytics.build_overview(conn, {"range": ["24h"], "lists": ["0"]})
-                self.assertEqual((light["totals"], light["sessions_total"]), (answer["totals"], 7))
+                self.assertEqual((light["totals"], len(answer["by_session"])), (answer["totals"], 7))
                 self.assertEqual({**light, "generated_at": 0}, {k: v for k, v in {**answer, "generated_at": 0}.items() if k in light})
                 self.assertFalse({"by_session", "by_project"} & set(light))
 
@@ -462,13 +562,11 @@ class TestAnalyticsAndDST(unittest.TestCase):
 
             # gemini-4-neon: (600 + 400) / (4s + 6s) = 100.0 tok/s e2e; decode_tps only uses s1 -> 200.0 tok/s
             g = by_m["gemini-4-neon"]
-            self.assertEqual(g["speed_calls"], 2)
             self.assertEqual(g["tps"], 100.0)
             self.assertEqual(g["decode_tps"], 200.0)
             self.assertEqual(g["avg_ttft_ms"], 3450)
-            self.assertEqual(g["avg_duration_ms"], 5000)
             self.assertEqual(g["times"], [600, 3000, 6900, 2, 1000, 10000])
-            hours = [b for b in ov["buckets"] if b["calls"]]
+            hours = [b for b in ov["buckets"] if b["times_by_model"]]
             self.assertEqual([sum(v) for v in zip(*(b["times_by_model"]["gemini-4-neon"] for b in hours))], g["times"])
             self.assertEqual([sum(v) for v in zip(*(b["parts_by_model"]["gemini-4-neon"] for b in hours))],
                              [g[key] for key in ("calls", "input", "cache_read", "cache_write", "output", "unpriced")])
@@ -483,11 +581,9 @@ class TestAnalyticsAndDST(unittest.TestCase):
             # deepseek-v4.1-flash: no timing
             d = by_m["deepseek-v4.1-flash"]
             self.assertIsNone(d["tps"])
-            self.assertEqual(d["speed_calls"], 0)
 
             # Totals weighted average: (600+400+250) / (4+6+5) = 1250 / 15 = 83.3 tok/s (ignores untimed s4)
             self.assertEqual(ov["totals"]["tps"], 83.3)
-            self.assertEqual(ov["totals"]["speed_calls"], 3)
 
             # Calls sorting by tps DESC puts timed rows in order (150, 66.7, 50) and untimed last
             calls_desc = analytics.build_calls(conn, {"range": ["7d"], "sort": ["tps"], "dir": ["desc"]})
@@ -532,10 +628,9 @@ class TestAnalyticsAndDST(unittest.TestCase):
             want = (0.272 + 1.0) + (2.0 + 1.5)
             ov = analytics.build_overview(conn, {})
             for name, got in {
-                "totals": ov["totals"]["cost"], "range": ov["range_totals"]["cost"], "model": ov["by_model"][0]["cost"],
+                "totals": ov["totals"]["cost"], "model": ov["by_model"][0]["cost"],
                 "session": ov["by_session"][0]["cost"], "machine": sum(d["cost"] for d in ov["by_device"]),
-                "bucket": sum(b["cost"] for b in ov["buckets"]), "hour": sum(h["cost"] for h in ov["hourly_profile"]),
-                "context": sum(b["cost"] for b in ov["context_histogram"]), "name": sum(n["cost"] for n in analytics.build_names(conn, {})["names"]),
+                "bucket": sum(sum(b["cost_by_model"].values()) for b in ov["buckets"]), "name": sum(n["cost"] for n in analytics.build_names(conn, {})["names"]),
                 "detail": analytics.build_session(conn, {"id": ["s"]})["totals"]["cost"],
                 "calls": sum(r["cost"] for r in analytics.build_calls(conn, {"sort": ["cost"]})["rows"]),
             }.items():
@@ -561,7 +656,6 @@ class TestAnalyticsAndDST(unittest.TestCase):
             one = analytics.build_overview(conn, {"device": ["server"]})
             self.assertEqual(one["totals"]["tokens"], 300)
             self.assertEqual(len(one["by_device"]), 4)  # the others stay visible
-            self.assertEqual(one["active_filters"][0]["label"], "服务器")
             self.assertEqual(one["by_session"][0]["devices"], ["server"])
             calls = analytics.build_calls(conn, {"device": ["laptop"]})
             self.assertEqual([r["device"] for r in calls["rows"]], ["laptop"])

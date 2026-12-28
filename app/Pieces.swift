@@ -1,0 +1,132 @@
+import SwiftUI
+
+extension Font {
+    /// Every number is round, and as large as the reader wants it.
+    static func round(_ style: TextStyle, _ weight: Weight = .medium) -> Font { .system(style, design: .rounded, weight: weight).monospacedDigit() }
+}
+
+/// 67.8 and a smaller 亿.
+struct Num: View {
+    var amount: Amount?
+    var style = Font.TextStyle.subheadline
+    var weight = Font.Weight.medium
+    var shrinks = true // where there is little room. Takes long in a long list
+
+    var body: some View {
+        if let amount {
+            (Text(amount.text).font(.round(style, weight)) + Text(amount.gap + amount.unit).font(style == .title3 ? .caption : .caption2).foregroundStyle(.secondary))
+                .lineLimit(1).minimumScaleFactor(shrinks ? 0.7 : 1).accessibilityLabel(amount.whole)
+        } else { Text(verbatim: "–").foregroundStyle(.tertiary) }
+    }
+}
+
+/// The colour of a company.
+struct Dot: View {
+    var company: String
+    @Environment(Desk.self) private var desk
+    var body: some View { Circle().fill(desk.tint(company)).frame(width: 9, height: 9).accessibilityHidden(true) }
+}
+
+/// The name of a table and of its columns, in the table itself.
+struct Head<Columns: View>: View {
+    var title: String
+    @ViewBuilder var columns: Columns
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+            columns.font(.footnote).foregroundStyle(.secondary)
+        }
+        .listRowSeparator(.hidden, edges: .bottom)
+    }
+}
+
+/// A row with a title, what belongs to it, and one number at its end.
+struct Line: View {
+    var title: String
+    var facts: [String] = []
+    var tag = ""
+    var dot = ""
+    var amount: Amount?
+    var under = ""
+    @Environment(\.dynamicTypeSize) private var type
+
+    var body: some View {
+        let isStacked = type.isAccessibilitySize
+        let row = isStacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
+        let end = isStacked ? AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10)) : AnyLayout(VStackLayout(alignment: .trailing, spacing: 2))
+        row {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if !dot.isEmpty { Dot(company: dot) }
+                VStack(alignment: .leading, spacing: 2) {
+                    (Text(title) + Text(tag.isEmpty ? "" : "  " + tag).font(.footnote).foregroundStyle(Tint.word)).font(.subheadline).lineLimit(2)
+                    let facts = facts.filter { !$0.isEmpty }
+                    if !facts.isEmpty { Text(facts.joined(separator: "   ")).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
+                }
+            }
+            if !isStacked { Spacer(minLength: 0) }
+            end {
+                Num(amount: amount)
+                if isStacked { Spacer(minLength: 0) }
+                if !under.isEmpty { Text(under).font(.round(.footnote, .regular)).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            .layoutPriority(1)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A row that opens a leaf.
+struct Opens<Row: View, Paper: View>: View {
+    @ViewBuilder var row: Row
+    @ViewBuilder var leaf: Paper
+    @State private var isOpen = false
+    var body: some View {
+        Button { isOpen = true } label: { row.contentShape(.rect) }.wholeRow().popover(isPresented: $isOpen) { leaf }
+    }
+}
+
+/// A fact with its name, when there is one.
+struct Fact: View {
+    var name: String, value: String?, isNumber: Bool
+    init(_ name: String, _ value: String?) { (self.name, self.value, isNumber) = (name, value, true) }
+    init(_ name: String, words value: String?) { (self.name, self.value, isNumber) = (name, value, false) }
+    var body: some View {
+        if let value, !value.isEmpty {
+            LabeledContent(say(name)) { Text(value).font(isNumber ? .round(.subheadline) : .subheadline).foregroundStyle(.primary).multilineTextAlignment(.trailing).textSelection(.enabled) }.font(.subheadline)
+        }
+    }
+}
+
+struct Empty: View {
+    var searching = false
+    @Environment(Desk.self) private var desk
+    var body: some View {
+        ContentUnavailableView { Text(say(searching ? "empty.search" : "empty")).font(.headline) } actions: {
+            if !searching, desk.span != .all, desk.span != .month { Button(say("empty.30d")) { desk.span = .month }.buttonStyle(.bordered) }
+        }
+        .listRowBackground(Color.clear)
+    }
+}
+
+/// Its own name is in Chinese or in English.
+func name(_ machine: Overview.Machine) -> String {
+    if machine.state == "account" { return say("machine.account") }
+    if machine.id.isEmpty { return say("machine.this") }
+    return numbers.language.hasPrefix("zh") ? machine.label : machine.label_en ?? machine.label
+}
+
+func heard(_ machine: Overview.Machine) -> String {
+    guard machine.state != "never", let last = machine.last_sync else { return say("sync.never") }
+    let ago = numbers.since(last)
+    return machine.state == "stale" ? say("sync.stale", ["ago": ago]) : ago.isEmpty ? say("sync.now") : say("sync.ago", ["ago": ago])
+}
+
+extension Desk {
+    /// Names of machines, unless one is picked or there is only one.
+    func names(_ ids: [String]) -> String {
+        device.isEmpty ? listed(ids.compactMap { id in machines.first { $0.id == id }.map { name($0.who) } }) : ""
+    }
+}
+
+func projectName(_ id: String, _ label: String) -> String { id == "-" ? say("project.none") : label }

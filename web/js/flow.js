@@ -46,6 +46,7 @@ function current() {
 
 function put(view, { plot, figures }) {
   if (plot) view.querySelectorAll(".marks path").forEach((path, i) => path.setAttribute("d", plot.path(plot.marks, i)));
+  if (plot) view.querySelectorAll(".plot circle").forEach((dot) => dot.setAttribute("cy", plot.marks[dot.dataset.mark][2]));
   view.querySelectorAll(".figures b").forEach((b, i) => {
     if (figures[i] && figures[i].n !== null) b.innerHTML = figures[i].html(figures[i].n);
   });
@@ -58,12 +59,16 @@ let next = null;
 /** What the board draws: the chart, and the figures as { id, n, html }. */
 export const shows = (board) => { next = board; };
 
-/** After each drawing. */
-export function flow(view) {
+/** After each drawing. `fresh`: another page, whose chart has nothing to do with the last one. */
+export function flow(view, fresh = false) {
   const now = next;
   next = null;
-  if (!now) return clock?.cancel();
-  if (still.matches) { target = now; return; }
+  if (!now || fresh || still.matches) {
+    clock?.cancel();
+    clock = null;
+    target = now;
+    return;
+  }
   if (!same(target, now)) {
     const seen = current();
     const resized = seen?.plot && now.plot && seen.plot.width !== now.plot.width;

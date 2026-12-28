@@ -1,15 +1,16 @@
 /* Tally: state, address, loading, and what a tap does. */
 
-import { inApp, inPanel, tell } from "./app.js";
+import { inApp, inPanel, inPhone, tell } from "./app.js";
 import { fetchCalls, fetchConfig, fetchNames, fetchOverview, saveModelPrice, saveTimezone } from "./api.js";
 import { press, showBrand } from "./brand.js";
 import { fold } from "./buckets.js";
-import { glide, patch } from "./dom.js";
+import { glide, patch, spring } from "./dom.js";
 import { flow } from "./flow.js";
 import { esc, fmtClock, setZone, today } from "./format.js";
-import { followLang, getLang, setLang, startIn, t } from "./i18n.js";
+import { followLang, getLang, ready, setLang, startIn, t } from "./i18n.js";
+import { icon } from "./icons.js";
 import { isSilent, machineName, machinesOf, syncText } from "./parts.js";
-import { forget, keep, prefs } from "./prefs.js";
+import { COLOURED, forget, keep, prefs, reread } from "./prefs.js";
 import { sheetContent } from "./sheets.js";
 import { renderCache } from "./views/cache.js";
 import { CALL_SORTS, CALLS_MAX, renderCalls } from "./views/calls.js";
@@ -71,9 +72,11 @@ function go(change, { replace = false } = {}) {
   if (state.view !== view) Object.assign(state, { q: change.q ?? "", sort: change.sort ?? "" });
   if (state.view !== view || FILTERS.some((key) => key in change) || "range" in change || "q" in change || "sort" in change) ui.shown = {};
   writeAddress(replace);
+  const other = question() !== asked;
+  if (other) ui.bar = null;
   render();
   if (state.view !== view) scroller.scrollTo(0, 0);
-  if (question() !== asked) load();
+  if (other) load();
 }
 
 /** All that the server is asked for. A change of anything else is only drawn. */
@@ -104,20 +107,24 @@ async function load() {
   const mine = (running = new AbortController());
   clearTimeout(timer);
   const params = overviewParams();
-  const jobs = [fetchOverview({ ...params, lists: state.view === "sessions" ? 1 : 0 }, mine.signal).then((data) => {
-    const answer = { key: keyOf(params), data };
-    seen.delete(answer.key);
-    seen.set(answer.key, answer);
+  const key = keyOf(params);
+  const at = Date.now();
+  const jobs = [ready];
+  // More calls, or others of the same days: what stands around them is known.
+  if (state.view !== "calls" || !(at - seen.get(key)?.at < REFRESH_MS)) jobs.push(fetchOverview({ ...params, lists: state.view === "sessions" ? 1 : 0 }, mine.signal).then((data) => {
+    const old = seen.get(key)?.data;
+    if (!data.by_session && old?.by_session) for (const list of ["by_session", "by_project", "sessions_truncated"]) data[list] = old[list];
+    seen.delete(key);
+    seen.set(key, (latest = { key, data, at }));
     if (seen.size > 8) seen.delete(seen.keys().next().value);
-    latest = answer;
-    setZone(data.timezone?.id, config?.offset);
-  })];
+    setZone(data.timezone?.id, config);
+  }));
   if (state.view === "calls") {
     const query = callsParams();
     jobs.push(fetchCalls(query, mine.signal).then((data) => { latestCalls = { key: keyOf(query), data }; }));
   }
-  if (state.view === "names") jobs.push(fetchNames(params, mine.signal).then((data) => { latestNames = { key: keyOf(params), data }; }));
-  if (!config) jobs.push(fetchConfig().then(async (data) => { await startIn(data.lang); config = data; setZone(data.timezone, data.offset); }));
+  if (state.view === "names") jobs.push(fetchNames(params, mine.signal).then((data) => { latestNames = { key, data }; }));
+  if (!config) jobs.push(fetchConfig().then(async (data) => { await startIn(data.lang); config = data; setZone(data.timezone, data); }));
   try {
     await Promise.all(jobs);
     failure = null;
@@ -149,19 +156,20 @@ async function loadAhead() {
 
 /* ------------------------------------------------------------- drawing */
 
-const skeleton = () => `<div data-key="skeleton" class="skeleton" role="status" aria-label="${esc(t("loading"))}"><i></i><i></i><i></i></div>`;
+const skeleton = () => `<div data-key="skeleton" class="skeleton" role="status" aria-label="${esc(t("loading"))}"><i></i><i></i></div>`;
 
 function context() {
   const key = keyOf(overviewParams());
-  const answer = seen.get(key) || latest;
+  // What was there before stays while the next answer comes. When none comes it would only pass for one.
+  const answer = seen.get(key) || (failure && latest?.key !== key ? null : latest);
   const query = state.view === "calls" ? keyOf(callsParams()) : "";
   return {
-    s: state, ui, config, skeleton: skeleton(), width: $("view").clientWidth,
+    s: state, ui, config, skeleton: failure ? "" : skeleton(), width: $("view").clientWidth,
     d: answer?.data,
     exact: answer?.key === key,
-    calls: latestCalls?.data,
+    calls: failure && latestCalls?.key !== query ? null : latestCalls?.data,
     callsExact: latestCalls?.key === query,
-    names: latestNames?.data,
+    names: failure && latestNames?.key !== key ? null : latestNames?.data,
     namesExact: latestNames?.key === key,
   };
 }
@@ -175,15 +183,15 @@ function renderFilters(ctx) {
   const silent = machines.filter(isSilent);
   if (state.device && !machines.some((m) => m.id === state.device)) machines.push({ id: state.device, label: state.device, state: "ok" });
   patch($("range"), `<i class="thumb"></i>${QUICK.map((id, i) =>
-    `<button type="button" role="radio" aria-checked="${i === at}" tabindex="${i === Math.max(0, at) ? 0 : -1}" data-act="range" data-val="${id}">${esc(t("range." + id))}</button>`).join("")}
+    `<button type="button" aria-pressed="${i === at}" data-act="range" data-val="${id}">${esc(t("range." + id))}</button>`).join("")}
     <select data-change="range" aria-label="${esc(t("range.more"))}"${at < 0 ? ' class="on"' : ""}>${at < 0 ? "" : `<option value="" selected>${esc(t("range.more"))}</option>`}${options(["all", "custom"].map((id) => [id, t("range." + id)]), state.range)}</select>`);
   $("range").style.setProperty("--n", QUICK.length + 1);
   $("range").style.setProperty("--at", at < 0 ? QUICK.length : at);
   $("range").setAttribute("aria-label", t("range"));
   patch($("filters"), `
     ${machines.length ? `<span class="${silent.length ? "alert" : ""}"><select class="pick" data-change="device" aria-label="${esc(t("machine"))}">${options([["", t("machine.all")], ...machines.map((m) => [m.id, machineName(m) + (isSilent(m) ? ` (${syncText(m)})` : "")])], state.device)}</select></span>` : "<span></span>"}
-    ${inPanel ? `<button type="button" class="gear" data-act="app" data-val="open" aria-label="${esc(t("app.open"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 5H19v5.5M19 5l-6.5 6.5M10.5 19H5v-5.5M5 19l6.5-6.5"/></svg></button>` : ""}
-    <button type="button" class="gear" data-act="settings" aria-haspopup="dialog" aria-label="${esc(t("settings"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h8M18 8h2M4 16h2M12 16h8"/><circle cx="15" cy="8" r="2.6"/><circle cx="9" cy="16" r="2.6"/></svg></button>`);
+    ${inPanel ? `<button type="button" class="gear" data-act="app" data-val="open" aria-label="${esc(t("app.open"))}">${icon("open")}</button>` : ""}
+    <button type="button" class="gear" data-act="settings" aria-haspopup="dialog" aria-label="${esc(t("settings"))}">${icon("settings")}</button>`);
   patch($("dates"), state.range === "custom" ? `<label>${esc(t("range.from"))}<input type="date" data-change="from" max="${esc(max)}" value="${esc(state.from)}"></label><label>${esc(t("range.to"))}<input type="date" data-change="to" max="${esc(max)}" value="${esc(state.to)}"></label>` : "");
 }
 
@@ -197,7 +205,7 @@ function chips(ctx) {
       || ctx.d?.by_session?.find((x) => x.id === state.session)?.label || state.session.slice(0, 8),
   };
   return Object.entries(labels).filter(([kind]) => state[kind]).map(([kind, label]) =>
-    `<button type="button" class="chip" data-act="unfilter" data-val="${kind}" aria-label="${esc(t("filter.clear", { name: label }))}"><span>${esc(label)}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button>`).join("");
+    `<button type="button" class="chip" data-act="unfilter" data-val="${kind}" aria-label="${esc(t("filter.clear", { name: label }))}"><span>${esc(label)}</span>${icon("close")}</button>`).join("");
 }
 
 function searchRow() {
@@ -212,9 +220,19 @@ function banner(ctx) {
   return `<div class="banner" role="alert"><p>${esc(text)}</p><button type="button" class="btn" data-act="retry">${esc(t("retry"))}</button></div>`;
 }
 
+for (const tab of $("nav").children) tab.innerHTML = `${icon(tab.dataset.val)}<span></span>`;
+
+/** The companies in the colours picked for them, or else in their own. The app's widgets take the same ones. */
+function paint(colours = prefs.colours) {
+  for (const id of [...COLOURED, "other"]) document.documentElement.style.setProperty(`--company-${id}`, colours[id] || "");
+  if (colours === prefs.colours) tell({ colours });
+}
+
 let drawn = "";
 
-function render() {
+/** calm: only the chart has changed, so nothing on the page has another place. */
+function render(calm = false) {
+  if (!getLang()) return;
   const ctx = context();
   document.documentElement.lang = getLang();
   tell(getLang());
@@ -227,6 +245,7 @@ function render() {
     if (tab.dataset.val === state.view) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   }
+  if (inPhone) tell({ view: state.view, names: [...$("nav").children].map((tab) => t("view." + tab.dataset.val)) });
   patch($("banner"), banner(ctx));
   patch($("chips"), chips(ctx));
   const searching = state.view === "sessions" || state.view === "calls";
@@ -236,8 +255,9 @@ function render() {
   const view = $("view");
   const waiting = !failure && (!ctx.exact || (state.view === "calls" && !ctx.callsExact) || (state.view === "names" && !ctx.namesExact));
   view.setAttribute("aria-busy", waiting);
-  glide(view, () => patch(view, ctx.d ? VIEWS[state.view](ctx) : failure ? "" : ctx.skeleton), drawn !== state.view);
-  flow(view);
+  const fresh = drawn !== state.view;
+  glide(view, () => patch(view, ctx.d ? VIEWS[state.view](ctx) : ctx.skeleton), fresh || calm);
+  flow(view, fresh);
   drawn = state.view;
   renderSheet(ctx);
 }
@@ -250,12 +270,12 @@ function renderSheet(ctx) {
   if (!ui.sheet || sheet.querySelector(".dragged")) return;
   const content = sheetContent(ctx);
   if (!content) return closeSheet();
-  patch(sheet, `<header><h2 tabindex="-1" autofocus>${esc(content.title)}</h2><button type="button" class="gear" data-act="close" aria-label="${esc(t("close"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button></header>${content.html}`);
+  patch(sheet, `<header><h2 id="sheet-title" tabindex="-1" autofocus>${esc(content.title)}</h2><button type="button" class="gear" data-act="close" aria-label="${esc(t("close"))}">${icon("close")}</button></header>${content.html}`);
   sheet.classList.toggle("beside", ui.sheet.kind === "settings");
   if (!sheet.open) {
     sheet.scrollTop = 0;
     sheet.showModal();
-    if (inPanel) tell("covered");
+    if (inPanel || inPhone) tell("covered");
   }
 }
 
@@ -273,7 +293,8 @@ function closeSheet() {
 sheet.addEventListener("close", () => {
   if (sheet.open) return;
   ui.sheet = null;
-  if (inPanel) tell("clear");
+  paint();
+  if (inPanel || inPhone) tell("clear");
 });
 sheet.addEventListener("click", (event) => { if (event.target === sheet) closeSheet(); });
 
@@ -297,12 +318,14 @@ const ACTIONS = {
   },
   fold: (val) => (ui.open.delete(val) || ui.open.add(val), render()),
   grouped: (val) => (keep({ grouped: !!val }), render()),
-  forget: () => (forget(), render()),
+  forget: () => (forget(), paint(), render()),
+  official: () => (keep({ colours: {} }), paint(), render()),
   tab: (val) => go({ tab: val }),
   project: (val) => go({ project: val, tab: "sessions" }),
   model: (val) => openSheet("model", val),
   sessionInfo: (val) => openSheet("session", val),
   call: (val) => openSheet("call", val),
+  limit: (val) => openSheet("limit", val),
   settings: () => openSheet("settings"),
   close: closeSheet,
   retry: load,
@@ -355,6 +378,7 @@ const CHANGES = {
     keep({ [name + "On"]: input.checked ? [...prefs[name + "On"], id] : prefs[name + "On"].filter((x) => x !== id) });
     render();
   },
+  colour: (val, input) => (keep({ colours: { ...prefs.colours, [input.dataset.company]: val } }), paint(), render()),
   sort: (val) => go({ sort: val }),
   lang: async (val) => { await setLang(val).catch(() => { ui.formError = t("down"); }); render(); },
   tz: (val) => save(() => saveTimezone(val)),
@@ -371,10 +395,12 @@ document.addEventListener("change", (event) => {
 
 let typing = null;
 document.addEventListener("input", (event) => {
+  if (event.target.type === "color") paint({ ...prefs.colours, [event.target.dataset.company]: event.target.value }); // while it is being picked
   if (!event.target.matches("[data-search]") || event.isComposing) return;
   clearTimeout(typing);
   typing = setTimeout(() => go({ q: event.target.value }, { replace: true }), state.view === "calls" ? 300 : 80);
 });
+document.addEventListener("focusout", (event) => event.target.type === "color" && paint()); // looked at, and not taken
 document.addEventListener("compositionend", (event) => event.target.dispatchEvent(new InputEvent("input", { bubbles: true })));
 
 document.addEventListener("submit", async (event) => {
@@ -390,11 +416,11 @@ function pickBar(at) {
   const { key } = bars[Math.max(0, Math.min(bars.length - 1, at))];
   if (key === ui.bar) return;
   ui.bar = key;
-  render();
+  render(true);
 }
 
 function dropBar() {
-  if (ui.bar) ui.bar = null, render();
+  if (ui.bar) ui.bar = null, render(true);
 }
 
 function pointAt(event) {
@@ -443,7 +469,9 @@ document.addEventListener("pointerdown", (event) => {
     removeEventListener("pointermove", move);
     for (const type of ["pointerup", "pointercancel"]) removeEventListener(type, drop);
     item.classList.remove("dragged");
+    const at = item.style.transform;
     item.style.transform = "";
+    if (at && spring()) item.animate([{ transform: at }, { transform: "none" }], spring());
     if (ev.type === "pointerup") orderOf(list);
     render();
   };
@@ -472,9 +500,9 @@ document.addEventListener("keydown", (event) => {
     render();
     return list.querySelector(`[data-key="${id}"] [data-grip]`).focus();
   }
-  if (el.matches("[role=radio]") && step) {
+  if (el.matches("[role=radio], #range button") && step) {
     event.preventDefault();
-    const all = [...el.parentElement.querySelectorAll("[role=radio]")];
+    const all = [...el.parentElement.querySelectorAll("[role=radio], #range > button")];
     const next = all[(all.indexOf(el) + (event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 1) + all.length) % all.length];
     next.focus();
     return next.click();
@@ -496,9 +524,14 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-addEventListener("popstate", () => { state = readAddress(); ui.shown = {}; closeSheet(); render(); load(); });
+addEventListener("popstate", () => { state = readAddress(); ui.shown = {}; ui.bar = null; closeSheet(); render(); load(); });
 addEventListener("online", load);
-const follow = async () => { if (await followLang()) render(); };
+addEventListener("touchstart", () => {}, { passive: true }); // without it Safari on a phone shows nothing as pressed
+const follow = async () => {
+  const other = reread();
+  if (other) paint();
+  if (await followLang() || other) render();
+};
 addEventListener("storage", follow);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { follow(); load(); } });
 
@@ -511,5 +544,7 @@ new ResizeObserver(([{ contentRect }]) => {
 
 state = readAddress();
 writeAddress(true);
+paint();
 showBrand($("brand"));
 load();
+ready.then(() => render());

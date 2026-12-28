@@ -1,28 +1,41 @@
 import AppKit
+import Observation
 
 /// Where the page comes from: a server started here, which reads this Mac's own logs or makes up some, or another
 /// Tally's address.
-@MainActor final class Source {
+@Observable final class Source {
     enum State: Equatable { case asking, starting, ready(URL), failed(String) }
 
     private(set) var state = State.starting { didSet { if state != oldValue { changed() } } }
-    var changed: () -> Void = {}
+    @ObservationIgnored var changed: () -> Void = {}
+    /// Whose numbers these are: another only with another source, not when this Mac's server starts again. This Mac and the
+    /// example data may well have the same page.
+    private(set) var origin = ""
 
-    private var server: Process?
-    private var hold: Pipe? // the server stops by itself when this closes, however this app ends
-    private var since = Date.distantPast
+    @ObservationIgnored private var server: Process?
+    @ObservationIgnored private var hold: Pipe? // the server stops by itself when this closes, however this app ends
+    @ObservationIgnored private var since = Date.distantPast
+    @ObservationIgnored private var old: Process? // was stopped, and may still be there
+    @ObservationIgnored private var going: Task<Void, Never>? // until it is not
+    @ObservationIgnored private var coming: Task<Void, Never>?
 
     static let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "Tally")
     static let log = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appending(path: "Logs/Tally.log")
 
     func start() {
         stop()
+        let now = Preferences.example ? "example" : Preferences.address?.absoluteString ?? "here"
+        if now != origin { (origin, state) = (now, .starting) } // nothing of another one stays
         if !Preferences.example {
             if let address = Preferences.address { state = .ready(address); return }
             guard Folder.open() else { state = .asking; return }
         }
         state = .starting
-        do { try serve() } catch { state = .failed(error.localizedDescription) }
+        coming = Task {
+            await going?.value // its port has to be free again
+            if Task.isCancelled { return }
+            do { try serve() } catch { state = .failed(error.localizedDescription) }
+        }
     }
 
     /// May this Mac's logs be read? Only the version from the App Store has to ask.
@@ -42,24 +55,44 @@ import AppKit
         NotificationCenter.default.post(name: .place, object: nil)
     }
 
-    func stop() {
-        if let server {
-            server.terminationHandler = nil
-            try? hold?.fileHandleForWriting.close()
-            server.terminate()
-            // Its port has to be free again. One that is stuck does not hold this app up.
-            for _ in 0..<50 where server.isRunning { usleep(20_000) }
-            if server.isRunning { kill(server.processIdentifier, SIGKILL) }
-        }
-        (server, hold) = (nil, nil)
+    func showExample() {
+        Preferences.example = true
+        start()
+        NotificationCenter.default.post(name: .place, object: nil)
     }
+
+    /// The app ends, and the server with it.
+    func quit() {
+        stop()
+        for _ in 0..<50 where old?.isRunning == true { usleep(20_000) }
+        kill()
+    }
+
+    private func stop() {
+        coming?.cancel()
+        guard let server else { return }
+        server.terminationHandler = nil
+        try? hold?.fileHandleForWriting.close()
+        server.terminate()
+        going = Task {
+            for _ in 0..<50 where server.isRunning { try? await Task.sleep(for: .milliseconds(20)) }
+            kill()
+        }
+        (old, self.server, hold) = (server, nil, nil)
+    }
+
+    /// One that is stuck does not hold this app up.
+    private func kill() { if let old, old.isRunning { Darwin.kill(old.processIdentifier, SIGKILL) } }
 
     private func serve() throws {
         let port = try freePort()
         let files = FileManager.default
         try files.createDirectory(at: Self.folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try files.createDirectory(at: Self.log.deletingLastPathComponent(), withIntermediateDirectories: true)
-        files.createFile(atPath: Self.log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let last = (try? Data(contentsOf: Self.log))?.suffix(20_000) // why the one before ended
+        files.createFile(atPath: Self.log.path, contents: last, attributes: [.posixPermissions: 0o600])
+        let log = try FileHandle(forWritingTo: Self.log)
+        try log.seekToEnd()
         let resources = Bundle.main.resourceURL!
         let (server, hold, said) = (Process(), Pipe(), Pipe())
         server.executableURL = resources.appending(path: "python/bin/python3")
@@ -70,7 +103,7 @@ import AppKit
         server.qualityOfService = .utility
         server.standardInput = hold
         server.standardOutput = said
-        server.standardError = try FileHandle(forWritingTo: Self.log)
+        server.standardError = log
         let page = URL(string: "http://127.0.0.1:\(port)/")!
         nonisolated(unsafe) var heard = Data() // only ever used by the one handler
         said.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -82,7 +115,7 @@ import AppKit
             Task { @MainActor in
                 guard let self, self.server === server else { return }
                 self.since = .now
-                self.state = .ready(page)
+                if self.state == .ready(page) { self.changed() } else { self.state = .ready(page) } // still ready: it was started again
             }
         }
         server.terminationHandler = { [weak self] _ in Task { @MainActor in self?.ended(server) } }
@@ -94,7 +127,11 @@ import AppKit
         guard server === old else { return }
         (server, hold) = (nil, nil)
         // One that ran well for a while is started again. One that fails at once would only fail again.
-        if case .ready = state, Date.now.timeIntervalSince(since) > 60 { start() } else {
+        if case .ready = state, Date.now.timeIntervalSince(since) > 60 {
+            since = .distantFuture // until it listens
+            // The state stays as it is meanwhile, or whoever looks would lose the page they are on.
+            do { try serve() } catch { state = .failed(error.localizedDescription) }
+        } else {
             state = .failed(t("Reading this Mac’s logs failed."))
         }
     }

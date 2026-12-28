@@ -302,6 +302,11 @@ class TestCounting(unittest.TestCase):
             files = {p.name[:7]: len(collect.gzip.decompress(p.read_bytes()).splitlines()) for p in out.glob("*.gz")}
             self.assertEqual(files, expected)
 
+    def test_a_title_is_looked_through_before_it_is_cut(self):
+        key = "A1b2C3d4" * 5
+        for title, kept in (("x" * 60 + " " + key, ""), ("y" * 75 + " password: hunter2", ""), ("z " * 60, ("z " * 60).strip()[:80])):
+            self.assertEqual(db.clip(title), kept)
+
     def test_saving_a_price_unchanged_changes_no_cost(self):
         saved = {}
         with mock.patch.object(config, "USER_PRICES_PATH", self.root / "prices.local.json"):
@@ -315,8 +320,9 @@ class TestCounting(unittest.TestCase):
             config.save_model_price({"model": "openai/gpt-5.5", **{k: config.price_for("openai/gpt-5.5")[k] for k in ("input", "output", "cache_read", "cache_write")}})
             self.assertEqual(config.price_for("openai/gpt-5.5", 1), before)
             haiku = saved["claude-haiku-5-5"]
-            config.save_model_price({"model": "claude-haiku-5-5", **{k: haiku[k] * 2 for k in ("input", "output", "cache_read", "cache_write")}})
+            said = config.save_model_price({"model": "claude-haiku-5-5", **{k: haiku[k] * 2 for k in ("input", "output", "cache_read", "cache_write")}})
             now = config.get_prices()["models"]["claude-haiku-5-5"]
+            self.assertEqual(said["rates"]["cache_write_1h"], now["cache_write_1h"])
             self.assertAlmostEqual(now["cache_write_1h"], haiku["cache_write_1h"] * 2)
             self.assertAlmostEqual(now["long"]["output"], haiku["long"]["output"] * 2)
             self.assertEqual(now["long"]["over"], haiku["long"]["over"])

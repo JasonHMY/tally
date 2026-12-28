@@ -1,6 +1,6 @@
 # The Mac app
 
-A menu bar item with today's figure, a panel under it, and a window. The panel grows out of the item and takes the five strokes with it (`Panel.swift`, after an idea of [Portal](https://github.com/Aeastr/Portal)). Both show the page of this repository in the system's web view; the app adds nothing to what is counted.
+A menu bar item with today's figure or what is left of a limit, a panel under it, and a window. The panel grows out of the item and takes the five strokes with it (`Panel.swift`, after an idea of [Portal](https://github.com/Aeastr/Portal)). Everything in them is SwiftUI with the system's own controls, from `app/`, the same views as on the iPhone; only the frame of the panel is drawn here. They ask Tally's server for its numbers as the page in the browser does, and add nothing to what is counted. It needs macOS 15.
 
 It takes its numbers from one of three places (Settings):
 
@@ -14,6 +14,8 @@ Build it with Xcode and [uv](https://docs.astral.sh/uv/) installed:
 sh mac/build.sh                                      # for this Mac
 sh mac/build.sh "Developer ID Application: …" PROFILE  # signed and notarized, for others
 ```
+
+A signed one brings the widgets along (`widgets/`, built by [xcodegen](https://github.com/yonaskolb/XcodeGen) and Xcode from `ios/project.yml`). They ask nobody: the app leaves them the numbers in a folder that only the two of them share.
 
 The result is `mac/build/Tally.app` and a zip of it, for the kind of processor it was built on.
 

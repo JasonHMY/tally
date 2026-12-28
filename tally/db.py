@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 
@@ -128,7 +129,7 @@ def init_db(db_path=None, keep=False):
             true_prov = infer_provider(norm, fallback=raw_provider)
             if norm != raw_model or true_prov != raw_provider:
                 conn.execute(
-                    "UPDATE events SET model=?, provider=? WHERE model=? AND provider=?",
+                    "UPDATE events SET model=?, provider=?, dirty=1 WHERE model=? AND provider=?",
                     (norm, true_prov, raw_model, raw_provider),
                 )
     conn.commit()
@@ -174,8 +175,20 @@ def insert_events(conn, rows):
         conn.executemany(INSERT_SQL, rows)
 
 
+SECRET = re.compile(
+    r"(?<![a-z0-9])sk-|ghp_|AKIA[A-Z0-9]{4,}|password\s*[:=]|-----BEGIN [A-Z0-9 ]*PRIVATE KEY", re.I | re.ASCII
+)
+
+
+def holds_secret(text):
+    """Whether it looks as if it holds a key or a password."""
+    return bool(SECRET.search(text)) or any(len(set(token)) >= 8 for token in re.findall(r"[A-Za-z0-9+/_-]{32,}", text))
+
+
 def clip(text, limit=80):
-    return " ".join(str(text or "").split())[:limit]
+    """One line of at most `limit` characters. Empty when the cut would leave a secret that no longer looks like one."""
+    text = " ".join(str(text or "").split())
+    return "" if holds_secret(text) and not holds_secret(text[:limit]) else text[:limit]
 
 
 def upsert_sessions(conn, rows):

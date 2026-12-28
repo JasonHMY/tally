@@ -2,7 +2,7 @@
 
 import { board } from "../board.js";
 import { t } from "../i18n.js";
-import { card, empty, money, num, row, usage } from "../parts.js";
+import { card, empty, lacksPrice, money, num, row, usage } from "../parts.js";
 
 const KINDS = [["cache_read", "fig.read"], ["input", "fig.fresh"], ["cache_write", "fig.write"], ["output", "fig.output"]];
 
@@ -15,7 +15,7 @@ export function renderCache(ctx) {
     id: "mix", cls: "mix", title: t("cache.mix"), heads: [t("fig.cost"), t("fig.tokens")],
     rows: kinds.map(([key, word]) => row({
       key, title: t(word),
-      cells: [num(money(ctx, { tokens: all[key], cost: all.cost_parts[key] }, d.by_model.filter((m) => m[key]).map((m) => m.label))), usage(all[key])],
+      cells: [num(money({ tokens: all[key], cost: all.cost_parts[key], unpriced: d.by_model.some((m) => m[key] && lacksPrice(m)) }), { name: t("fig.cost") }), usage(all[key])],
     })),
   });
 }

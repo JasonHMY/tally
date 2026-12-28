@@ -13,6 +13,9 @@ function add(into, x) {
   return into;
 }
 
+/** A tool can bill a call without saying how many tokens it was. */
+export const isUsed = (x) => x.tokens > 0 || x.cost > 0;
+
 export const sumOf = (rows) => rows.reduce(add, zero());
 
 /** What these models did in these buckets of time. */
@@ -57,12 +60,14 @@ export function overTime(id, bars, ids) {
   return sums.map((sum) => ({ sum, n: id === "speed" && waitsInSpeed(sum) !== waits ? null : FIGURES[id].of(sum) }));
 }
 
-/** Best or most first, or the other way round when flipped. What nobody knows comes last. */
+/** Best or most first, or the other way round when flipped. What nobody knows comes last, and before it the speeds with the
+    waiting in them: they are only compared with each other. */
 export function order(id, flipped) {
   const { of, least } = FIGURES[id];
   return (a, b) => {
     const [x, y] = [of(a.sum), of(b.sum)];
     if (x === null || y === null) return (x === null) - (y === null);
+    if (id === "speed" && waitsInSpeed(a.sum) !== waitsInSpeed(b.sum)) return waitsInSpeed(a.sum) - waitsInSpeed(b.sum);
     return (x - y) * (flipped === !least ? 1 : -1);
   };
 }

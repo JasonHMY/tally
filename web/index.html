@@ -17,21 +17,41 @@
   <link rel="apple-touch-icon" href="/icon-180.png">
   <link rel="stylesheet" href="/css/tokens.css">
   <link rel="stylesheet" href="/css/app.css">
-  <script type="module" src="/js/i18n.js"></script>
+  <link rel="modulepreload" href="/js/api.js">
+  <link rel="modulepreload" href="/js/app.js">
+  <link rel="modulepreload" href="/js/board.js">
+  <link rel="modulepreload" href="/js/brand.js">
+  <link rel="modulepreload" href="/js/buckets.js">
+  <link rel="modulepreload" href="/js/dom.js">
+  <link rel="modulepreload" href="/js/figures.js">
+  <link rel="modulepreload" href="/js/flow.js">
+  <link rel="modulepreload" href="/js/format.js">
+  <link rel="modulepreload" href="/js/i18n.js">
+  <link rel="modulepreload" href="/js/icons.js">
+  <link rel="modulepreload" href="/js/limits.js">
+  <link rel="modulepreload" href="/js/main.js">
+  <link rel="modulepreload" href="/js/parts.js">
+  <link rel="modulepreload" href="/js/prefs.js">
+  <link rel="modulepreload" href="/js/sheets.js">
+  <link rel="modulepreload" href="/js/views/cache.js">
+  <link rel="modulepreload" href="/js/views/calls.js">
+  <link rel="modulepreload" href="/js/views/names.js">
+  <link rel="modulepreload" href="/js/views/overview.js">
+  <link rel="modulepreload" href="/js/views/sessions.js">
   <script type="module" src="/js/main.js"></script>
 </head>
 <body>
   <div class="top">
     <button type="button" id="brand" class="brand" data-act="home" aria-label="Tally"></button>
     <nav id="nav">
-      <button type="button" data-act="view" data-val="overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19V11M12 19V5M18 19v-5"/></svg><span></span></button>
-      <button type="button" data-act="view" data-val="names"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5l-2 14M17.5 5l-2 14M5 9.5h14.5M4.5 14.5H19"/></svg><span></span></button>
-      <button type="button" data-act="view" data-val="sessions"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5.5h14v10H11l-4 3.5v-3.5H5z"/></svg><span></span></button>
-      <button type="button" data-act="view" data-val="cache"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6.5" rx="7" ry="2.8"/><path d="M5 6.5v11c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-11M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/></svg><span></span></button>
-      <button type="button" data-act="view" data-val="calls"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7h10M9 12h10M9 17h10M5 7h.01M5 12h.01M5 17h.01"/></svg><span></span></button>
+      <button type="button" data-act="view" data-val="overview"></button>
+      <button type="button" data-act="view" data-val="names"></button>
+      <button type="button" data-act="view" data-val="sessions"></button>
+      <button type="button" data-act="view" data-val="cache"></button>
+      <button type="button" data-act="view" data-val="calls"></button>
     </nav>
     <div id="filters" class="filters"></div>
-    <div id="range" class="switch" role="radiogroup"></div>
+    <div id="range" class="switch" role="group"></div>
     <div id="dates" class="dates"></div>
   </div>
   <main>
@@ -41,6 +61,6 @@
     <div id="chips" class="chips"></div>
     <div id="view" class="view"></div>
   </main>
-  <dialog id="sheet" class="sheet"></dialog>
+  <dialog id="sheet" class="sheet" aria-labelledby="sheet-title"></dialog>
 </body>
 </html>

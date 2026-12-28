@@ -134,6 +134,34 @@ class TestOpenCodeIncremental(unittest.TestCase):
         self.conn.commit()
         self.assertEqual(set(self._events()), {"opencode:s2"})
 
+    def test_times_written_as_text(self):
+        sc = sqlite3.connect(str(self.oc_db))
+        data = json.loads(_assistant_data())
+        data["time"] = {"created": "2026-12-11T12:00:00Z", "completed": "2026-12-11T12:00:01Z"}
+        sc.execute("UPDATE session_message SET data=?", (json.dumps(data),))
+        sc.execute("INSERT INTO session_v2 VALUES ('s2', 'Totals', '/workspace/app', '{}', 1, 2, 0, 0, 0, "
+                   "'2026-12-11T12:00:00Z', 1797000000000)")
+        sc.commit()
+        sc.close()
+        opencode.ingest(self.conn, db_path=self.oc_db)
+        rows = self._events()
+        self.assertEqual({r["time"] for r in rows.values()}, {1796990400000})
+        self.assertEqual((len(rows), rows["opencode:msg:m1"]["duration_ms"]), (2, 1000))
+
+    def test_totals_count_again_when_no_message_does(self):
+        db.keep_rows(self.conn)  # a message taken back stays behind as a row that does not count
+        sc = sqlite3.connect(str(self.oc_db))
+        sc.execute("UPDATE session_v2 SET tokens_input=7")
+        sc.commit()
+        opencode.ingest(self.conn, db_path=self.oc_db)
+        for when, sql in ((1797000001000, "UPDATE session_message SET data='{}', time_updated=?"),
+                          (1797000002000, "UPDATE session_v2 SET time_updated=?")):
+            sc.execute(sql, (when,))
+            sc.commit()
+            opencode.ingest(self.conn, db_path=self.oc_db)
+        sc.close()
+        self.assertEqual({k: r["input"] for k, r in self._events().items() if r["calls"]}, {"opencode:s1": 7})
+
     def test_unchanged_signature_is_noop(self):
         opencode.ingest(self.conn, db_path=self.oc_db)
         self.conn.commit()

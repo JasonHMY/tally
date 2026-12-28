@@ -31,6 +31,7 @@ from ..db import (
     readonly_sqlite,
     upsert_sessions,
 )
+from . import plans
 from .utils import (
     LineScan,
     dedupe_paths,
@@ -337,6 +338,7 @@ def _ingest_root(conn, root):
     extra_excluded = set(persisted_extra_excluded)
     held = set()
     done = 0
+    limits = known_limits = meta_json(conn, plans.CODEX + str(root)) or []
 
     for path in files:
         session = _session_id_from_path(path)
@@ -405,6 +407,9 @@ def _ingest_root(conn, root):
                 continue
             if payload.get("type") != "token_count":
                 continue
+            left = payload.get("rate_limits")
+            if isinstance(left, dict):
+                limits = plans.keep_codex(limits, left, iso_ms(obj.get("timestamp")))
             info = payload.get("info") or {}
             if not info.get("total_token_usage"):
                 continue
@@ -475,6 +480,8 @@ def _ingest_root(conn, root):
         if done % 100 == 0:
             conn.commit()
 
+    if limits != known_limits:
+        meta_set_json(conn, plans.CODEX + str(root), limits)
     meta_set_json(conn, "codex_extra_excluded_v1", sorted(extra_excluded))
     excluded_total = len(excluded_sessions | extra_excluded)
     return {

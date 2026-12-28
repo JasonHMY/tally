@@ -21,3 +21,6 @@ dist/
 .DS_Store
 # the setup of your own hub
 /hub.json
+
+# made by xcodegen
+*.xcodeproj/

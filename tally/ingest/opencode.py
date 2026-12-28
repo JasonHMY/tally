@@ -238,7 +238,7 @@ def _message_event(row, valid_sessions):
     if model_id == "unknown" and sid in valid_sessions:
         provider, model_id = _parse_model_obj(valid_sessions[sid]["model"])
     time_obj = data.get("time") if isinstance(data.get("time"), dict) else {}
-    ts_ms = int(time_obj.get("created") or row["time_created"] or 0)
+    ts_ms = iso_ms(time_obj.get("created") or row["time_created"])
     completed_ms = iso_ms(time_obj.get("completed") or time_obj.get("streamed"))
     first_tok_ms = iso_ms(time_obj.get("firstToken"))
     dur_ms = (completed_ms - ts_ms) if (ts_ms and completed_ms and completed_ms > ts_ms) else None
@@ -278,7 +278,7 @@ def _fallback_event(row):
         provider,
         model_id,
         "session",
-        int(row["time_created"] or 0),
+        iso_ms(row["time_created"]),
         input_tokens,
         cache_read,
         cache_write,
@@ -440,7 +440,8 @@ def ingest(conn, db_path=None, storage_dir=None):
             continue
         if incremental:
             prior = conn.execute(
-                "SELECT 1 FROM events WHERE source='opencode' AND session=? AND id LIKE 'opencode:msg:%' LIMIT 1",
+                "SELECT 1 FROM events WHERE source='opencode' AND session=? AND calls>0 "
+                "AND id LIKE 'opencode:msg:%' LIMIT 1",
                 (sid,),
             ).fetchone()
             if prior:

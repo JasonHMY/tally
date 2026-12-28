@@ -40,6 +40,20 @@ One session record is `[source, id, title, project]`: strings, at most 40, 200, 
 - The sender clears its `dirty` marks only after that 200. Lost answer = same batch sent again = same ids = nothing counted twice.
 - A request with both lists empty is a heartbeat: it only moves the machine's last-seen time.
 
+### What is left of each plan
+
+A body may have one more key, `limits`: what the tools on this machine know about their plans, at most 40 of
+
+```json
+{"provider": "anthropic", "name": "Claude", "plan": "Max", "at": 1798436765253,
+ "windows": [{"scope": "", "minutes": 10080, "used": 57.0, "resets": 1798603200000}]}
+```
+
+- `provider` 1–40 characters, `name` 1–40, `plan` 0–40 (empty: not known). `at`: when the tool learned it, epoch ms.
+- 1 to 12 windows. `scope` 0–40: the models a window is only for, empty for the whole plan. `minutes` 1 … 527 040, `used` 0 … 100 percent, `resets` epoch ms, or null when it has not started.
+- The list replaces what this machine sent before. It is sent by itself, after the usage, so that a hub from before this key refuses nothing else.
+- Nothing in it names an account. The hub takes two for the same one when their longest window starts again at the same time, to ten minutes, and keeps the newest number of each window.
+
 ## Files on the server itself
 
 `collect.py --out` runs there as another user, without network, and writes `out/YYYY-MM.jsonl.gz` (UTC month of `time`): one usage record per line, the whole month each time, through a temporary file and a rename, and only when a record of that month changed. After every successful run it rewrites `out/heartbeat` (any content; the hub reads only its mtime). No session records, `session` stays, no titles, no paths.
@@ -49,5 +63,5 @@ The hub treats those files as foreign input: regular files only, never through a
 ## At the hub
 
 - Rows are only added or updated, never deleted. An id that exists belongs to the machine that sent it first: only that machine can change its values, the same id from another one is ignored. A row whose numbers are all zero was taken back by its sender (it is counted under finer ids now) and counts as no call.
-- Rows of `cursor` and `grokbot` (`tally.config.ACCOUNT_SOURCES`) always get the device `account`: each machine sees the same whole account.
+- Rows of `cursor` and `grokbot` (`tally.config.ACCOUNT_SOURCES`) that a machine sends get the device `account`: each machine sees the same whole account. Rows from the server's own files stay the server's.
 - `devices.seen` = time of the last accepted push, or the mtime of `out/heartbeat` for the hub itself.

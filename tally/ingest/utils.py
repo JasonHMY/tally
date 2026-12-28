@@ -21,6 +21,7 @@ DSBOT_TEMP_MARKERS = (
 
 ROLLOUT_TS_RE = re.compile(r"rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})")
 _WIN_DRIVE_URI_RE = re.compile(r"^/([A-Za-z]:[/\\])")
+_EPOCH_RE = re.compile(r"\d{9,}(\.\d+)?")  # seconds or milliseconds; eight digits are a date
 
 _VSCODE_EDITORS = (
     "Code",
@@ -37,40 +38,30 @@ _VSCODE_EDITORS = (
 def iso_ms(value):
     if not value:
         return 0
+    if isinstance(value, str) and _EPOCH_RE.fullmatch(value):
+        value = float(value)
     if isinstance(value, (int, float)):
         return int(value if value > 10**11 else value * 1000)
     try:
-        return int(dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() * 1000)
+        when = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return 0
+    if not when.tzinfo:  # as SQLite writes CURRENT_TIMESTAMP, which is UTC
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return int(when.timestamp() * 1000)
 
 
-def read_new_lines(path, offset):
-    """Complete lines appended to `path` after byte `offset`: (lines, new_offset, was_reset).
-
-    An unfinished last line stays unread until its newline arrives, and a file that
-    shrank is read again from the start with `was_reset=True`.
-    """
-    size = path.stat().st_size
-    reset = size < offset
-    if reset:
-        offset = 0
-    if size == offset:
-        return [], offset, reset
-    with open(path, "rb") as handle:
-        handle.seek(offset)
-        chunk = handle.read()
-    end = chunk.rfind(b"\n")
-    if end < 0:
-        return [], offset, reset
-    return chunk[: end + 1].splitlines(), offset + end + 1, reset
+def has_numbers(event):
+    """Whether a row of `events` counts anything. The hub takes one that does not as taken back (`hub.calls_in`)."""
+    return any(event[10:13]) or event[14] > 0 or bool(event[15])
 
 
 class LineScan:
     """Stream the complete lines appended to `path` since `state`, one at a time.
 
-    Same rules as read_new_lines, but a log of any size never sits in memory. A file replaced by another one is read
-    from the start as well: `state` holds a digest of the last bytes read. Save `mark` with the state afterwards.
+    An unfinished last line stays unread until its newline arrives, and a log of any size never sits in memory. A file
+    that shrank or was replaced by another one is read from the start with `reset` true: `state` holds a digest of the
+    last bytes read. Save `mark` with the state afterwards.
     """
 
     TAIL = 128

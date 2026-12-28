@@ -1,6 +1,7 @@
 """Local HTTP server for Tally (zero third-party dependencies, 127.0.0.1 guarded)."""
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -9,12 +10,14 @@ import tempfile
 import threading
 import time
 import traceback
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import config as _cfg
-from .analytics import arg, build_calls, build_names, build_overview, build_session
+from . import demo
+from .analytics import arg, build_calls, build_glance, build_names, build_overview, build_session
 from .config import (
     LOCAL_HOSTS,
     VERSION,
@@ -25,7 +28,7 @@ from .config import (
     set_data_dir,
 )
 from .db import init_db, open_db
-from .ingest import ensure_fresh, set_allow_ingest
+from .ingest import ensure_fresh, plans, set_allow_ingest
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -38,6 +41,14 @@ MIME = {
     ".json": "application/json; charset=utf-8",
     ".webmanifest": "application/manifest+json",
 }
+
+
+def compact(payload):
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def tag_of(body):
+    return 'W/"%s"' % hashlib.sha1(body).hexdigest()[:20]
 
 
 def resolve_static(url_path, web_dir=None):
@@ -78,6 +89,7 @@ class TallyHTTPServer(ThreadingHTTPServer):
         self.local_only = local_only
         self.db_path = db_path
         self.allow_ingest = allow_ingest
+        self.reading = None  # the thread that reads the logs after a start
         super().__init__(server_address, handler_cls)
 
 
@@ -87,8 +99,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")  # contrib/film.mjs shows the page in a frame of its own
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        super().end_headers()
+
     def send_json(self, payload, status=200):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = compact(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -102,9 +121,15 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self.send_error(404)
             return
-        self.send_response(200)
-        self.send_header("Content-Type", MIME.get(path.suffix.lower(), "application/octet-stream"))
+        tag = tag_of(body)
+        unchanged = self.headers.get("If-None-Match") == tag
+        self.send_response(304 if unchanged else 200)
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", tag)
+        if unchanged:
+            self.end_headers()
+            return
+        self.send_header("Content-Type", MIME.get(path.suffix.lower(), "application/octet-stream"))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -209,16 +234,22 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {"ok": True, "version": VERSION, "db": str(db_path or _cfg.DB_PATH)}
             elif parsed.path == "/api/config":
                 payload = {**config_payload(), "demo": getattr(self.server, "demo", False)}
-            elif parsed.path in ("/api/overview", "/api/calls", "/api/names", "/api/session"):
-                if allow_ingest:
+            elif parsed.path in ("/api/overview", "/api/glance", "/api/calls", "/api/names", "/api/session"):
+                reading = getattr(self.server, "reading", None)
+                if allow_ingest and not (reading and reading.is_alive()):  # what is kept is shown meanwhile
                     ensure_fresh(
-                        force=parsed.path == "/api/overview" and arg(query, "force", "0") == "1",
+                        # Another page can send a browser here too: it must not set this machine to work.
+                        force=parsed.path == "/api/overview" and arg(query, "force", "0") == "1" and self.origin_allowed(),
                         db_path=db_path,
                     )
                 conn = open_db(db_path=db_path)
                 try:
-                    if parsed.path == "/api/overview":
-                        payload = build_overview(conn, query)
+                    if parsed.path in ("/api/overview", "/api/glance"):
+                        payload = build_overview(conn, query) if parsed.path == "/api/overview" else build_glance(conn)
+                        if getattr(self.server, "demo", False):
+                            payload["limits"] = demo.limits()
+                        elif allow_ingest:
+                            payload["limits"] = plans.read(conn)
                     elif parsed.path == "/api/calls":
                         payload = build_calls(conn, query)
                     elif parsed.path == "/api/names":
@@ -278,16 +309,21 @@ def main(argv=None):
     demo_ctx = None
     db_target = args.db
     allow_ingest = not args.no_ingest
+
+    def read_logs():
+        started = time.time()
+        ensure_fresh(force=True, db_path=db_target)
+        print("Tally ingest finished in %.1fs" % (time.time() - started), flush=True)
+
+    behind = False  # whether the logs are still to be read once the page is there
     try:
         if args.demo:
-            from .demo import populate_demo_db
-
             signal.signal(signal.SIGTERM, lambda *_: (demo_ctx and demo_ctx.cleanup(), os._exit(0)))
             demo_ctx = tempfile.TemporaryDirectory(prefix="tally_demo_")
             set_data_dir(demo_ctx.name)
             db_target = str(Path(demo_ctx.name) / "tally.db")
             allow_ingest = False
-            stats = populate_demo_db(db_target)
+            stats = demo.populate_demo_db(db_target)
             print(
                 "Tally demo dataset ready (%d events, %d sessions)"
                 % (stats["events"], stats["sessions"]),
@@ -298,9 +334,11 @@ def main(argv=None):
                 set_data_dir(args.data_dir)
             init_db(db_path=db_target)
             if allow_ingest:
-                started = time.time()
-                ensure_fresh(force=True, db_path=db_target)
-                print("Tally ingest finished in %.1fs" % (time.time() - started), flush=True)
+                # A page with what was read before is worth more than none. Only the first time there is nothing to show.
+                with closing(open_db(db_path=db_target)) as conn:
+                    behind = conn.execute("SELECT 1 FROM events LIMIT 1").fetchone() is not None
+                if not behind:
+                    read_logs()
 
         set_allow_ingest(allow_ingest)
         server = make_server(
@@ -311,6 +349,9 @@ def main(argv=None):
         )
         server.demo = args.demo
         print("Tally %s listening on http://%s:%d" % (VERSION, args.host, args.port), flush=True)
+        if behind:
+            server.reading = threading.Thread(target=read_logs, daemon=True)
+            server.reading.start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:

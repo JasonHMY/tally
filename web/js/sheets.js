@@ -1,10 +1,12 @@
 /* Tally: the one sheet, with a model, a session, a call or the settings in it. */
 
-import { inApp } from "./app.js";
+import { inApp, inPanel } from "./app.js";
 import { figureName } from "./figures.js";
 import { esc, fmtClock, fmtDay, fmtInt, fmtPct, fmtRate, fmtSpan, fmtSpeed, fmtTokens } from "./format.js";
 import { getLang, LANGS, listed, t } from "./i18n.js";
+import { icon } from "./icons.js";
 import { cells } from "./board.js";
+import { limitSheet } from "./limits.js";
 import { machineNames, money, row } from "./parts.js";
 import { prefs } from "./prefs.js";
 import { callMoney, callsIn, callSpeed, callTime } from "./views/calls.js";
@@ -21,7 +23,8 @@ function modelSheet(ctx, id) {
   const m = ctx.d.by_model.find((x) => x.id === id);
   if (!m) return null;
   const rates = m.rates;
-  const form = m.reported_cost ? `<p class="note">${esc(t("price.reported"))}</p>` : `<details class="price"${rates ? "" : " open"}>
+  const told = m.reported_cost && !m.unpriced;
+  const form = told ? `<p class="note">${esc(t("price.reported"))}</p>` : `<details class="price"${rates ? "" : " open"}>
       <summary>${esc(t(rates ? "price.edit" : "price.set"))}</summary>
       <form data-form="price" data-model="${esc(id)}">
         ${RATES.map(([name, word]) => `<label><span>${esc(t(word))}</span><input data-own name="${name}" type="number" inputmode="decimal" min="0" step="any" value="${rates ? rates[name] : ""}" required></label>`).join("")}
@@ -31,10 +34,10 @@ function modelSheet(ctx, id) {
     </details>`;
   return {
     title: m.label,
-    html: list(["fig.tokens", fmtTokens(m.tokens)], ["fig.cost", money(ctx, m)], ["fig.hit", m.hit_rate && fmtPct(m.hit_rate, 1)],
+    html: list(["fig.tokens", fmtTokens(m.tokens)], ["fig.cost", money(m)], ["fig.hit", m.hit_rate && fmtPct(m.hit_rate, 1)],
       ["fig.speed", fmtSpeed(m.decode_tps || m.tps)], ["fig.first", fmtSpan(m.avg_ttft_ms)], ["tool", listed(m.agents)],
       ["d.sessions", fmtInt(m.sessions)], ["d.calls", fmtInt(m.calls)])
-      + (rates ? `<h3>${esc(t("price"))}</h3>` + list(...RATES.map(([name, word]) => [word, rates[name] ? fmtRate(rates[name]) : t("cost.free")])) : "")
+      + (rates || !told ? `<h3>${esc(t("price"))}</h3>` : "") + (rates ? list(...RATES.map(([name, word]) => [word, rates[name] ? fmtRate(rates[name]) : t("cost.free")])) : "")
       + form + actions(["modelNames", id, "act.names"], ["modelCalls", id, "act.calls"]),
   };
 }
@@ -47,14 +50,14 @@ function nameSheet(ctx, val) {
   const tag = tagOf(ctx.names, seen);
   const and = (words) => words && listed(words);
   const efforts = x?.efforts.some((e) => e.effort) ? `<h3>${esc(t("effort"))}</h3><div class="efforts"><div class="head"><span></span>${EFFORT_FIGURES.map((id) => `<span>${esc(figureName(id))}</span>`).join("")}</div>
-    <ul class="rows">${x.efforts.map((e) => row({ key: e.effort || "-", title: e.effort || t("effort.none"), cells: cells(ctx, EFFORT_FIGURES, e) })).join("")}</ul></div>` : "";
+    <ul class="rows">${x.efforts.map((e) => row({ key: e.effort || "-", title: e.effort || t("effort.none"), cells: cells(EFFORT_FIGURES, e) })).join("")}</ul></div>` : "";
   return {
     title: seen.id,
     html: (tag && tag !== "new" ? `<p class="note">${esc(t(`names.${tag}.note`))}</p>` : "")
       + list(["names.public", seen.label], ["names.company", seen.company], ["names.asked", and(seen.asked)],
         ["names.first", fmtDay(seen.first)], ["names.last", fmtDay(seen.last)], ["names.calls", fmtInt(seen.calls)])
       + (x ? `<h3>${esc(t("names.now"))}</h3>` + list(["names.asked", and(x.asked)], ["tool", and(x.agents)],
-        ["d.calls", fmtInt(x.calls)], ["fig.tokens", fmtTokens(x.tokens)], ["fig.cost", money(ctx, x)]) : "")
+        ["d.calls", fmtInt(x.calls)], ["fig.tokens", fmtTokens(x.tokens)], ["fig.cost", money(x)]) : "")
       + efforts + actions(["modelCalls", seen.model, "act.calls"]),
   };
 }
@@ -65,7 +68,7 @@ function sessionSheet(ctx, val) {
   if (!x) return null;
   return {
     title: x.label || x.agent,
-    html: list(["fig.tokens", fmtTokens(x.tokens)], ["fig.cost", money(ctx, x, x.models)], ...breakdown(x), ["fig.hit", fmtPct(x.hit_rate, 1)],
+    html: list(["fig.tokens", fmtTokens(x.tokens)], ["fig.cost", money(x)], ...breakdown(x), ["fig.hit", fmtPct(x.hit_rate, 1)],
       ["d.time", x.id && fmtClock(x.first)], ["d.span", x.duration_ms > 60000 && fmtSpan(x.duration_ms)], ["d.calls", fmtInt(x.calls)],
       ["machine", machineNames({ ...ctx, s: {} }, x.devices)], ["tool", x.agent], ["d.model", listed(x.models)],
       ["d.project", x.project_path || projectName(x.project_raw, x.project)])
@@ -86,15 +89,22 @@ function callSheet(ctx, id) {
   };
 }
 
-const grip = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5h12M6 14.5h12"/></svg>';
-
 /** Names to switch on and off, and to drag into another order. The chart stays under the figures. */
 function choices(name, word) {
   const on = prefs[name + "On"];
   return `<h3>${esc(t("shown." + name))}</h3><ul class="choices" data-choices="${name}">${prefs[name].map((id) => `<li data-key="${id}">
-      ${id === "chart" ? "" : `<button type="button" class="grip" data-grip aria-label="${esc(t("shown.move", { name: word(id) }))}">${grip}</button>`}
+      ${id === "chart" ? "" : `<button type="button" class="grip" data-grip aria-label="${esc(t("shown.move", { name: word(id) }))}">${icon("grip")}</button>`}
       <label><span>${esc(word(id))}</span><input type="checkbox" role="switch" data-change="shown" value="${name}:${id}"${on.includes(id) ? " checked" : ""}${on.length === 1 && on.includes(id) ? " disabled" : ""}></label>
     </li>`).join("")}</ul>`;
+}
+
+/** What stands for each company, in the page and in the widgets. */
+function colours() {
+  const now = getComputedStyle(document.documentElement);
+  const names = { anthropic: "Anthropic", openai: "OpenAI", google: "Google", xai: "xAI", other: t("company.other") };
+  return `<h3>${esc(t("shown.colours"))}</h3><ul class="choices">${Object.entries(names).map(([id, name]) => `<li data-key="${id}">
+      <label><span>${esc(name)}</span><input type="color"${inPanel ? ' data-act="app" data-val="colours"' : ""} data-change="colour" data-company="${id}" value="${esc(prefs.colours[id] || now.getPropertyValue("--company-" + id).trim())}"></label>
+    </li>`).join("")}</ul>${Object.keys(prefs.colours).length ? `<button type="button" class="more" data-act="official">${esc(t("shown.official"))}</button>` : ""}`;
 }
 
 function settingsSheet(ctx) {
@@ -106,7 +116,7 @@ function settingsSheet(ctx) {
   return {
     title: t("settings"),
     html: choices("figures", figureName) + choices("parts", (id) => t("part." + id))
-      + `<h3>${esc(t("shown.order"))}</h3><div class="switch" role="radiogroup" aria-label="${esc(t("shown.order"))}" style="--n:2;--at:${prefs.grouped ? 0 : 1}"><i class="thumb"></i>${grouped(true)}${grouped(false)}</div>
+      + `<h3>${esc(t("shown.order"))}</h3><div class="switch" role="radiogroup" aria-label="${esc(t("shown.order"))}" style="--n:2;--at:${prefs.grouped ? 0 : 1}"><i class="thumb"></i>${grouped(true)}${grouped(false)}</div>${colours()}
       <div class="fields">
       <label><span>${esc(t("lang"))}</span><select class="pick" data-change="lang">${Object.entries(LANGS).map(([id, { name }]) => `<option value="${id}" lang="${id}"${id === getLang() ? " selected" : ""}>${name}</option>`).join("")}</select></label>
       ${config ? `<label><span>${esc(t("tz"))}</span><select class="pick" data-change="tz">
@@ -120,7 +130,7 @@ function settingsSheet(ctx) {
   };
 }
 
-const SHEETS = { model: modelSheet, name: nameSheet, session: sessionSheet, call: callSheet, settings: settingsSheet };
+const SHEETS = { model: modelSheet, name: nameSheet, session: sessionSheet, call: callSheet, limit: limitSheet, settings: settingsSheet };
 
 /** { title, html }, or null when what it was about is gone. */
-export const sheetContent = (ctx) => SHEETS[ctx.ui.sheet.kind](ctx, ctx.ui.sheet.val);
+export const sheetContent = (ctx) => (ctx.d || ctx.ui.sheet.kind === "settings" ? SHEETS[ctx.ui.sheet.kind](ctx, ctx.ui.sheet.val) : null);

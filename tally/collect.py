@@ -6,7 +6,6 @@ import gzip
 import http.client
 import json
 import os
-import re
 import time
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
@@ -17,16 +16,13 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from uuid import uuid4
 
 from . import config, db, ingest
-from .ingest import claude
+from .ingest import plans
 
 BATCH = 5000
 PACKED = 4 * 1024**2
 UNPACKED = 32 * 1024**2
 SESSION_COLUMNS = "source, id, title, project"
 HEADERS = {"Content-Type": "application/json", "Content-Encoding": "gzip", "X-Tally-Push": "1"}
-SECRET = re.compile(
-    r"(?<![a-z0-9])sk-|ghp_|AKIA[A-Z0-9]{4,}|password\s*[:=]|-----BEGIN [A-Z0-9 ]*PRIVATE KEY", re.I | re.ASCII
-)
 
 
 @dataclass
@@ -52,16 +48,15 @@ def _json(obj):
 
 
 def _title(text):
-    if SECRET.search(text) or any(len(set(token)) >= 8 for token in re.findall(r"[A-Za-z0-9+/_-]{32,}", text)):
-        return ""
-    return text[:80]
+    return "" if db.holds_secret(text) else text[:80]
 
 
-def _pack(device, events, sessions):
+def _pack(device, events, sessions, **more):
     raw = _json({
         "v": 1, "device": device,
         "events": [row[1:] for row in events],
         "sessions": [[source, sid, _title(title), project] for _, source, sid, title, project in sessions],
+        **more,
     })
     if len(raw) <= UNPACKED:
         data = gzip.compress(raw, compresslevel=1, mtime=0)
@@ -159,6 +154,15 @@ def push(conn, url, device, stats):
             last_session = sessions[-1][0]
         if len(events) < BATCH and len(sessions) < BATCH:
             break
+    # By itself and last: a hub from before this key refuses it, and everything else has arrived by then.
+    found, unread = plans.look(conn)
+    # None any more is worth saying as well, once, and only if every file could be read.
+    if found or (not unread and db.meta_get(conn, "limits_sent") == "1"):
+        status = _post(opener, url, _pack(device, [], [], limits=found[:40]), 0, 0, stats)
+        if status != 200:
+            raise TransferError("limits-HTTP-%d" % status)
+        with conn:
+            db.meta_set(conn, "limits_sent", int(bool(found)))
 
 
 @contextmanager
@@ -206,53 +210,27 @@ def export(conn, out, stats):
             conn.execute("BEGIN IMMEDIATE")
             where = " WHERE time>=? AND time<?"
             rows = conn.execute("SELECT " + db.EVENT_COLUMNS + " FROM events" + where + " ORDER BY time", bounds)
-            count = 0
+            count, long = 0, []
             with _atomic(out / (month + ".jsonl.gz")) as tmp:
                 with gzip.GzipFile(filename="", mode="wb", fileobj=tmp, compresslevel=1, mtime=0) as stream:
                     for row in rows:
                         line = _json(tuple(row)) + b"\n"
-                        if len(line) > 4096 or stream.tell() + len(line) > 1024**3:
+                        if len(line) > 4096:  # the hub would not read it either: leave it out, send the rest
+                            long.append((row["id"],))
+                            continue
+                        if stream.tell() + len(line) > 1024**3:
                             raise TransferError("file-limit")
                         stream.write(line)
                         count += 1
                 size = tmp.tell()
                 if size > 64 * 1024**2:
                     raise TransferError("file-limit")
+            conn.executemany("UPDATE events SET dirty=2 WHERE id=?", long)
             conn.execute("UPDATE events SET dirty=0" + where + " AND dirty=1", bounds)
             conn.execute("DELETE FROM meta WHERE k=?", ("left_month:" + month,))
         stats.events += count
         stats.sent += size
-
-
-def ask_old_calls(conn):
-    """Once: the Claude calls read before the reader kept the model asked for and the effort get them.
-
-    Reads the logs again into a scratch database and copies nothing but that one text, and only onto calls that are
-    known already, so what is counted cannot change. Cut off three times, it gives up.
-    """
-    tries = db.meta_get(conn, "asked_v1") or "0"
-    if tries in ("done", "3"):
-        return
-    with conn:
-        db.meta_set(conn, "asked_v1", int(tries) + 1)
-    scratch = config.DATA / "again.tmp.db"
-    parts = [Path(str(scratch) + tail) for tail in ("", "-wal", "-shm")]
-    try:
-        for part in parts:
-            part.unlink(missing_ok=True)
-        db.init_db(scratch)
-        with closing(db.open_db(scratch)) as fresh:
-            claude.ingest(fresh)
-            fresh.commit()
-        conn.execute("ATTACH ? AS fresh", (str(scratch),))
-        with conn:
-            conn.execute("UPDATE events SET raw_model=f.raw_model, dirty=1 FROM fresh.events f "
-                         "WHERE f.id=events.id AND events.calls>0 AND f.raw_model<>events.raw_model")
-            db.meta_set(conn, "asked_v1", "done")
-        conn.execute("DETACH fresh")
-    finally:
-        for part in parts:
-            part.unlink(missing_ok=True)
+        stats.rejected += len(long)
 
 
 def _trim_logs():
@@ -301,16 +279,8 @@ def main(argv=None):
                     watch_months(conn)
             if not args.no_ingest:
                 stage = "ingest"
-                with closing(db.open_db()) as conn, conn:
-                    if not conn.execute("SELECT 1 FROM events LIMIT 1").fetchone():
-                        db.meta_set(conn, "asked_v1", "done")
                 with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
                     failures.extend(ingest.ensure_fresh(force=True, db_path=config.DB_PATH))
-                    with closing(db.open_db()) as conn:
-                        try:
-                            ask_old_calls(conn)
-                        except Exception as exc:  # the numbers themselves are read: send them
-                            failures.append("asked-" + type(exc).__name__)
             stage = "push" if args.push else "out"
             with closing(db.open_db()) as conn:
                 if args.push:
@@ -322,6 +292,8 @@ def main(argv=None):
                     if not failures:
                         with _atomic(args.out / "heartbeat"):
                             pass
+                    if stats.rejected:  # said, but the machine is alive: after the heartbeat
+                        failures.append("out-invalid")
     except TransferError as exc:
         failures.append("%s-%s" % (stage, exc))
     except Exception as exc:

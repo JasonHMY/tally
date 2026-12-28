@@ -29,7 +29,7 @@ fi
 if [ "$#" = 1 ] && [ "$1" = --rollback ]; then
     release=$(readlink "$base/previous") || { echo "No previous release" >&2; exit 1; }
     test -f "$release/collect.py"
-elif [ "$#" = 2 ] && expr "$1" : '[a-z0-9-]*$' >/dev/null; then
+elif [ "$#" = 2 ] && expr "$1" : '[a-z0-9][a-z0-9-]*$' >/dev/null; then
     commit=$(git rev-parse --verify HEAD)
     release="$base/releases/$commit"
 else
@@ -61,6 +61,7 @@ else
     "$python" -I -B - "$release/contrib/launchd/$label.plist.example" "$HOME" "$1" "$2" "$python" "$release/hub.json" > "$stage/job.plist" <<'PY'
 import json
 import plistlib
+import re
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -80,14 +81,14 @@ text = text.replace("@DEVICE@", device).replace("@HUB_URL@", escape(hub)).replac
 job = plistlib.loads(text.encode())
 if Path(setup).is_file():
     for name, folders in json.loads(Path(setup).read_text(encoding="utf-8")).get("folders", {}).items():
-        job["EnvironmentVariables"][name] = folders.replace("~", home)
+        job["EnvironmentVariables"][name] = re.sub(r"(^|[,:])~(?=$|[/,:])", lambda found: found[1] + home, folders)
 print(plistlib.dumps(job, sort_keys=False).decode(), end="")
 PY
 fi
 
 switch_link() {
     ln -s "$1" "$stage/link"
-    python3 -I -B -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$stage/link" "$base/$2"
+    "${python:-python3}" -I -B -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$stage/link" "$base/$2"
 }
 
 if [ -f "$plist" ]; then

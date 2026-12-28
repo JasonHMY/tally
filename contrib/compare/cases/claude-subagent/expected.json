@@ -1,0 +1,9 @@
+{
+  "tool": "claude",
+  "tokens": 19,
+  "why": "Two separate requests used 12 in the main transcript and 7 in a subagent transcript.",
+  "source": [
+    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+    "https://code.claude.com/docs/en/sub-agents"
+  ]
+}

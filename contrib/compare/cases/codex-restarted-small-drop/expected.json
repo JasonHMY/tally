@@ -1,0 +1,14 @@
+{
+  "tool": "codex",
+  "tokens": 23,
+  "why": "Codex 0.55.0 resumed in the same file with fresh token state. It restored messages but skipped prior token events. Each first snapshot has total equal to last. Two requests used 12 + 11 = 23 tokens, even though the second running total is 11.",
+  "source": [
+    "https://github.com/openai/codex/blob/2e2063cab1cae3d57ffd439c3c232b766de60c1f/codex-rs/core/src/rollout/recorder.rs#L154-L161",
+    "https://github.com/openai/codex/blob/2e2063cab1cae3d57ffd439c3c232b766de60c1f/codex-rs/core/src/codex.rs#L664-L692",
+    "https://github.com/openai/codex/blob/2e2063cab1cae3d57ffd439c3c232b766de60c1f/codex-rs/core/src/codex.rs#L943-L968",
+    "https://github.com/openai/codex/blob/2e2063cab1cae3d57ffd439c3c232b766de60c1f/codex-rs/core/src/state/session.rs#L20-L25",
+    "https://github.com/openai/codex/blob/2e2063cab1cae3d57ffd439c3c232b766de60c1f/codex-rs/core/src/conversation_history.rs#L27-L32",
+    "https://github.com/openai/codex/blob/2e2063cab1cae3d57ffd439c3c232b766de60c1f/codex-rs/protocol/src/protocol.rs#L694-L742",
+    "https://github.com/openai/codex/blob/2e2063cab1cae3d57ffd439c3c232b766de60c1f/codex-rs/core/src/codex.rs#L1040-L1055"
+  ]
+}

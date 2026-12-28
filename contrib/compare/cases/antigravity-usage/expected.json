@@ -1,0 +1,8 @@
+{
+  "tool": "antigravity",
+  "tokens": 103,
+  "why": "One response appears in the transcript, step, generation and retry info. Add 5 new input, 80 cache read, 7 cache write and 11 output (8 thinking + 3 response).",
+  "source": [
+    "Antigravity 2.43.1 language_server, exa.codeium_common_pb.ModelUsageStats (2, 5, 4, 3, 9, 10) and exa.cortex_pb.ChatModelMetadata (4, 17), CortexStepMetadata (9). See ../../README.md."
+  ]
+}

@@ -1,23 +1,25 @@
 import SwiftUI
 import WidgetKit
 
-/// A stretch of time. The last two are behind "more".
+/// A stretch of time.
 enum Span: String, CaseIterable, Codable { case today, day = "24h", week = "7d", month = "30d", all, custom
-    static let quick: [Span] = [.today, .day, .week, .month]
+    static let quick: [Span] = [.today, .day, .week, .month] // which take the server little enough to be asked for ahead
     var name: String { say("range." + rawValue) }
 }
 
-/// What this device shows and in what order.
+/// What the first page of this device shows and in what order.
 struct Shown: Codable, Equatable {
     struct Item: Codable, Equatable, Identifiable { var id: String, on: Bool }
-    var figures = ["cost", "tokens", "speed", "first", "calls", "hit", "output"].enumerated().map { Item(id: $1, on: $0 < 4) }
-    var parts = ["chart", "limits", "models", "machines", "tools"].enumerated().map { Item(id: $1, on: $0 < 3) }
+    var figures = ["tokens", "cost", "speed", "first", "calls", "hit", "output"].enumerated().map { Item(id: $1, on: $0 < 2) }
+    var parts = ["chart", "limits", "models", "machines", "tools"].enumerated().map { Item(id: $1, on: $0 < 1) }
     var grouped = true
-    var by = ["overview": "cost", "cache": "hit"] // the figure the chart draws
-    var sort = ["overview": "cost", "cache": "read"]
+    var by = ["overview": "tokens", "cache": "hit"] // the figure the chart draws
+    var sort = ["overview": "tokens", "cache": "read"]
     var flipped: [String: Bool] = [:]
 
     func has(_ part: String) -> Bool { parts.contains { $0.id == part && $0.on } }
+    /// What the pages behind the first one show: these four in any case, for that is where the details are.
+    var details: [Item] { figures.filter { $0.on || ["tokens", "cost", "speed", "first"].contains($0.id) } }
 }
 
 /// What is asked for and what was answered. All windows and tabs look at the same one.
@@ -30,7 +32,7 @@ struct Shown: Codable, Equatable {
     var from = ""
     var to = ""
     var device = ""
-    var shown = Desk.read() { didSet { if shown != oldValue { Desk.kept.set(try? JSONEncoder().encode(shown), forKey: "shown") } } }
+    var shown = Desk.read(Desk.kept) { didSet { if shown != oldValue { Desk.kept.set(try? JSONEncoder().encode(shown), forKey: "shown.2") } } }
     var colours = Store.colours { didSet { if colours != oldValue { Store.colours = colours; paint() } } }
     private(set) var config: Config?
     private(set) var machines: [Of<Overview.Machine>] = []
@@ -49,9 +51,14 @@ struct Shown: Codable, Equatable {
     @ObservationIgnored private var times: [Query: Double] = [:] // when they came
     private static let kept = UserDefaults.standard
 
-    private static func read() -> Shown {
-        let start = Shown()
-        guard let data = kept.data(forKey: "shown"), var shown = try? JSONDecoder().decode(Shown.self, from: data) else { return start }
+    /// Before 2.5 everything was on the first page. What was chosen for that one is not carried over, only how the models are listed.
+    static func read(_ kept: UserDefaults) -> Shown {
+        var start = Shown()
+        let read = { (key: String) in kept.data(forKey: key).flatMap { try? JSONDecoder().decode(Shown.self, from: $0) } }
+        guard var shown = read("shown.2") else {
+            if let before = read("shown") { start.grouped = before.grouped }
+            return start
+        }
         for list in [\Shown.figures, \.parts] { // what is new since this was kept
             let known = start[keyPath: list]
             shown[keyPath: list].removeAll { item in !known.contains { $0.id == item.id } }
@@ -78,7 +85,7 @@ struct Shown: Codable, Equatable {
     func overview(_ scope: Scope = Scope(), lists: Bool = false) -> Query { query("api/overview", scope, ["lists": lists ? "1" : "0"]) }
     func names(_ scope: Scope = Scope()) -> Query { query("api/names", scope) }
     func calls(_ scope: Scope = Scope(), search: String, sort: String, limit: Int) -> Query {
-        query("api/calls", scope, ["q": search.trimmingCharacters(in: .whitespaces), "sort": sort, "limit": String(limit)])
+        query("api/calls", scope, ["q": ModelName.asked(search.trimmingCharacters(in: .whitespaces)), "sort": sort, "limit": String(limit)])
     }
 
     func kept<T: Sendable>(_ query: Query) -> T? { answers[query] as? T }

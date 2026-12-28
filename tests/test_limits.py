@@ -1,5 +1,6 @@
 """How full the plans are: what each tool wrote down, and what becomes of it when several tools and machines know the same."""
 
+import itertools
 import json
 import tempfile
 import unittest
@@ -69,6 +70,13 @@ class TestMerge(unittest.TestCase):
         self.assertEqual(limits.received(given, NOW), {**plan(), "plan": "Max 20x", "windows": [
             window(scope="Claude", used=57.1), window(minutes=300, used=0, resets=None)]})
 
+        more = {**plan(), "seat": 2, "before": [[NOW + HOUR, NOW]], "windows": [window(used=5, at=NOW - HOUR)]}
+        self.assertEqual(limits.received(more, NOW), more)
+        for wrong in ({"seat": 0}, {"seat": "1"}, {"seat": 1000}, {"seat": True}, {"before": 5}, {"before": [NOW]}, {"before": ["xy"]}, {"before": [[NOW, "x"]]}, {"before": [[NOW, NOW]] * 9},
+                      {"windows": [window(at=NOW + 1)]}, {"windows": [window(at="x")]}, {"windows": [window(who="someone")]}, {"account": "someone"}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                limits.received({**plan(), **wrong}, NOW)
+
     def test_the_longest_window_decides(self):
         # Two accounts whose 5 hours end at the same time, and only the week of one model tells them apart.
         given = [plan(1, left=3, minutes=300), plan(2, left=3, minutes=300)]
@@ -109,6 +117,108 @@ class TestMerge(unittest.TestCase):
         week, later = WEEK / 60, NOW + 30 * HOUR
         self.assertEqual(self.merge(plan(1, 20, tag="Pro"), plan(2, 100, tag="Pro", at=NOW - 1)), [("Pro", [("", 1)]), ("Pro", [("", 2)])][::self.first(20, 100)])
         self.assertEqual(self.merge(plan(1, 20 + week, tag="Pro", at=later), plan(2, 100, tag="Pro", at=later - 1), now=later), [("Pro", [("", 1)]), ("Pro", [("", 2)])][::self.first(20, 100)])
+
+    def test_accounts_stand_where_the_other_tool_has_them(self):
+        # Whatever is left of them and whenever their weeks start: as T3 Code lists them, and one that it does not know last.
+        for one, two in ((20, 100), (100, 20)):
+            given = [plan(9, 50, at=NOW), plan(2, two, seat=2, at=NOW - 1), plan(1, one, seat=1, at=NOW - 2)]
+            self.assertEqual(self.merge(*given), [("", [("", 1)]), ("", [("", 2)]), ("", [("", 9)])])
+        # Another machine only has the second one, so there it is the first.
+        self.assertEqual(self.merge(plan(2, 20, seat=1), plan(1, 100, seat=1), plan(2, 20, seat=2)), [("", [("", 1)]), ("", [("", 2)])])
+
+    def test_a_machine_that_sleeps_still_tells_of_the_week_before(self):
+        awake, asleep = plan(28, left=152, before=[[NOW + 126 * HOUR, NOW - 15 * HOUR]]), plan(39, left=126, at=NOW - 16 * HOUR)
+        self.assertEqual(self.merge(awake, asleep), [("", [("", 28)])])
+        found, = limits.merge([awake, asleep], NOW)
+        self.assertEqual(limits.merge([limits.received(found, NOW), asleep], NOW), [found]) # the hub hears of it too
+        self.assertEqual(len(limits.merge([awake, {**asleep, "name": "Codex"}], NOW)), 2)
+        # Heard of long after the other week began: it was never broken off, somebody else signed in there.
+        self.assertCountEqual(self.merge(awake, {**asleep, "at": NOW - 9 * HOUR}), [("", [("", 28)]), ("", [("", 39)])])
+
+    def test_each_window_says_when_it_was_read(self):
+        # The 5 hours were asked for just now, the week three hours ago: that is no newer for it.
+        short, week = plan(10, left=4, minutes=300), plan(50, left=150, at=NOW - 3 * HOUR)
+        found, = limits.merge([short, week], NOW)
+        self.assertEqual([w.get("at") for w in found["windows"]], [None, NOW - 3 * HOUR])
+        self.assertEqual(limits.merge([limits.received(found, NOW)], NOW), [found])
+        # And another machine that has asked for the week since knows better, although its reading as a whole is older.
+        better, = limits.merge([found, plan(52, left=150, at=NOW - HOUR)], NOW)
+        self.assertEqual([(w["used"], w.get("at")) for w in better["windows"]], [(10, None), (52, NOW - HOUR)])
+
+    def test_a_week_that_was_broken_off_is_that_of_one_plan(self):
+        new = plan(28, left=152, before=[[NOW + 126 * HOUR, NOW - 15 * HOUR]], tag="Max")
+        self.assertEqual(len(limits.merge([new, plan(39, left=126, at=NOW - 16 * HOUR, tag="Pro")], NOW)), 2)
+        self.assertEqual(len(limits.merge([new, plan(39, left=126, at=NOW - 16 * HOUR, tag="Max 20x")], NOW)), 1)
+        # What the same machine has heard since of the 5 hours stays.
+        both = plan(39, left=126, tag="Max")
+        both["windows"] = [{**both["windows"][0], "at": NOW - 16 * HOUR}, *plan(7, left=3, minutes=300)["windows"]]
+        self.assertEqual(self.merge({**new, "at": NOW - 1}, both), [("Max", [("", 7), ("", 28)])])
+
+    def test_the_place_goes_to_the_next_week(self):
+        old = plan(39, left=126, at=NOW - 16 * HOUR, seat=1)
+        new, other = plan(28, left=152, before=[[NOW + 126 * HOUR, NOW - 15 * HOUR]]), plan(5, left=20, seat=2)
+        for given in ([old, new, other], [other, new, old]):
+            self.assertEqual(self.merge(*given), [("", [("", 28)]), ("", [("", 5)])])
+
+    def test_each_week_has_its_own_end(self):
+        # A gave way to B 18 hours ago and B to C 2 hours ago. Who heard of A 8 hours ago has another account.
+        weeks = [plan(90, left=60, at=NOW - 19 * HOUR), plan(50, left=150, at=NOW - 3 * HOUR), plan(5, left=166)]
+        found, = limits.follow(weeks)
+        self.assertEqual(found["before"], [[NOW + 60 * HOUR, NOW - 17 * HOUR], [NOW + 150 * HOUR, NOW - HOUR]])
+        self.assertEqual(len(limits.merge([found, plan(91, left=60, at=NOW - 8 * HOUR)], NOW)), 2)
+        self.assertEqual(len(limits.merge([found, plan(91, left=60, at=NOW - 18 * HOUR)], NOW)), 1)
+        self.assertEqual(len(limits.follow([{**weeks[0], "at": NOW - 8 * HOUR}, *weeks[1:]])), 2) # nor in one folder
+
+    def test_it_does_not_matter_who_tells_first(self):
+        # B knows that A was broken off, C that B was. Machines hear of them in any order, and merge before they send.
+        weeks = [plan(90, left=60, at=NOW - 20 * HOUR, seat=1), plan(50, left=150, at=NOW - 3 * HOUR, before=[[NOW + 60 * HOUR, NOW - 17 * HOUR]]),
+                 plan(5, left=166, before=[[NOW + 150 * HOUR, NOW - HOUR]])]
+        whole = limits.merge(weeks, NOW)
+        self.assertEqual([(x["windows"][0]["used"], x["seat"], len(x["before"])) for x in whole], [(5, 1, 2)])
+        for x, y, z in itertools.permutations(weeks):
+            self.assertEqual(limits.merge([*limits.merge([x, y], NOW), z], NOW), whole)
+            self.assertEqual(limits.merge([z, *limits.merge([y, x], NOW)], NOW), whole)
+
+    def test_the_plan_is_known_before_a_week_is_taken_away(self):
+        # CodexBar names no plan, T3 Code says of the same week that it is Max: so the old week of a Pro is not its own.
+        nameless = plan(28, left=150, before=[[NOW + 60 * HOUR, NOW - 17 * HOUR]])
+        given = [plan(39, left=60, at=NOW - 20 * HOUR, tag="Pro"), nameless, plan(28, left=150, at=NOW - 1, tag="Max")]
+        for order in itertools.permutations(given):
+            self.assertEqual(self.merge(*order), [("Max", [("", 28)]), ("Pro", [("", 39)])])
+
+    def test_what_is_left_of_an_old_reading_goes_to_its_own_account(self):
+        old = plan(39, left=60)
+        old["windows"] = [{**old["windows"][0], "at": NOW - 20 * HOUR}, *plan(7, left=3, minutes=300)["windows"]]
+        new, other = plan(28, left=150, at=NOW - 2, before=[[NOW + 60 * HOUR, NOW - 17 * HOUR]]), plan(80, left=100, at=NOW - 1)
+        for order in itertools.permutations([old, new, other]):
+            found = {x["windows"][-1]["used"]: x for x in limits.merge(order, NOW)}
+            self.assertEqual({k: len(x["windows"]) for k, x in found.items()}, {28: 2, 80: 1})
+            self.assertEqual((found[28]["at"], [w.get("at") for w in found[28]["windows"]]), (NOW, [None, NOW - 2]))
+
+    def test_a_window_that_is_there_twice(self):
+        # A tool can call two of them by names that say the same to us, and an older hub has kept such a list.
+        twice = plan(50, tag="Max")
+        twice["windows"].append({**twice["windows"][0], "used": 51})
+        self.assertEqual(self.merge(twice, plan(40, at=NOW - HOUR)), [("Max", [("", 51)])])
+        self.assertEqual(self.merge(plan(40, at=NOW - HOUR), twice, twice), [("Max", [("", 51)])])
+        self.assertEqual([w["used"] for w in limits.received(twice, NOW)["windows"]], [51])
+
+    def test_a_folder_that_tells_of_one_window_at_a_time(self):
+        week, short = plan(60, left=126, at=NOW - 16 * HOUR), plan(3, left=4, minutes=300)
+        self.assertEqual(self.merge(*limits.follow(limits.remember([week], short))), [("", [("", 3), ("", 60)])])
+        both = {**week, "windows": week["windows"] + short["windows"]}
+        self.assertEqual(self.merge(*limits.follow(limits.remember([both], short))), [("", [("", 3), ("", 60)])])
+        kept = [week]
+        for hour in range(-60, 0, 5):  # and many short ones do not push out the week
+            kept = limits.remember(kept, plan(3, left=hour + 5, minutes=300, at=NOW + hour * HOUR))
+        self.assertIn(week, kept)
+
+    def test_the_next_5_hours_are_not_the_next_week(self):
+        old = plan(60, left=126, at=NOW - 16 * HOUR)
+        old["windows"] += plan(20, left=-13, minutes=300)["windows"]
+        kept = limits.follow(limits.remember([old], plan(3, left=4, minutes=300)))
+        self.assertEqual([x.get("before") for x in kept], [None, None])
+        self.assertEqual(self.merge(*kept), [("", [("", 3), ("", 60)])])
 
     @staticmethod
     def first(a, b):
@@ -231,6 +341,37 @@ class TestRead(unittest.TestCase):
         self.write(self.LOG % (1, 1), "\n".join((self.call(NOW - 9 * HOUR, 60, 20), self.call(NOW - HOUR, 30, 90), self.call(NOW, 31, 90))) + "\n")
         codex.ingest(self.conn, self.home / ".codex")
         self.assertCountEqual(self.read(), [("Codex", "Plus", [("", WEEK, 60, 20)]), ("Codex", "Plus", [("", WEEK, 31, 90)])])
+
+    def test_a_week_that_was_started_again_early(self):
+        # The provider began the next week early, twice.
+        self.write(self.LOG % (1, 1), "\n".join((self.call(NOW - 40 * HOUR, 80, 100), self.call(NOW - 14 * HOUR, 45, 128), self.call(NOW, 20, 153.9))) + "\n")
+        codex.ingest(self.conn, self.home / ".codex")
+        self.assertEqual(self.read(), [("Codex", "Plus", [("", WEEK, 20, 153)])])
+        found, = plans.read(self.conn, NOW)
+        self.assertEqual([end for end, _ in found["before"]], [NOW + 100 * HOUR, NOW + 128 * HOUR])
+
+    def test_codexbar_knows_that_it_is_one_account(self):
+        entry = lambda used, left, at: {"capturedAt": iso(at), "resetsAt": iso(NOW + left * HOUR), "usedPercent": used}
+        weekly = lambda *entries: [{"name": "weekly", "windowMinutes": WEEK, "entries": list(entries)}]
+        history = {"one": weekly(entry(45, 128, NOW - 16 * HOUR), entry(0, 160, NOW - 8 * HOUR), entry(20, 160, NOW)), "two": weekly(entry(7, 90, NOW))}
+        self.write("Library/Application Support/com.steipete.codexbar/history/claude.json", {"accounts": history})
+        self.t3("claudeAgent", "claudeAgent", "Claude Max Subscription", ("Weekly", WEEK, 44, 128), at=NOW - 17 * HOUR) # not asked since
+        self.assertCountEqual(self.read(), [("Claude", "", [("", WEEK, 20, 160)]), ("Claude", "", [("", WEEK, 7, 90)])])
+        history["one"][0]["entries"][0] = {"odd": 1}  # then only its last entry is known, and that still counts
+        self.write("Library/Application Support/com.steipete.codexbar/history/claude.json", {"accounts": history})
+        self.assertIn(("Claude", "", [("", WEEK, 20, 160)]), self.read())
+        # The answer to an old question comes in after the week has begun anew.
+        history = {"one": weekly(entry(45, 128, NOW - 600_000), entry(20, 167.9, NOW - 300_000), entry(45, 128, NOW))}
+        self.write("Library/Application Support/com.steipete.codexbar/history/claude.json", {"accounts": history})
+        (self.home / ".t3/caches/claudeAgent.json").unlink()
+        self.assertEqual(self.read(), [("Claude", "", [("", WEEK, 20, 167)])])
+
+    def test_accounts_in_the_order_of_t3_code(self):
+        for one, two in ((46, 90), (90, 46)):
+            for name, used, left in (("claudeAgent_claude_10", 3, 60), ("claudeAgent_claude_2", 2, two), ("claudeAgent", 1, one), ("antigravity", 4, 46)):
+                self.t3(name, "antigravity" if name == "antigravity" else "claudeAgent", "Claude Max Subscription" if name[0] == "c" else "", ("Weekly", WEEK, used, left))
+            found = plans.read(self.conn, NOW)
+            self.assertEqual([(x["name"], x["seat"], x["windows"][0]["used"]) for x in found], [("Claude", 1, 1), ("Claude", 2, 2), ("Claude", 3, 3), ("Antigravity", 1, 4)])
 
     def test_no_limits_keep_a_call_from_being_counted(self):
         call = json.loads(self.call(NOW, 31, 90, "codex_x", "\ud800"))

@@ -1,4 +1,7 @@
-"""Devin CLI / Desktop ingestor: generation_model priority, SWE-2.1 / SWE-2 Flash, DS Bot temp exclusion."""
+"""Devin CLI / Desktop ingestor: generation_model priority, SWE-2.1 / SWE-2 Flash, DS Bot temp exclusion.
+
+Limit: a row changed below the cursor is seen only when its session's `last_activity_at` changed with it.
+"""
 
 import json
 import os
@@ -11,11 +14,13 @@ from ..db import (
     insert_events,
     make_event,
     meta_get,
+    meta_json,
     meta_set,
+    meta_set_json,
     readonly_sqlite,
     upsert_sessions,
 )
-from .utils import has_numbers, is_dsbot_temp_dir, platform_data_candidates
+from .utils import file_signature, has_numbers, is_dsbot_temp_dir, platform_data_candidates
 
 DEVIN_DB = HOME / ".local/share/devin/cli/sessions.db"
 
@@ -50,6 +55,7 @@ SOURCE_META = [
     }
 ]
 
+# row_id alone misses a row that changed: a session whose own last activity is not the one seen last is read again.
 DEVIN_QUERY = """
     SELECT row_id, session_id, created_at,
            json_extract(chat_message, '$.metadata.request_id') AS req,
@@ -57,10 +63,9 @@ DEVIN_QUERY = """
            json_extract(chat_message, '$.metadata.generation_model') AS gen_model,
            json_extract(chat_message, '$.metadata.response_dimensions') AS dims
     FROM message_nodes
-    WHERE row_id > ?
+    WHERE (row_id > ? OR session_id IN (SELECT value FROM json_each(?)))
       AND json_extract(chat_message, '$.role') = 'assistant'
       AND json_extract(chat_message, '$.metadata.metrics') IS NOT NULL
-    ORDER BY row_id
 """
 
 
@@ -82,6 +87,11 @@ def ingest(conn, db_path=None):
     """Ingest Devin CLI / Desktop sessions.db incrementally."""
     target = _resolve_db(db_path)
     if not target:
+        return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
+
+    try:
+        sig = file_signature(target)
+    except OSError:
         return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
 
     try:
@@ -113,23 +123,28 @@ def ingest(conn, db_path=None):
                     tuple(excluded_sessions),
                 )
 
-            raw_last = meta_get(conn, "devin_max_row_v3")
-            if raw_last is None:
-                # Re-ingest Devin once after SWE-2.1 normalization fix so prior swe-2-1-* rows split out of swe-2.
-                conn.execute("DELETE FROM events WHERE source='devin'")
-                last = 0
-            else:
-                last = int(raw_last or 0)
+            columns = {r[1] for r in src.execute("PRAGMA table_info(sessions)")}
+            activity = "last_activity_at" if "last_activity_at" in columns else None
+            # v4: rows that changed below the cursor were missed. One full read puts them right.
+            last = int(meta_get(conn, "devin_max_row_v4") or 0)
             newest = src.execute("SELECT MAX(row_id) FROM message_nodes").fetchone()[0] or 0
             if newest < last:
-                # Database was replaced; wipe stale Devin events before full re-ingest.
-                conn.execute("DELETE FROM events WHERE source='devin'")
-                last = 0
+                last = 0  # rows were cleaned up or the database is another one: read it whole, take nothing away
+            seen = meta_json(conn, "devin_activity_v2") or {}  # v2: per session, not the newest of the database
+            stamps = []
+            if activity:
+                stamps = src.execute("SELECT id, %s FROM sessions" % activity).fetchall()
+            active = {str(sid): at for sid, at in stamps}
+            moved = json.dumps([sid for sid, at in stamps if seen.get(str(sid)) != at])
+            changed = meta_json(conn, "devin_sig_v1") != sig
+            if not activity and changed:
+                last = 0  # nothing says what changed
 
             max_row = last
             batch = []
             total_events = 0
-            for row in src.execute(DEVIN_QUERY, (last,)):
+            rows = src.execute(DEVIN_QUERY, (last, moved)) if changed or not last else ()
+            for row in rows:
                 max_row = max(max_row, int(row["row_id"]))
                 sid = row["session_id"]
                 if sid in excluded_sessions:
@@ -169,14 +184,16 @@ def ingest(conn, db_path=None):
                     ttft_ms=metrics.get("ttft_ms"),
                 )
                 if not has_numbers(event):
-                    continue
+                    continue  # a second copy of a call may carry no numbers, so it takes nothing back
                 batch.append(event)
                 total_events += 1
                 if len(batch) >= 1000:
                     insert_events(conn, batch)
                     batch = []
             insert_events(conn, batch)
-            meta_set(conn, "devin_max_row_v3", max_row)
+            meta_set(conn, "devin_max_row_v4", max_row)
+            meta_set_json(conn, "devin_activity_v2", active)
+            meta_set_json(conn, "devin_sig_v1", sig)
         finally:
             src.close()
         return {

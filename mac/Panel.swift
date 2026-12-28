@@ -13,14 +13,16 @@ final class Panel: NSObject, NSWindowDelegate {
     /// Closed, and nothing is still on its way.
     var isAway: Bool { !window.isVisible }
 
-    private static let size = NSSize(width: 440, height: 640)
+    private static let size = NSSize(width: 440, height: 720)
     private static let round = 22.0
     private static let margin = NSSize(width: 56, height: 64) // around the panel, for its shadow
     private static let mark = NSRect(x: 24, y: 10, width: 24, height: 24) // from the top left corner
     #if DEBUG // looked at by a script, behind the windows of whoever works here: see AppDelegate.show
     fileprivate static let isBehind = ProcessInfo.processInfo.environment["TALLY_AWAY"] != nil
+    private static let isStill = ProcessInfo.processInfo.environment["TALLY_STILL"] != nil // where another window covers it, nothing would move
     #else
     fileprivate static let isBehind = false
+    private static let isStill = false
     #endif
 
     private let item: NSStatusItem
@@ -149,7 +151,7 @@ final class Panel: NSObject, NSWindowDelegate {
         item.button?.effectiveAppearance.performAsCurrentDrawingAppearance {
             leaving.contents = Marks.picture(count(), size: Self.mark.width / Marks.around.width, colour: .labelColor, scale: leaving.contentsScale)
         }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return arrive() }
+        if Self.isStill || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return arrive() }
         draw(settled: false)
         standing.isHidden = true
         between.orderFrontRegardless()

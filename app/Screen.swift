@@ -2,13 +2,26 @@ import SwiftUI
 
 /// Where a row leads to.
 enum Place: Hashable {
-    case company(String, Scope), model(String, Scope), tool(String), project(String, String), session(String, String), call(Calls.Call, Scope), name(String, Scope), names(Scope), calls(Scope)
+    case page(Page), company(String, Scope), model(String, Scope), tool(String), project(String, String), session(String, String), call(Calls.Call, Scope), name(String, Scope), names(Scope), calls(Scope)
 
-    @ViewBuilder var page: some View {
+    /// A widget, or whoever else has the address of a page: tally://limits. The first one has no way before it.
+    static func way(to url: URL) -> [Place]? { url.scheme == "tally" ? Page(rawValue: url.host() ?? "").map { way(to: $0) } : nil }
+    static func way(to page: Page) -> [Place] { page == .overview ? [] : [.page(page)] }
+
+    /// What is left and what one call was are the same whatever stretch of time is picked.
+    var hasTime: Bool {
         switch self {
+        case .page(.limits), .call: false
+        default: true
+        }
+    }
+
+    @ViewBuilder var view: some View {
+        switch self {
+        case .page(let page): page.view
         case .company(let id, let scope): CompanyPage(id: id, scope: scope)
         case .model(let id, let scope): ModelPage(id: id, scope: scope)
-        case .tool(let id): OverviewPage(scope: Scope(agent: id), title: id)
+        case .tool(let id): ToolPage(id: id)
         case .project(let id, let name): ProjectPage(id: id, name: name)
         case .session(let source, let id): SessionPage(source: source, id: id)
         case .call(let call, let scope): CallPage(call: call, scope: scope)
@@ -19,74 +32,103 @@ enum Place: Hashable {
     }
 }
 
-enum Tab: String, CaseIterable, Identifiable {
-    case overview, names, sessions, cache, calls
+/// The first page, and those that are one tap behind it.
+enum Page: String, CaseIterable, Identifiable {
+    case overview, models, sessions, cache, calls, limits, machines, tools, names
+    static let menu: [Page] = [.overview, .models, .sessions, .cache, .calls, .limits] // with a key for each on a Mac
     var id: String { rawValue }
-    var name: String { say("view." + rawValue) }
+    var name: String {
+        switch self {
+        case .models, .names: say("view.names")
+        case .limits, .machines, .tools: say("part." + rawValue)
+        default: say("view." + rawValue)
+        }
+    }
 
-    @ViewBuilder var page: some View {
+    @ViewBuilder var view: some View {
         switch self {
         case .overview: OverviewPage()
-        case .names: NamesPage()
+        case .models: ModelsPage()
         case .sessions: SessionsPage()
         case .cache: CachePage()
         case .calls: CallsPage()
+        case .limits: LimitsPage()
+        case .machines: MachinesPage()
+        case .tools: ToolsPage()
+        case .names: NamesPage()
         }
     }
 }
 
-struct MachinePicker: View {
+extension Desk {
+    /// The machine that everything is about, if it is one.
+    var machine: String? { machines.first { $0.id == device }.map { name($0.who) } }
+}
+
+/// Everything that is not about time: which machine, and the settings.
+struct MoreMenu: View {
+    var open: (() -> Void)? // in a window, from the panel
+    var settings: () -> Void
     @Environment(Desk.self) private var desk
 
     var body: some View {
-        @Bindable var desk = desk
-        let picked = desk.machines.first { $0.id == desk.device }.map(label) ?? say("machine.all")
-        if !desk.machines.isEmpty {
-            Menu { // a picker by itself is as wide on the Mac as the longest name in it
-                Picker(say("machine"), selection: $desk.device) {
-                    Text(say("machine.all")).tag("")
-                    ForEach(desk.machines, id: \.id) { Text(label($0)).tag($0.id) }
-                }
-                .pickerStyle(.inline).labelsHidden()
-            } label: { Text(picked) }
-                .tint(.primary).accessibilityLabel(say("machine")).accessibilityValue(picked)
+        if desk.machines.isEmpty, open == nil { Button(action: settings) { icon }.accessibilityLabel(say("settings")) } else {
+            Menu { rows } label: { icon }.accessibilityLabel(say("range.more"))
         }
     }
 
-    private func label(_ machine: Of<Overview.Machine>) -> String { name(machine.who) + (machine.silent ? " (\(heard(machine.who)))" : "") }
+    @ViewBuilder private var rows: some View {
+        @Bindable var desk = desk
+        if !desk.machines.isEmpty {
+            Picker(say("machine"), selection: $desk.device) {
+                Text(say("machine.all")).tag("")
+                ForEach(desk.machines, id: \.id) { Text(name($0.who) + ($0.silent ? " (\(heard($0.who)))" : "")).tag($0.id) }
+            }
+            .pickerStyle(.inline)
+        }
+        if let open { Button(t("Open Tally"), action: open) }
+        Button(t("Settings…"), action: settings)
+    }
+
+    private var icon: some View { Image("settings").resizable().frame(width: iconSize, height: iconSize) }
+}
+
+/// Said only when it is one machine. A tap brings all of them back.
+struct MachineChip: View {
+    @Environment(Desk.self) private var desk
+
+    var body: some View {
+        if let machine = desk.machine {
+            Button { withAnimation(Motion.quick) { desk.device = "" } } label: {
+                HStack(spacing: 5) { Text(machine).lineLimit(1); Image(systemName: "xmark").imageScale(.small).foregroundStyle(.secondary) }.contentShape(.rect)
+            }
+            .tint(.primary).accessibilityLabel(say("filter.clear", ["name": machine]))
+        }
+    }
 }
 
 /// The stretch of time that every page is about.
-struct TimeBar: View {
+struct TimeMenu: View {
     @Environment(Desk.self) private var desk
     @Environment(\.dynamicTypeSize) private var type
     @State private var picksDays = false
 
     var body: some View {
-        @Bindable var desk = desk
-        let quick = Span.quick.contains(desk.span)
-        HStack(spacing: 8) {
-            Picker(say("range"), selection: $desk.span) { ForEach(Span.quick, id: \.self) { Text($0.name).tag($0) } }
-                .pickerStyle(.segmented).labelsHidden()
-            Menu {
-                Picker(say("range"), selection: Binding { desk.span } set: { $0 == .custom ? picksDays = true : (desk.span = $0) }) {
-                    ForEach([Span.all, .custom], id: \.self) { Text($0.name).tag($0) }
-                }
-                .pickerStyle(.inline).labelsHidden()
-            } label: {
-                let name = Text(quick ? say("range.more") : desk.span == .all ? desk.span.name : numbers.days(desk.from, desk.to))
-                #if os(macOS)
-                name.font(desk.span == .custom ? .round(.body, .regular) : nil)
-                #else
-                HStack(spacing: 3) { name.lineLimit(1); Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.secondary) }
-                    .font(desk.span == .custom ? .round(.subheadline, .semibold) : .subheadline.weight(quick ? .regular : .semibold)).foregroundStyle(Color.primary)
-                    .padding(.horizontal, 4).frame(minHeight: 44).contentShape(.rect).padding(.vertical, -6)
-                #endif
+        let name = desk.span == .custom ? numbers.days(desk.from, desk.to) : desk.span.name
+        Menu {
+            Picker(say("range"), selection: Binding { desk.span } set: { $0 == .custom ? picksDays = true : (desk.span = $0) }) {
+                ForEach(Span.allCases, id: \.self) { Text($0.name).tag($0) }
             }
-            .fixedSize()
-            .popover(isPresented: $picksDays) { DaysView().dynamicTypeSize(type) }
+            .pickerStyle(.inline).labelsHidden()
+        } label: {
+            #if os(macOS)
+            Text(name).font(.round(.body, .medium))
+            #else
+            HStack(spacing: 4) { Text(name).lineLimit(1).font(.round(.body, .medium)); Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.secondary) }
+            #endif
         }
-        .dynamicTypeSize(...DynamicTypeSize.xLarge) // as the picker beside it
+        .tint(.primary).fixedSize().accessibilityLabel(say("range")).accessibilityValue(name)
+        .popover(isPresented: $picksDays) { DaysView().dynamicTypeSize(type) }
     }
 }
 
@@ -177,6 +219,8 @@ extension EnvironmentValues {
 struct Screen<Answer: Decodable & Sendable, Rows: View>: View {
     var query: Query
     var title: String
+    var isFirst = false
+    var hasTime = true
     @ViewBuilder var rows: (Answer) -> Rows
     @Environment(Desk.self) private var desk
     @Environment(\.isOnShow) private var isOnShow
@@ -214,7 +258,7 @@ struct Screen<Answer: Decodable & Sendable, Rows: View>: View {
             }
         }
         #if os(iOS)
-        .modifier(Over { TimeBar().padding(.horizontal, 20).padding(.vertical, 6) })
+        .toolbar { bar }
         #endif
         .refreshable { await desk.load(query, as: Answer.self) }
         .task(id: Turn(query: query, turn: desk.turn, isShown: isOnShow)) {
@@ -229,6 +273,24 @@ struct Screen<Answer: Decodable & Sendable, Rows: View>: View {
         .navigationTitle(title).smallTitle()
         .preference(key: Title.self, value: title)
     }
+
+    #if os(iOS)
+    /// On a Mac it is in the shells, which have a bar of their own.
+    @ToolbarContentBuilder private var bar: some ToolbarContent {
+        if isFirst {
+            ToolbarItem(placement: .topBarLeading) { TimeMenu() }
+            if desk.machine != nil { ToolbarItem(placement: .topBarLeading) { MachineChip() } }
+            ToolbarItem(placement: .topBarTrailing) { if let toSettings { MoreMenu(settings: toSettings) } }
+        } else {
+            if let machine = desk.machine {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 0) { Text(title).font(.headline); Text(machine).font(.caption).foregroundStyle(.secondary) }.lineLimit(1).accessibilityElement(children: .combine)
+                }
+            }
+            if hasTime { ToolbarItem(placement: .topBarTrailing) { TimeMenu() } }
+        }
+    }
+    #endif
 }
 
 /// For the panel, which has no bar of the system that would show it.
@@ -237,36 +299,25 @@ struct Title: PreferenceKey {
     static func reduce(value: inout String, nextValue: () -> String) { let next = nextValue(); if !next.isEmpty { value = next } }
 }
 
-/// The system's cards over our colours.
+/// The system's cards over our colours, no wider than a line can be read. On a Mac the system sees to that itself.
 struct Cards: ViewModifier {
     @Environment(\.isInPanel) private var isInPanel
+    @State private var side: CGFloat? // nothing: what the system leaves
 
     func body(content: Content) -> some View {
         content.formStyle(.grouped).scrollContentBackground(.hidden)
             #if os(iOS)
+            .contentMargins(.horizontal, side, for: .scrollContent)
+            .onGeometryChange(for: CGFloat?.self) { $0.size.width > 760 ? (($0.size.width - 720) / 2).rounded() : nil } action: { side = $0 }
             .listSectionSpacing(12)
             .contentMargins(.top, 4, for: .scrollContent)
+            .modifier(Edge())
             #else
             .contentMargins(.top, isInPanel ? -12 : 0, for: .scrollContent)
             #endif
             .background { if !isInPanel { Aurora() } }
     }
 }
-
-#if os(iOS)
-/// A bar under the system's one, with the same blur behind it.
-private struct Over<Bar: View>: ViewModifier {
-    @ViewBuilder var bar: Bar
-    @State private var isOver = false // rows, which could be read through the bar
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            content.safeAreaBar(edge: .top, spacing: 0) { bar }.scrollEdgeEffectStyle(isOver ? .hard : .soft, for: .top)
-                .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top > 8 } action: { isOver = $1 }
-        } else { content.safeAreaInset(edge: .top, spacing: 0) { bar.background(.bar) } }
-    }
-}
-#endif
 
 /// The colours behind every page: they stay put while it scrolls.
 struct Aurora: View {

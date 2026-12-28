@@ -95,6 +95,12 @@ class TestHTTPServer(unittest.TestCase):
         self.assertIn("offset", cfg)
         self.assertTrue(all("label_en" in z for z in cfg["zones"]))
 
+        tools = json.loads(self._get("/api/tools")[1])
+        used = [x["used"] for x in tools["read"]]
+        self.assertTrue(any(used) and used == sorted(used, reverse=True))  # the ones in use first
+        self.assertEqual({x["id"] for x in tools["read"] if x["checked"]}, {"antigravity", "claude", "codex", "cursor", "grok"})
+        self.assertEqual({x["name"] for x in tools["read"]} & {x["name"] for x in tools["unread"]}, set())
+
         # Custom date range HTTP endpoint + 400 validation on reversed dates
         st, body = self._get("/api/overview?range=custom&from=2026-11-20&to=2026-11-25")
         self.assertEqual(st, 200)

@@ -1,14 +1,14 @@
-/* Tally: figures over a chart, and a table of the models under them. The overview and the cache page are both this. */
+/* Tally: figures over a chart, and tables of the models, machines and tools under them. The overview and the full pages are made of these. */
 
 import { inPanel } from "./app.js";
 import { fold } from "./buckets.js";
 import { esc, fmtBucket, fmtRound } from "./format.js";
 import { shows } from "./flow.js";
 import { limitsCard } from "./limits.js";
-import { FIGURES, figureName, figureText, isUsed, order, overTime, shortName, sumOf, waitsInSpeed } from "./figures.js";
+import { FIGURES, figureName, figureText, fitting, isUsed, order, overTime, shortName, sumOf, waitsInSpeed } from "./figures.js";
 import { t } from "./i18n.js";
 import { icon } from "./icons.js";
-import { card, colour, isSilent, lacksPrice, machineName, money, num, row, syncText } from "./parts.js";
+import { card, colour, isSilent, machineName, money, num, row, syncText, wantsPrice } from "./parts.js";
 import { COLOURED, prefs } from "./prefs.js";
 
 /* Where a colour stands in a bar, from the bottom. */
@@ -16,7 +16,7 @@ const SLOTS = [...COLOURED, "other"];
 const companyName = (m) => (m.provider === "other" ? t("company.other") : m.providers[0] || m.provider);
 const SMALL = 0.01;
 
-function companies(d) {
+export function companies(d) {
   const found = new Map();
   for (const m of d.by_model) {
     if (!found.has(m.provider)) found.set(m.provider, { id: m.provider, name: companyName(m), models: [] });
@@ -53,7 +53,8 @@ function figure(id, x) {
 
 export const cells = (ids, x) => ids.map((id) => {
   const [text, unit] = figure(id, x);
-  return num(text, { name: figureName(id), unit, cls: id === "cost" && x.unpriced && !x.cost ? "warn" : id === "speed" && waitsInSpeed(x) ? "waits" : "" });
+  const lacks = id === "cost" && x.unpriced && !x.cost;
+  return num(text, { name: figureName(id), unit, cls: lacks ? (x.unpriced > (x.nameless || 0) ? "warn" : "quiet") : id === "speed" && waitsInSpeed(x) ? "waits" : "" });
 });
 
 /** More than four in a row of a small phone run into each other. */
@@ -69,7 +70,8 @@ function nice(n) {
 const wide = (text) => [...text].reduce((n, c) => n + (c > "\u2e80" ? 12 : 6.6), 0);
 const fix = (n) => Number(n.toFixed(1));
 
-function chart(ctx, id, models, width) {
+/** quiet: only the bars and a few dates. */
+function chart(ctx, id, models, width, quiet) {
   const { d, ui } = ctx;
   const { line } = FIGURES[id];
   const { unit, bars } = fold(d);
@@ -79,13 +81,13 @@ function chart(ctx, id, models, width) {
     x.at = x.sums.map(({ n }) => n);
   }
   const height = width < 560 ? 170 : 210;
-  const [top, foot] = [12, 22];
+  const [top, foot] = [quiet ? 4 : 12, 22];
   const totals = bars.map((_, i) => series.reduce((n, x) => n + (x.at[i] || 0), 0));
   const most = id === "hit" ? Number(series.some((x) => x.at.some((n) => n !== null))) : line ? Math.max(0, ...series.flatMap((x) => x.at)) : Math.max(...totals);
   if (!most) return { html: "" };
-  const high = nice(most);
-  const ticks = [high / 2, high].map((n) => [n, fmtRound(figureText(id, n))]);
-  const left = Math.ceil(Math.max(...ticks.map(([, text]) => wide(text)))) + 8;
+  const high = quiet ? most : nice(most);
+  const ticks = quiet ? [] : [high / 2, high].map((n) => [n, fmtRound(figureText(id, n))]);
+  const left = quiet ? 0 : Math.ceil(Math.max(...ticks.map(([, text]) => wide(text)))) + 8;
   const step = (width - left) / bars.length;
   const x = (i) => fix(left + step * (i + 0.5));
   const y = (n) => fix(height - foot - (n / high) * (height - foot - top));
@@ -94,7 +96,7 @@ function chart(ctx, id, models, width) {
 
   /* [middle, width, lower edge, upper edge] for each colour of each bar, also where it has none, so that every one of
      them can move from what was there before. */
-  const w = fix(Math.max(2, Math.min(24, step - Math.min(3, step / 4))));
+  const w = fix(Math.max(2, Math.min(24, step - Math.min(3, step / 4)), quiet ? Math.min(40, step * 0.4) : 0));
   const own = SLOTS.map((slot) => series.find((s) => s.slot === slot)?.at);
   const marks = [];
   const ends = []; // the colour on top of each bar
@@ -128,11 +130,13 @@ function chart(ctx, id, models, width) {
   const names = [];
   let free = 0; // where the next name may start
   const every = Math.ceil(bars.length / Math.max(2, Math.floor((width - left) / 76)));
-  for (let i = 0; i < bars.length; i += every) {
+  const last = bars.length - 1;
+  const named = quiet ? [...new Set([0, Math.round(last / 2), last])] : [...bars.keys()].filter((i) => i % every === 0);
+  for (const i of named) {
     const text = fmtBucket(bars[i], unit);
     const half = wide(text) / 2;
     const middle = Math.min(Math.max(x(i), half), width - half);
-    if (middle - half < free) continue;
+    if (middle - half < free || (quiet && i && i < last && middle + half + 8 > width - wide(fmtBucket(bars[last], unit)))) continue;
     free = middle + half + 8;
     names.push(`<text x="${fix(middle)}" y="${height - 5}" text-anchor="middle">${esc(text)}</text>`);
   }
@@ -145,7 +149,7 @@ function chart(ctx, id, models, width) {
   return { plot, html: `<div class="plot" data-key="plot" data-trend data-left="${left}" tabindex="0" role="slider" aria-label="${esc(figureName(id))}" aria-valuemin="0" aria-valuemax="${bars.length - 1}" aria-valuenow="${now}" aria-valuetext="${esc(`${when} ${spoken}`)}">
     <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" aria-hidden="true">
       ${ticks.map(([n, text]) => `<line x1="${left}" x2="${width}" y1="${y(n)}" y2="${y(n)}"/><text x="0" y="${y(n) + 4}">${esc(text)}</text>`).join("")}
-      <line x1="${left}" x2="${width}" y1="${height - foot}" y2="${height - foot}"/>
+      ${quiet ? "" : `<line x1="${left}" x2="${width}" y1="${height - foot}" y2="${height - foot}"/>`}
       ${names.join("")}<g class="marks">${drawn}</g>${at >= 0 && line ? `<line class="cursor" x1="${x(at)}" x2="${x(at)}" y1="${top}" y2="${height - foot}"/><g class="at">${own.map((ns, k) => ((ns?.[at] ?? null) === null ? "" : dot(at, k, ns[at], 4))).join("")}</g>` : ""}
     </svg>
     ${at >= 0 ? `<div class="tip" style="${side}"><p>${esc(when)}</p>${used.map((s) => `<p><i class="dot" style="--c:${s.colour}"></i>${esc(s.name)}<b>${esc(text(s))}</b></p>`).join("") || `<p>${esc(t("chart.none"))}</p>`}${total && `<p>${esc(t("total"))}<b>${esc(total)}</b></p>`}</div>` : ""}
@@ -155,25 +159,28 @@ function chart(ctx, id, models, width) {
 /** What stands in the large figure. On its way to another one its unit can come and go: 100 K, 500. */
 export const inside = (id, [text, unit]) => esc(text || "–") + (unit ? `<small>${id === "speed" ? `<i>${esc(t("unit.tokens"))}</i>` : ""}${esc(unit)}</small>` : "");
 
-function head(ctx, view, ids, by, pick, withChart, withKey) {
+function head(ctx, view, ids, by, pick, withChart, withKey, follows) {
+  const quiet = view === "overview";
   const models = pick ? pick.models : ctx.d.by_model;
   const sum = pick ? sumOf(models) : ctx.d.totals;
   const across = Math.min(ids.length, Math.max(least(ctx, ids.length), Math.floor(ctx.width / 150)));
   const at = ids.indexOf(by);
-  const choice = withChart && ids.length > 1;
+  const choice = (withChart || follows) && ids.length > 1;
   const lack = pick && ids.some((id) => id === "speed" || id === "first") && !sum.times[3] && sum.tokens
     ? `<p class="note">${esc(t(waitsInSpeed(sum) ? "times.whole" : "times.none"))}</p>` : "";
   const key = withKey ? `<p class="key">${seriesOf(models).map((x) => `<span><i class="dot" style="--c:${x.colour}"></i>${esc(x.name)}</span>`).join("")}</p>` : "";
-  const { html, plot } = withChart ? chart(ctx, by, models, ctx.width - (ctx.width < 560 ? 24 : 32)) : { html: "" };
+  const { html, plot } = withChart ? chart(ctx, by, models, ctx.width - (ctx.width < 560 ? 24 : 32), quiet) : { html: "" };
   shows({ plot, figures: ids.map((id) => ({
     id, n: !isUsed(sum) || (id === "cost" && !sum.cost) ? null : FIGURES[id].of(sum),
     html: (n) => inside(id, id === "cost" ? [money({ ...sum, cost: n }), ""] : FIGURES[id].show(n)),
   })) });
+  const all = ids.map((id) => figure(id, sum));
+  const two = quiet && ids.length < 3;
   return `<section class="card top-card" data-key="figures">
     ${pick ? `<div class="only" data-key="only"><h2>${esc(pick.name)}</h2>${pick.model ? `<button type="button" class="link" data-act="model" data-val="${esc(pick.model.id)}">${esc(t("act.details"))}</button>` : ""}<button type="button" class="gear" data-act="pick" data-val="" aria-label="${esc(t("filter.clear", { name: pick.name }))}">${icon("close")}</button></div>` : ""}
-    <div class="figures" data-key="row"${choice ? ` role="radiogroup" aria-label="${esc(t("figures"))}"` : ""} style="--n:${across};--rows:${Math.ceil(ids.length / across)};--x:${at % across};--y:${Math.floor(at / across)}">${choice ? '<i class="mark"></i>' : ""}${ids.map((id) => {
-      const parts = figure(id, sum);
-      const inner = `<span>${esc(shortName(id, view))}</span><b${parts[0].length > 7 ? ' class="long"' : ""}>${inside(id, parts)}</b>`;
+    <div class="figures${two ? " two" : ""}" data-key="row"${choice ? ` role="radiogroup" aria-label="${esc(t("figures"))}"` : ""} style="--n:${across};--rows:${Math.ceil(ids.length / across)};--x:${at % across};--y:${Math.floor(at / across)}${two ? `;--fit:${fitting(all, ctx.width)}px` : ""}">${choice ? '<i class="mark"></i>' : ""}${ids.map((id, i) => {
+      const parts = all[i];
+      const inner = `<span>${esc(shortName(id, view))}</span><b${!two && parts[0].length > 7 ? ' class="long"' : ""}>${inside(id, parts)}</b>`;
       return choice ? `<button type="button" role="radio" aria-checked="${id === by}" tabindex="${id === by ? 0 : -1}" data-act="by" data-val="${id}">${inner}</button>` : `<div>${inner}</div>`;
     }).join("")}</div>
     ${withChart ? html + key : ""}${lack}
@@ -197,7 +204,7 @@ function modelTable(ctx, ids, view) {
   const line = (m, dot) => row({ act: "pick", val: "m:" + m.id, title: m.label, dot: dot && colour(m.provider), pressed: pick === "m:" + m.id, cells: cells(ids, m), cls: dot ? "" : "under-company" });
   const list = (key, models, dot) => {
     const rows = models.map((m) => ({ m, sum: m })).sort(best).map((x) => x.m);
-    const small = rows.filter((m) => m.cost < SMALL * d.totals.cost && m.tokens < SMALL * d.totals.tokens && pick !== "m:" + m.id && !lacksPrice(m));
+    const small = rows.filter((m) => m.cost < SMALL * d.totals.cost && m.tokens < SMALL * d.totals.tokens && pick !== "m:" + m.id && !wantsPrice(m));
     const some = rows.length > 3 && small.length > 1;
     const open = ui.open.has(key);
     const more = some ? `<li data-key="more:${esc(key)}"><button type="button" class="row fewer ${dot ? "" : "under-company"}" data-act="fold" data-val="${esc(key)}" aria-expanded="${open}">${esc(open ? t("less") : t("models.more", { n: small.length }))}</button></li>` : "";
@@ -207,7 +214,7 @@ function modelTable(ctx, ids, view) {
     ? companies(d).map((c) => ({ ...c, sum: sumOf(c.models) })).sort(best).map((c) => `<ul class="rows" data-key="c:${esc(c.id)}">${c.models.length === 1 ? line(c.models[0], true)
       : row({ act: "pick", val: "c:" + c.id, title: c.name, dot: colour(c.id), pressed: pick === "c:" + c.id, cells: cells(ids, c.sum), cls: "company" }) + list(c.id, c.models, false)}</ul>`).join("")
     : `<ul class="rows" data-key="all">${list("all", d.by_model, true)}</ul>`;
-  const missing = ids.includes("cost") ? d.by_model.filter(lacksPrice) : [];
+  const missing = ids.includes("cost") ? d.by_model.filter(wantsPrice) : [];
   const note = missing.length ? `<p class="note">${esc(t("price.missing"))} ${missing.map((m) => `<button type="button" class="link" data-act="model" data-val="${esc(m.id)}">${esc(m.label)}</button>`).join(" ")}</p>` : "";
   const waits = body.includes('"num waits"') ? `<p class="note">${esc(t("speed.waits"))}</p>` : "";
   return card({
@@ -217,9 +224,10 @@ function modelTable(ctx, ids, view) {
 }
 
 function machineTable(ctx, ids) {
-  return card({
+  const machines = ctx.d.by_device.filter((x) => isUsed(x) || isSilent(x));
+  return !machines.length ? "" : card({
     id: "machines", title: t("part.machines"), heads: ids.map(figureName), ...layout(ctx, ids.length),
-    rows: ctx.d.by_device.filter((x) => isUsed(x) || isSilent(x)).map((x) => row({
+    rows: machines.map((x) => row({
       ...(x.id && x.state !== "account" ? { act: "device", pressed: ctx.s.device === x.id } : {}), val: x.id, title: machineName(x),
       sub: x.state === "account" ? esc(t("account.note")) : isSilent(x) ? esc(syncText(x)) : "", warn: isSilent(x), cells: cells(ids, x),
     })),
@@ -227,7 +235,7 @@ function machineTable(ctx, ids) {
 }
 
 function toolTable(ctx, ids) {
-  return card({
+  return !ctx.d.by_agent.length ? "" : card({
     id: "tools", title: t("part.tools"), heads: ids.map(figureName), ...layout(ctx, ids.length),
     rows: ctx.d.by_agent.map((x) => row({ act: "agent", val: x.id, key: x.id + x.source, title: x.label, pressed: ctx.s.agent === x.id, cells: cells(ids, x) })),
   });
@@ -235,10 +243,13 @@ function toolTable(ctx, ids) {
 
 const TABLES = { limits: limitsCard, models: modelTable, machines: machineTable, tools: toolTable };
 
-/** view: whose choice of figure and order this is. ids: figures, in order. parts: what stands on the page, in order. */
-export function board(ctx, view, ids, parts) {
-  const pick = picked(ctx);
-  const by = ids.includes(prefs.by[view]) ? prefs.by[view] : ids[0];
-  const key = parts.includes("chart") && !(parts.includes("models") && prefs.grouped);
-  return head(ctx, view, ids, by, pick, parts.includes("chart"), key) + parts.filter((x) => TABLES[x]).map((x) => TABLES[x](ctx, ids, view)).join("");
+/** The figure that is picked, for the chart and what stands under it. */
+export const figureOf = (view, ids) => (ids.includes(prefs.by[view]) ? prefs.by[view] : ids[0]);
+
+/** view: whose choice of figure and order this is. ids: figures, in order. parts: what stands on the page, in order. between: under the chart, and in the figure picked there. */
+export function board(ctx, view, ids, parts, between = "") {
+  const key = parts.includes("chart") && parts.includes("models") && !prefs.grouped;
+  return head(ctx, view, ids, figureOf(view, ids), picked(ctx), parts.includes("chart"), key, !!between) + between + tables(ctx, view, ids, parts);
 }
+
+export const tables = (ctx, view, ids, parts) => parts.filter((x) => TABLES[x]).map((x) => TABLES[x](ctx, ids, view)).join("");

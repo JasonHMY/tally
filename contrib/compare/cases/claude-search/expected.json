@@ -1,0 +1,9 @@
+{
+  "tool": "claude",
+  "tokens": 12,
+  "why": "A server search is a request count. Only 10 input and 2 output are tokens.",
+  "source": [
+    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+    "https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool"
+  ]
+}

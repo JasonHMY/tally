@@ -1,0 +1,8 @@
+{
+  "tool": "codex",
+  "tokens": 12,
+  "why": "The provider total is 12, including the read and write details. Adding 4 writes to 10 input and 2 output would exceed that total.",
+  "source": [
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/protocol/src/protocol.rs#L2662-L2734"
+  ]
+}

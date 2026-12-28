@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..config import HOME
 from ..db import (
+    COPY_PREFIX,
     copy_sqlite_safe,
     insert_events,
     make_event,
@@ -73,8 +74,8 @@ def ingest(conn, db_path=None):
         return {"files": 1, "events": 0, "sessions": 0, "excluded": 0}
 
     try:
-        with tempfile.TemporaryDirectory(prefix="tv_dsbot_") as td:
-            snap = Path(td) / "dsbot_usage.sqlite"
+        with tempfile.TemporaryDirectory(prefix=COPY_PREFIX % os.getpid()) as td:
+            snap = Path(td) / "copy.db"
             copy_sqlite_safe(target, snap, timeout=5)
             src = readonly_sqlite(snap, timeout=5)
             try:
@@ -100,7 +101,7 @@ def ingest(conn, db_path=None):
         if r["session"]
     ]
 
-    events = []
+    events, void = [], []
     seen_sessions = set()
     for r in call_rows:
         inp = int(r["input"] or 0)
@@ -108,6 +109,7 @@ def ingest(conn, db_path=None):
         cw = int(r["cache_write"] or 0)
         out = int(r["output"] or 0)
         if not (inp or cr or cw or out):
+            void.append(("dsbot:" + str(r["key"]),))  # still there and counts nothing: DS Bot took it back
             continue
         raw_prov = (r["provider"] or "").strip().lower()
         fallback_prov = _PROVIDER_MAP.get(raw_prov, raw_prov or "deepseek")
@@ -131,8 +133,8 @@ def ingest(conn, db_path=None):
         )
         seen_sessions.add(sid)
 
-    conn.execute("DELETE FROM events WHERE source='dsbot'")
-    conn.execute("DELETE FROM sessions WHERE source='dsbot'")
+    # A call that is no longer there was cleaned up, not taken back: what it said stays counted.
+    conn.executemany("DELETE FROM events WHERE id=?", void)
     insert_events(conn, events)
     upsert_sessions(conn, session_rows)
     meta_set_json(conn, "dsbot_sig_v1", sig)

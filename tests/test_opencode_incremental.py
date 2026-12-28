@@ -124,7 +124,7 @@ class TestOpenCodeIncremental(unittest.TestCase):
         self.conn.commit()
         self.assertNotIn("opencode:msg:m1", self._events())
 
-        # Source row deletion lowers counts -> full reconcile removes stale event.
+        # What OpenCode deletes later stays counted: the call was made.
         sc = sqlite3.connect(str(self.oc_db))
         sc.execute("DELETE FROM session_message WHERE id='m2'")
         sc.commit()
@@ -132,7 +132,7 @@ class TestOpenCodeIncremental(unittest.TestCase):
 
         opencode.ingest(self.conn, db_path=self.oc_db)
         self.conn.commit()
-        self.assertEqual(set(self._events()), {"opencode:s2"})
+        self.assertEqual(set(self._events()), {"opencode:msg:m2"})
 
     def test_times_written_as_text(self):
         sc = sqlite3.connect(str(self.oc_db))
@@ -198,7 +198,7 @@ class TestOpenCodeIncremental(unittest.TestCase):
         opencode.ingest(self.conn, db_path=other)
         self.conn.commit()
         rows = self._events()
-        self.assertEqual(set(rows), {"opencode:msg:om1"})
+        self.assertEqual(set(rows), {"opencode:msg:m1", "opencode:msg:om1"})
 
     @unittest.skipUnless(os.name == "posix" and os.geteuid(), "root and Windows may write there all the same")
     def test_a_folder_that_may_only_be_read(self):

@@ -5,11 +5,18 @@ import re
 from pathlib import Path
 
 from ..config import EFFORTS, HOME
-from ..db import EVENT_COLUMNS, insert_events, make_event, meta_json, meta_set, meta_set_json, upsert_sessions
+from ..db import EVENT_COLUMNS, insert_events, make_event, meta_get, meta_json, meta_set, meta_set_json, upsert_sessions
 from .utils import LineScan, dedupe_paths, env_paths, is_dsbot_temp_dir, iso_ms, openbot_account_paths, xdg_config_home
 
 CLAUDE_PROJECTS = HOME / ".claude/projects"
 T3_COMPACTION = "T3 Code (background compaction)"  # what T3 Code calls the fork it compacts a session in, and goes on with
+
+
+def _desktop_app_projects():
+    """The `.claude` that each agent session of Claude's desktop app has to itself, at one of two depths. The
+    `audit.jsonl` beside it repeats the same calls and is not read."""
+    sessions = HOME / "Library/Application Support/Claude/local-agent-mode-sessions"
+    return [path for pattern in ("*/*/local_*", "*/*/agent/local_*") for path in sorted(sessions.glob(pattern + "/.claude/projects"))]
 
 
 def discover_roots(projects_root=None):
@@ -25,6 +32,7 @@ def discover_roots(projects_root=None):
         xdg_config_home(HOME) / "claude/projects",
         HOME / ".config/claude/projects",
         *openbot_account_paths(HOME, "projects"),
+        *_desktop_app_projects(),
     ])
     return dedupe_paths(raw)
 
@@ -79,7 +87,8 @@ def parse_claude_usage(obj, session, fallback_ms, duration_ms=None, ttft_ms=None
         if isinstance(cache_creation, dict)
         else 0
     )
-    # Claude Code writes one line per content block of the same API response; dedup by response id.
+    # Claude Code writes one line per content block of the same API response; dedup by response id. In the
+    # logs this was checked with no id stood for two requests, so a second request under one id is not told apart.
     call_id = message.get("id") or obj.get("requestId") or obj.get("uuid")
     if not call_id:
         return None
@@ -114,7 +123,8 @@ def first_output_ms(obj):
 
 # Extra model runs inside one response. `usage` leaves them out of its totals; the "message" parts are in.
 _EXTRA_RUNS = ("advisor_message", "compaction")
-_TIME, _OUTPUT, _RAW, _ANSWERED = (EVENT_COLUMNS.split(", ").index(name) for name in ("time", "output", "raw_model", "fingerprint"))
+_SESSION, _RAW, _ANSWERED, _TIME, _INPUT, _OUTPUT, _DURATION = (EVENT_COLUMNS.split(", ").index(name) for name in (
+    "session", "raw_model", "fingerprint", "time", "input", "output", "duration_ms"))
 
 
 def extra_runs(obj, event):
@@ -148,15 +158,65 @@ def with_request(event, known):
     return event[:_RAW] + (text,) + event[_RAW + 1:]
 
 
-def with_what_is_known(conn, event):
-    """A resumed session copies earlier calls into its own file, but not when they were sent, and older versions not the
-    model asked for. Keep what is known."""
-    known = conn.execute("SELECT duration_ms, ttft_ms, raw_model FROM events WHERE id=? AND output=?", (event[0], event[_OUTPUT])).fetchone()
-    if not known:
-        return event
-    if event[-2] is None:
-        event = event[:-2] + tuple(known)[:2]
-    return with_request(event, known[2])
+# A session that goes on from another one begins with a copy of it: the same ids, times and `requestRef`, but marked with
+# `forkedFrom` and without the "api-request" line. How well a line shows whose call it is; 0 is a row from before this.
+COPY, UNMARKED, ASKED = 1, 2, 3
+FORK = "claude_fork:"  # and the session: which one it goes on from
+
+
+def claim(event, proof):
+    """Whose call it is and when it was: of two lines the greater one says so. First the better proof, then the earlier
+    line, which is the answer's first block, however many are still to come."""
+    return proof, -event[_TIME], event[_SESSION]
+
+
+def went_on_from(session, older, forks):
+    """Whether the session is a fork of the older one, or a fork of a fork. forks: {session: the one it says it is from}"""
+    seen = set()
+    while session in forks and session not in seen:
+        seen.add(session)
+        session = forks[session]
+        if session == older:
+            return True
+    return False
+
+
+def merged(one, other, forks):
+    """What two lines say of the same call, in whichever order they were read: (event, proof). The usage is the fullest
+    one, as an answer that is still coming writes down less."""
+    later = claim(*other) > claim(*one)
+    if one[1] == other[1] == COPY:  # two copies name different sessions, and one of these had the call from the other
+        later = (later or went_on_from(one[0][_SESSION], other[0][_SESSION], forks)) and not went_on_from(other[0][_SESSION], one[0][_SESSION], forks)
+    if later:
+        one, other = other, one
+    size = lambda event: (event[_OUTPUT], sum(event[_INPUT:_OUTPUT]), event[_INPUT:_OUTPUT])
+    fuller = one[0] if size(one[0]) >= size(other[0]) else other[0]
+    event = list(fuller)
+    event[_SESSION], event[_TIME], event[_RAW] = one[0][_SESSION], one[0][_TIME], one[0][_RAW]
+    if size(one[0]) == size(other[0]):  # a copy does not say when the call was sent
+        event[_DURATION:] = [max(filter(None, times), default=None) for times in zip(one[0][_DURATION:], other[0][_DURATION:])]
+    return with_request(tuple(event), other[0][_RAW]), one[1]
+
+
+def store(conn, found, forks):
+    """found: {id: (event, proof)}, each extra run after the response it belongs to."""
+    changed = []
+    for key, new in found.items():
+        row = conn.execute("SELECT %s, proof FROM events WHERE id=?" % EVENT_COLUMNS, (key,)).fetchone()
+        old = (tuple(row)[:-1], row["proof"]) if row else None
+        if old:
+            new = merged(new, old, forks)
+        owner = found.get(key.rpartition(":")[0])
+        if owner:
+            new = (new[0][:_SESSION] + (owner[0][_SESSION],) + new[0][_SESSION + 1:_TIME] + (owner[0][_TIME],) + new[0][_TIME + 1:], owner[1])
+        found[key] = new
+        if new != old:
+            changed.append(new)
+    insert_events(conn, [event for event, _ in changed])
+    conn.executemany("UPDATE events SET proof=? WHERE id=?", [(proof, event[0]) for event, proof in changed])
+    # Its extra runs may have been read before, from a copy.
+    conn.executemany("UPDATE events SET session=?1, time=?2, dirty=1 WHERE id>?3||':' AND id<?3||';' AND (session, time) IS NOT (?1, ?2)",
+                     [(event[_SESSION], event[_TIME], event[0]) for event, _ in changed])
 
 
 def _discover_claude_files(projects_root):
@@ -203,12 +263,21 @@ def ingest(conn, projects_root=None):
                 files.append(p)
     meta_set(conn, "claude_excluded_dsbot", excluded_dirs)
 
+    # A version from before `proof` keeps its place under v3 and lets the copy it reads last win. If it ran since, all is
+    # read again. A row that is replaced gets a new rowid.
+    older = str(conn.execute("SELECT MAX(rowid) FROM meta WHERE k GLOB 'claude_file_v3:*'").fetchone()[0])
+    if older != meta_get(conn, "claude_v3_seen"):
+        conn.execute("DELETE FROM meta WHERE k GLOB 'claude_file_v4:*'")
+        conn.execute("UPDATE events SET proof=0 WHERE source='claude' AND proof<>0")
+        meta_set(conn, "claude_v3_seen", older)
+    forks = {row[0][len(FORK):]: row[1] for row in conn.execute("SELECT k, v FROM meta WHERE k GLOB ?", (FORK + "*",))}
+
     total_events = 0
     seen_sessions = set()
     parents = {}
     done = 0
     for path in files:
-        key = "claude_file_v3:" + str(path)
+        key = "claude_file_v4:" + str(path)  # the marks of v3 stay, for a version that is taken back
         state = meta_json(conn, key) or {"offset": 0}
         try:
             # A rewritten (shrunk) file is simply read again: call ids are stable, so nothing is counted twice.
@@ -249,8 +318,11 @@ def ingest(conn, projects_root=None):
                     slot["title"] = title
                 continue
             slot["cwd"] = obj.get("cwd") or slot["cwd"]
-            if isinstance(obj.get("forkedFrom"), dict):
-                slot["parent"] = obj["forkedFrom"].get("sessionId") or slot["parent"]
+            origin = obj["forkedFrom"].get("sessionId") if isinstance(obj.get("forkedFrom"), dict) else None
+            slot["parent"] = origin or slot["parent"]
+            if origin and forks.get(session) != origin:
+                forks[session] = origin
+                meta_set(conn, FORK + session, origin)
             dur_ms = wait_ms = None
             req_ref = obj.get("requestRef")
             if req_ref:
@@ -262,12 +334,13 @@ def ingest(conn, projects_root=None):
                     if first_ms and first_ms > start_ms:
                         waits[str(req_ref)] = first_ms - start_ms
                 wait_ms = waits.get(str(req_ref))
-            event = parse_claude_usage(obj, session, fallback_ms, duration_ms=dur_ms, ttft_ms=wait_ms)
+            event = parse_claude_usage(obj, origin or session, fallback_ms, duration_ms=dur_ms, ttft_ms=wait_ms)
             if event:
+                proof = COPY if origin else ASKED if req_ref and str(req_ref) in req_starts else UNMARKED
                 for one in (event, *extra_runs(obj, event)):
-                    events[one[0]] = with_request(one, events[one[0]][_RAW] if one[0] in events else None)
+                    events[one[0]] = merged((one, proof), events[one[0]], forks) if one[0] in events else (one, proof)
 
-        insert_events(conn, [with_what_is_known(conn, event) for event in events.values()])
+        store(conn, events, forks)
         upsert_sessions(conn, [("claude", sid, v["title"], v["cwd"]) for sid, v in info.items()])
         tail_starts, tail_waits = (dict(list(d.items())[-64:]) for d in (req_starts, waits))
         meta_set_json(conn, key, dict(lines.mark, req_starts=tail_starts, waits=tail_waits))

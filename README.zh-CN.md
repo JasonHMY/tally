@@ -7,7 +7,7 @@
 
 <p align="center"><a href="./README.md">English</a> · 几台电脑合成一页 · Mac 应用和网页 · 十种语言 · 不用注册，不装别的东西</p>
 
-![总览：一周里每天、每个模型的金额（虚构数据）](./docs/screenshots/overview-zh.webp)
+![总览：总用量和折算金额、每日走势、几家公司，其余内容一点即达（虚构数据）](./docs/screenshots/overview-zh.webp)
 
 ## 开始用
 
@@ -43,11 +43,14 @@ uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally --demo
 
 ## 能看到什么
 
-- **总览**：金额、用量、速度、首次响应时间，按小时或按天，分到每家公司、每个模型。
+总览默认保持简洁：只显示总数（用量和折算金额）、走势、几家公司，其余内容一点即达。点开某家公司能展开旗下模型，点旁边的入口就能进入完整页面（也可以在设置里把任意板块固定到总览）：
+
+- **总览**：用量、折算金额、速度、首次响应时间，按小时或按天，分到每家公司、每个模型。
 - **额度**：每个套餐还剩多少、什么时候恢复、照现在的速度够不够用到那时。Claude Code 和 Codex 自己就能显示；别的工具要同一台电脑上装有 [T3 Code](https://github.com/pingdotgg/t3code) 或 [CodexBar](https://github.com/steipete/CodexBar)。
-- **型号**：每次回答里写着的具体型号。
+- **模型**：每个模型的用量，以及每次回答里写着的具体型号。
 - **会话**和**明细**：哪段对话、哪个项目用了多少，细到每一次请求。
 - **缓存**：多少输入来自缓存，钱花在了哪一部分。
+- **机器**和**工具**：按机器和按工具查看用量，并可直接查看哪些工具能读、哪些读不到。
 
 ### 具体型号
 
@@ -77,13 +80,21 @@ uvx --python 3.14 --from git+https://github.com/JasonHMY/tally tally --demo
 
 简体中文、繁體中文、English、日本語、한국어、Español、Français、Deutsch、Português (Brasil)、Русский，网页和应用都有，数字和日期也按各自的习惯写。打开时跟着浏览器的语言走。[改一句或添一种](./CONTRIBUTING.md#languages)（英文）。
 
+## 怎么算
+
+总用量等于没命中缓存的输入、读缓存、写缓存和输出之和（思考 token 算在输出里）。
+流式副本、分叉续接、计数器归零以及跨工具、跨机器的重复记录都会去重，一次模型调用只算一次。
+金额按每次调用的官方 API 刊例价计算，工具自己报了服务商实付金额时优先采用；完整规则和 30 个用例的横向对比见 [Tally 怎么算](./docs/counting.zh-CN.md)。
+
 ## 价格
 
-金额是同样的用量按各家 API 价格要花多少，不是你的订阅实际收了多少。价格在 [`prices.json`](./prices.json) 里，单位是每百万 token 多少美元，页面上也能改。没有价格的模型会标出来，不会当成免费。
+金额是同样的用量按各家 API 价格要花多少，不是你的订阅实际收了多少。[`prices.json`](./prices.json) 收录了 30 家服务商的 231 个模型，单位是每百万 token 多少美元，每一条都写着出处和读取日期，页面上也能改。长提示加价、快速与低价模式、到某天才生效的价格、DeepSeek 的低价时段，都按厂商的价目表逐次计算；只用人民币标价的，按文件里那一个注明日期的央行中间价换算。没有价格的模型会标出来，不会当成免费。
 
 ## 支持的工具
 
-Claude Code、Codex、Cursor、Antigravity、Gemini CLI、Copilot CLI、Grok CLI、OpenCode、Cline、Roo Code、Kilo Code、Amp、Factory Droid、Devin、Goose、Kimi Code、Qwen Code、Mistral Vibe、OpenClaw、Hermes、Pi、OMP、DS Bot、GrokBot。日志位置和改位置的办法见[英文说明](./README.md#supported-tools)。
+Tally 可以从本地日志读取 **44 个工具**（27 个精确读取，17 个部分可读；另有 20 个读不到的工具列在应用里和 [docs/counting.zh-CN.md](./docs/counting.zh-CN.md#5-工具支持情况) 中）：
+
+Amp、Antigravity、Auggie、Cherry Studio、Claude Code、Cline、CodeBuddy、Codex、Command Code、Copilot (VS Code)、Copilot CLI、Cursor、DeepSeek Harness、Devin、DS Bot、Factory Droid、Gemini CLI、Goose、Grok、GrokBot、Hermes、iFlow CLI、Junie、Kilo CLI、Kilo Code、Kimi Code、MiCode、MiniMax Code、Mistral Vibe、Mux、OMP、Open WebUI、OpenClaw、OpenCode、Pi、Qoder、Qoder CN、Qwen Code、Roo Code、Step Code、WorkBuddy、ZCode、Zed、Zoo Code。日志位置和环境变量见[英文说明](./README.md#supported-tools)。
 
 ## 来源
 

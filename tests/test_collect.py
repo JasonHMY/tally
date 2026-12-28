@@ -69,6 +69,7 @@ class TestCollect(unittest.TestCase):
         self.interrupt = False
         self.dropped = 0
         self.redirects = 0
+        self.numbers = []
         self.status = lambda body: 200
 
         case = self
@@ -86,6 +87,7 @@ class TestCollect(unittest.TestCase):
                 for key, value in (("X-Tally-Push", "1"), ("Content-Type", "application/json"),
                                    ("Content-Encoding", "gzip")):
                     case.assertEqual(self.headers[key], value)
+                case.numbers.append(int(self.headers["X-Tally-Sent"]))
                 length = int(self.headers["Content-Length"])
                 if case.interrupt and len(case.batches) == 2:
                     self.rfile.read(length // 2)
@@ -154,6 +156,15 @@ class TestCollect(unittest.TestCase):
         self.assertEqual(self.batches, [(["1", "2"], ["a", "b"]), (["2"], ["a"]), ([], [])])
         self.assertEqual(self.saved["2"][10], 90)
         self.assertEqual(self.sessions["a"][2:], ["changed", "/p"])
+
+    def test_a_later_request_has_a_greater_number_and_a_retry_the_same(self):
+        self.hub()
+        db.insert_events(self.conn, [event(1)])
+        self.status = lambda body: 503 if len(self.batches) == 1 else 200
+        self.collect()
+        self.limits = [{"provider": "openai"}]
+        self.collect()
+        self.assertEqual(self.numbers, [1, 1, 2, 3])
 
     def test_limits_go_last_and_alone(self):
         self.hub()
@@ -439,6 +450,7 @@ class TestInstall(unittest.TestCase):
             run(script, "laptop", url)
             self.assertEqual((base / "current").resolve(), (base / "releases" / first).resolve())
             self.assertEqual((base / "current/collect.py").read_text(), "# first")
+            self.assertFalse((base / "current/contrib/compare").exists())
             job = plistlib.loads(plist.read_bytes())
             self.assertTrue(Path(job["ProgramArguments"][0]).is_absolute())
             self.assertEqual(job["ProgramArguments"][1:], ["-B", str(base / "current/collect.py"),

@@ -1,0 +1,10 @@
+{
+  "tool": "gemini",
+  "tokens": 16,
+  "why": "The recorded total is 10 prompt including 3 cached, plus 2 candidate and 4 thought tokens.",
+  "source": [
+    "https://github.com/google-gemini/gemini-cli/blob/65067659da4db7a7f354379b7aa118b3cf2b749a/packages/core/src/services/chatRecordingService.ts#L1171-L1197",
+    "https://github.com/google-gemini/gemini-cli/blob/65067659da4db7a7f354379b7aa118b3cf2b749a/packages/core/src/services/chatRecordingService.ts#L1075-L1090",
+    "https://ai.google.dev/api/generate-content#UsageMetadata"
+  ]
+}

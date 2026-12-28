@@ -255,7 +255,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
 
     def test_codex_fork_counts_only_its_own_calls(self):
         root = self.root / ".codex"
-        path = root / "sessions/2026/12/12/rollout-2026-12-12T15-10-16-01a268a8-b67d-73f3-b883-be8cc9ea4559.jsonl"
+        path = root / "sessions/2026/12/12/rollout-2026-12-12T05-10-00-01900000-1111-7000-8000-000000004559.jsonl"
         path.parent.mkdir(parents=True)
 
         def usage(inp, cached, out):
@@ -267,7 +267,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
 
         # The parent had already used 300M tokens; a fork's running total starts from there.
         path.write_text(
-            json.dumps({"timestamp": "2026-12-12T05:10:16Z", "type": "session_meta", "payload": {"forked_from_id": "p", "cwd": "/w"}}) + "\n"
+            json.dumps({"timestamp": "2026-12-12T05:10:00Z", "type": "session_meta", "payload": {"forked_from_id": "p", "cwd": "/w"}}) + "\n"
             + line(1, (300_077_000, 290_070_000, 1_000_200), (77_000, 70_000, 200)) + "\n"
         )
         conn = db.open_db(self.db_path)
@@ -282,13 +282,13 @@ class TestIngestorsSynthetic(unittest.TestCase):
             conn.close()
 
     def test_codex_calls_missing_from_the_log_come_from_t3_samples(self):
-        sid = "01a26938-a000-7dd1-a006-914dd59c9f32"
+        sid = "01900000-2222-7000-8000-000000000032"
         samples = self.root / "userdata/usage/codex-samples/636f646578"
         samples.mkdir(parents=True)
         (samples / (sid + ".jsonl")).write_text("\n".join([
             json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}}),
-            json.dumps({"type": "token_usage_record", "timestamp": "2026-12-16T07:37:31.566Z", "payload": {
-                "response_id": "resp_1", "usage": {"input_tokens": 274439, "cached_input_tokens": 270425, "output_tokens": 30}}}),
+            json.dumps({"type": "token_usage_record", "timestamp": "2026-12-16T00:00:00.000Z", "payload": {
+                "response_id": "resp_1", "usage": {"input_tokens": 250000, "cached_input_tokens": 240000, "output_tokens": 30}}}),
         ]) + "\n")
         conn = db.open_db(self.db_path)
         try:
@@ -297,7 +297,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
                 codex.ingest(conn)
                 codex.ingest(conn)
             rows = [tuple(r) for r in conn.execute("SELECT id, session, model, input, cache_read, output FROM events")]
-            self.assertEqual(rows, [("codex:sample:resp_1", sid, "gpt-6.3-astra", 4014, 270425, 30)])
+            self.assertEqual(rows, [("codex:sample:resp_1", sid, "gpt-6.3-astra", 10000, 240000, 30)])
         finally:
             conn.close()
 
@@ -305,7 +305,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
         if _stdlib_zstd is None:
             self.skipTest("needs compression.zstd")
         root = self.root / ".codex"
-        path = root / "sessions/2026/12/10/rollout-2026-12-10T01-00-00-01a268a8-b67d-73f3-b883-be8cc9ea4559.jsonl.zst"
+        path = root / "sessions/2026/12/10/rollout-2026-12-10T01-00-00-01900000-1111-7000-8000-000000004559.jsonl.zst"
         path.parent.mkdir(parents=True)
         text = "".join(json.dumps({"timestamp": "2026-12-10T01:00:00Z", "ordinal": n, "type": "event_msg", "payload": {
             "type": "token_count", "pad": os.urandom(400).hex(),
@@ -319,6 +319,32 @@ class TestIngestorsSynthetic(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT COUNT(*), COALESCE(SUM(output), 0) FROM events").fetchone()[:], (expected, expected))
         finally:
             conn.close()
+
+    def test_logs_of_xcode_and_the_claude_desktop_app(self):
+        """Read wherever the other logs are said to be, like OpenBot's account folders."""
+        assistant = self.root / "Library/Developer/Xcode/CodingAssistant/codex"
+        agents = self.root / "Library/Application Support/Claude/local-agent-mode-sessions/a/b"
+        rollout = assistant / "sessions/2026/12/28/rollout-2026-12-28T01-00-00-01900000-1111-7000-8000-000000004559.jsonl"
+        usage = {"input_tokens": 5, "output_tokens": 1}
+        said = {rollout: {"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": usage, "last_token_usage": usage}}}}
+        for n, folder in enumerate(("local_c", "agent/local_ditto_b")):
+            said[agents / folder / ".claude/projects/p/s.jsonl"] = {"type": "assistant", "message": {
+                "id": "msg_%d" % n, "model": "claude-opus-5-6", "usage": usage}}
+        for path, line in said.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(dict(line, timestamp="2026-12-28T01:00:00Z")) + "\n")
+        # Beside them, the app's own record of the same calls.
+        (agents / "local_c/audit.jsonl").write_text(json.dumps({"type": "assistant", "timestamp": "2026-12-28T01:00:00Z", "message": {
+            "id": "msg_audit", "model": "claude-opus-5-6", "usage": usage}}) + "\n")
+        env = {"TALLY_CODEX_DIR": str(self.root / "cx"), "TALLY_CLAUDE_DIR": str(self.root / "cl")}
+        with mock.patch.dict(os.environ, env), mock.patch.object(codex, "HOME", self.root), \
+                mock.patch.object(claude, "HOME", self.root), mock.patch.object(claude, "CLAUDE_PROJECTS", self.root / "none"), \
+                closing(db.open_db(self.db_path)) as conn:
+            codex.ingest(conn)
+            claude.ingest(conn)
+            rows = sorted(r[0] for r in conn.execute("SELECT id FROM events"))
+        self.assertEqual(rows, ["claude:msg_0", "claude:msg_1", "codex:01900000-1111-7000-8000-000000004559:%s:line0" % rollout.stem])
 
     def test_openbot_account_folders(self):
         """OpenBot keeps one log folder per login account: ids come and go, and no tool may read another's files."""
@@ -349,11 +375,11 @@ class TestIngestorsSynthetic(unittest.TestCase):
 
         def turn(prompt, usage):
             return json.dumps({
-                "timestamp": 1797299240, "timestamp_us": 1797299240813236, "method": "_x.ai/session/update",
+                "timestamp": 1797300000, "timestamp_us": 1797300000123456, "method": "_x.ai/session/update",
                 "params": {"sessionId": "sess-1", "update": {"sessionUpdate": "turn_completed", "prompt_id": prompt, "usage": usage}},
             }) + "\n"
 
-        one = {"inputTokens": 30869, "outputTokens": 396, "cachedReadTokens": 1536, "cacheCreationTokens": 0, "reasoningTokens": 383, "apiDurationMs": 5902, "costUsdTicks": 618100000}
+        one = {"inputTokens": 32000, "outputTokens": 400, "cachedReadTokens": 2000, "cacheCreationTokens": 0, "reasoningTokens": 380, "apiDurationMs": 6000, "costUsdTicks": 620000000}
         log = sess / "updates.jsonl"
         log.write_text(
             json.dumps({"method": "session/update", "params": {"update": {"content": "says \"usage\""}}}) + "\n"
@@ -371,9 +397,9 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual([r["id"] for r in rows], ["grok:sess-1:p1:grok-4.7-build", "grok:sess-1:p2:unknown"])
             self.assertIsNone(rows[1]["reported_cost"])
             first = rows[0]
-            self.assertEqual((first["input"], first["cache_read"], first["output"]), (29333, 1536, 396))
-            self.assertAlmostEqual(first["reported_cost"], 0.06181)
-            self.assertEqual((first["duration_ms"], first["time"], first["model"]), (5902, 1797299240813, "grok-4.7"))
+            self.assertEqual((first["input"], first["cache_read"], first["output"]), (30000, 2000, 400))
+            self.assertAlmostEqual(first["reported_cost"], 0.062)
+            self.assertEqual((first["duration_ms"], first["time"], first["model"]), (6000, 1797300000123, "grok-4.7"))
             self.assertEqual(tuple(conn.execute("SELECT title, project FROM sessions").fetchone()), ("Fix build", "/work/app"))
         finally:
             conn.close()
@@ -556,13 +582,16 @@ class TestIngestorsSynthetic(unittest.TestCase):
         try:
             opencode.ingest(conn, db_path=oc_db)
             conn.commit()
-            rows = {r["session"]: dict(r) for r in conn.execute("SELECT * FROM events WHERE source='opencode'")}
-            self.assertEqual(rows["s1"]["model"], "big-pickle")
-            self.assertEqual(rows["s1"]["kind"], "turn")
-            self.assertEqual(rows["s1"]["output"], 129)
-            self.assertEqual(rows["s2"]["model"], "beam-free")
-            self.assertEqual(rows["s2"]["kind"], "session")
-            self.assertEqual(rows["s2"]["output"], 150)
+            rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM events WHERE source='opencode'")}
+            turn, rest, only = rows["opencode:msg:m1"], rows["opencode:s1"], rows["opencode:s2"]
+            self.assertEqual(turn["model"], "big-pickle")
+            self.assertEqual(turn["kind"], "turn")
+            self.assertEqual(turn["output"], 129)
+            # s1's total holds more than its one message: 7630-7547, 2176-1792, (42+90)-(39+90)
+            self.assertEqual((rest["input"], rest["cache_read"], rest["output"]), (83, 384, 3))
+            self.assertEqual(only["model"], "beam-free")
+            self.assertEqual(only["kind"], "session")
+            self.assertEqual(only["output"], 150)
         finally:
             conn.close()
 
@@ -692,12 +721,14 @@ class TestIngestorsSynthetic(unittest.TestCase):
             conn.commit()
             self.assertEqual(res["events"], 2)
             self.assertEqual(res["excluded"], 1)
-            rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM events WHERE source='pi'")}
-            self.assertEqual(rows[f"pi:{sid}:e1"]["model"], "swe-2.1")
-            self.assertEqual(rows[f"pi:{sid}:e1"]["provider"], "devin")
-            self.assertIsNone(rows[f"pi:{sid}:e1"]["reported_cost"])
-            self.assertEqual(rows[f"pi:{sid}:cmp1"]["kind"], "compaction")
-            self.assertEqual(rows[f"pi:{sid}:cmp1"]["model"], "swe-2.1")
+            # an id is "pi:<entry>:<time>": the session has its own column
+            rows = {r["id"].split(":")[1]: dict(r) for r in conn.execute("SELECT * FROM events WHERE source='pi'")}
+            self.assertEqual({r["session"] for r in rows.values()}, {sid})
+            self.assertEqual(rows["e1"]["model"], "swe-2.1")
+            self.assertEqual(rows["e1"]["provider"], "devin")
+            self.assertIsNone(rows["e1"]["reported_cost"])
+            self.assertEqual(rows["cmp1"]["kind"], "compaction")
+            self.assertEqual(rows["cmp1"]["model"], "swe-2.1")
             srow = conn.execute("SELECT title, project FROM sessions WHERE source='pi' AND id=?", (sid,)).fetchone()
             self.assertEqual(srow["title"], "Review auth refactor PR")
             self.assertEqual(srow["project"], "/Users/demo/projects/DS Bot")
@@ -722,18 +753,18 @@ class TestIngestorsSynthetic(unittest.TestCase):
             res2 = pi.ingest(conn, sessions_root=pi_root)
             conn.commit()
             self.assertEqual(res2["events"], 1)
-            e2 = conn.execute("SELECT * FROM events WHERE id=?", (f"pi:{sid}:e2",)).fetchone()
+            e2 = conn.execute("SELECT * FROM events WHERE id LIKE 'pi:e2:%'").fetchone()
             self.assertEqual(e2["model"], "claude-opus-5-5")
             self.assertEqual(e2["provider"], "anthropic")
             self.assertEqual(e2["cache_write_1h"], 600)
             self.assertAlmostEqual(e2["reported_cost"], 0.42, places=6)
 
-            # Shrink/rewrite log keeping only initial e1 -> stale cmp1 & e2 must be purged
+            # Shrink/rewrite log keeping only initial e1 -> what was counted stays
             log.write_text("\n".join(initial_lines[:4]) + "\n", encoding="utf-8")
             pi.ingest(conn, sessions_root=pi_root)
             conn.commit()
-            remaining = [r["id"] for r in conn.execute("SELECT id FROM events WHERE source='pi'")]
-            self.assertEqual(remaining, [f"pi:{sid}:e1"])
+            remaining = [r["id"].split(":")[1] for r in conn.execute("SELECT id FROM events WHERE source='pi'")]
+            self.assertEqual(sorted(remaining), ["cmp1", "e1", "e2"])
         finally:
             conn.close()
 
@@ -752,17 +783,18 @@ class TestIngestorsSynthetic(unittest.TestCase):
             (root / "p/cut.jsonl").write_text(said(2), encoding="utf-8")
             pi.ingest(conn, sessions_root=root)
             counted = [r[0] for r in conn.execute("SELECT id FROM events WHERE calls>0 ORDER BY id")]
-            self.assertEqual(counted, ["pi:cut:m2", "pi:gone:m1", "pi:gone:m2", "pi:kept:m1", "pi:kept:m2"])
+            self.assertEqual(counted, ["pi:cut:m1", "pi:cut:m2", "pi:gone:m1", "pi:gone:m2", "pi:kept:m1", "pi:kept:m2"])
             for other in (3, 45):  # another file of the same size, and one that is longer
                 (root / "p/cut.jsonl").write_text(said(other) + (said(6) if other > 9 else ""), encoding="utf-8")
                 os.utime(root / "p/cut.jsonl", (other, other))
                 pi.ingest(conn, sessions_root=root)
                 counted = [r[0] for r in conn.execute("SELECT id FROM events WHERE calls>0 AND session='cut' ORDER BY id")]
-                self.assertEqual(counted, ["pi:cut:m3"] if other == 3 else ["pi:cut:m45", "pi:cut:m6"])
+                self.assertEqual(counted, ["pi:cut:m1", "pi:cut:m2", "pi:cut:m3"] +
+                                 ([] if other == 3 else ["pi:cut:m45", "pi:cut:m6"]))
             (root / "p/cut.jsonl").write_text("", encoding="utf-8")
             pi.ingest(conn, sessions_root=root)
             pi.ingest(conn, sessions_root=root)
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE calls>0").fetchone()[0], 4)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE calls>0").fetchone()[0], 9)
 
     def test_antigravity_gen_metadata_per_step_fingerprints(self):
         def _varint(v):
@@ -1037,7 +1069,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
                 "type": "say",
                 "say": "api_req_started",
                 "text": json.dumps({
-                    "request": "Current Working Directory (/workspace/web-app)\nhello",
+                    "request": "Current Working Directory (/typed/by/hand)\nhello",
                     "tokensIn": 1200,
                     "tokensOut": 350,
                     "cacheWrites": 500,
@@ -1046,6 +1078,12 @@ class TestIngestorsSynthetic(unittest.TestCase):
                 }),
             },
         ]), encoding="utf-8")
+
+        # The folder comes from the extension's history, not from the request's text.
+        history = self.root / "cline/state/taskHistory.json"
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps([{"id": "1795000001000", "cwdOnTaskInitialization": "/workspace/web-app"}]),
+                           encoding="utf-8")
 
         roo_tasks = self.root / "roo" / "tasks" / "1795000005000"
         roo_tasks.mkdir(parents=True)
@@ -1156,7 +1194,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
         root = self.root / "projects"
         (root / "p").mkdir(parents=True)
         own = {"type": "message", "input_tokens": 2, "output_tokens": 50}
-        advisor = {"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 186121, "output_tokens": 9046}
+        advisor = {"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 180000, "output_tokens": 9000}
         line = json.dumps({
             "type": "assistant", "sessionId": "s",  # no timestamp: both use the file's time
             "message": {"id": "m1", "model": "claude-opus-5-5", "usage": {
@@ -1169,7 +1207,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
             rows = [tuple(r) for r in conn.execute("SELECT id, model, input, output, session FROM events ORDER BY id")]
             self.assertEqual(conn.execute("SELECT COUNT(DISTINCT time) FROM events").fetchone()[0], 1)
         self.assertEqual(rows, [("claude:m1", "claude-opus-5-5", 4, 100, "s"),
-                                ("claude:m1:1", "claude-fable-5-2", 186121, 9046, "s")])
+                                ("claude:m1:1", "claude-fable-5-2", 180000, 9000, "s")])
 
     def test_claude_model_asked_for_and_effort(self):
         """What was asked for is kept apart from what answered, and a copy of the call that lacks it takes nothing away."""
@@ -1244,7 +1282,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertIn(c2 / "projects", roots)
 
         cx = self.root / "custom_codex"
-        with mock.patch.dict(os.environ, {"CODEX_HOME": str(cx)}, clear=False):
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(cx)}, clear=False), mock.patch.object(codex, "HOME", self.root):
             self.assertEqual(codex._resolve_roots(), [cx])
 
     def test_omp_ingestor_separate_from_pi(self):

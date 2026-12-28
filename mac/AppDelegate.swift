@@ -200,7 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             new.title = "Tally"
             new.contentMinSize = NSSize(width: 720, height: 480)
             sight.watch(new)
-            new.setContentSize(NSSize(width: 1180, height: 800))
+            new.setContentSize(NSSize(width: 900, height: 800))
             new.center()
             new.setFrameAutosaveName("Tally")
             (window, sights.window) = (new, sight)
@@ -260,16 +260,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if case .failed = source.state { source.start() } else { desk.turn += 1 }
     }
 
-    @objc private func pick(_ item: NSMenuItem) { turn(to: Tab.allCases[(Int(item.keyEquivalent) ?? 1) - 1]) }
+    @objc private func pick(_ item: NSMenuItem) { turn(to: Place.way(to: Page.menu[(Int(item.keyEquivalent) ?? 1) - 1])) }
 
-    private func turn(to tab: Tab) {
+    private func turn(to way: [Place]) {
         let isInPanel = panel?.isOpen == true
         if !isInPanel { openWindow() }
-        (isInPanel ? sights.panel : sights.window)?.tab = tab
+        (isInPanel ? sights.panel : sights.window)?.path = way
+    }
+
+    /// A widget was pressed.
+    func application(_ app: NSApplication, open urls: [URL]) {
+        guard let way = urls.compactMap({ Place.way(to: $0) }).first else { return }
+        openWindow()
+        sights.window?.path = way
     }
 
     @objc private func search() {
-        turn(to: .sessions)
+        turn(to: [.page(.sessions)])
         Task { // the field comes with the page
             for _ in 0..<20 {
                 if let window = NSApp.keyWindow, let field = window.contentView?.superview?.searchField { window.makeFirstResponder(field); return }
@@ -305,7 +312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             (t("Paste"), #selector(NSText.paste(_:)), "v"), (t("Select All"), #selector(NSText.selectAll(_:)), "a"), nil,
             (say("search.sessions"), #selector(search), "f"),
         ])
-        add(t("View"), Tab.allCases.enumerated().map { ($1.name, #selector(pick), String($0 + 1)) } + [nil, (t("Reload"), #selector(reload), "r")])
+        add(t("View"), Page.menu.enumerated().map { ($1.name, #selector(pick), String($0 + 1)) } + [nil, (t("Reload"), #selector(reload), "r")])
         NSApp.windowsMenu = add(t("Window"), [
             (t("Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m"), (t("Close"), #selector(NSWindow.performClose(_:)), "w"),
         ])

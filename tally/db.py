@@ -1,9 +1,14 @@
 """SQLite storage layer for Tally."""
 
+import ctypes
 import json
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
+import time
+import weakref
 from pathlib import Path
 
 from . import config as _cfg
@@ -40,8 +45,22 @@ def upsert_sql(extra_cols=(), dirty=1):
 
 
 INSERT_SQL = upsert_sql()
+INSERT_NEW_SQL = "INSERT OR IGNORE INTO events (%s, dirty) VALUES (%s, 1)" % (EVENT_COLUMNS, ",".join("?" * len(_COLS)))
 
 MAX_EVENT_DURATION_MS = 86_400_000  # 24h upper bound to guard against corrupt timestamps
+MAX_TOKENS, MAX_COST = 10**12, 10**6  # what the hub takes (hub.valid_event)
+MAX_TIME_MS = 10**14
+
+# sessions.dirty: 0 sent, 1 due, 2 refused. Or due, and a name was taken back: the hub is told to drop its own.
+TAKEN_BACK = {"title": 4, "project": 5}
+NO_NAME = " "  # what such a name goes out as: an empty one never wipes what the hub has
+SENT_SESSION = "source, id, %s, %s" % tuple(
+    "CASE WHEN dirty=%d AND %s='' THEN ' ' ELSE %s END" % (due, column, column) for column, due in TAKEN_BACK.items())
+# Up to 2.4.2 these could hold what was typed: a title made of the first message, a folder found in a message's text.
+UNTRUSTED = {
+    "title": ("kimi", "gemini_cli", "qwen_code", "opencode", "copilot"),
+    "project": ("cline", "roo_code", "kilo_code"),
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -65,7 +84,8 @@ CREATE TABLE IF NOT EXISTS events (
     ttft_ms INTEGER,
     device TEXT NOT NULL DEFAULT '',
     calls INTEGER NOT NULL DEFAULT 1,
-    dirty INTEGER NOT NULL DEFAULT 1
+    dirty INTEGER NOT NULL DEFAULT 1,
+    proof INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_events_dirty ON events(dirty) WHERE dirty=1;
 CREATE INDEX IF NOT EXISTS idx_events_time ON events(time);
@@ -119,8 +139,11 @@ def init_db(db_path=None, keep=False):
         conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
     else:
         conn.executescript(SCHEMA)
-        if "calls" not in {r[1] for r in conn.execute("PRAGMA table_info(events)")}:
-            conn.execute("ALTER TABLE events ADD COLUMN calls INTEGER NOT NULL DEFAULT 1")
+        known = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+        # proof: how well a reader knows whose call it is (ingest/claude.py). It never leaves the machine.
+        for name, default in (("calls", 1), ("proof", 0)):
+            if name not in known:
+                conn.execute("ALTER TABLE events ADD COLUMN %s INTEGER NOT NULL DEFAULT %d" % (name, default))
     if not keep and current_ver == SCHEMA_VERSION:
         # Only local caches re-normalize data behind the collector's back.
         rows = conn.execute("SELECT DISTINCT model, provider FROM events").fetchall()
@@ -132,6 +155,8 @@ def init_db(db_path=None, keep=False):
                     "UPDATE events SET model=?, provider=?, dirty=1 WHERE model=? AND provider=?",
                     (norm, true_prov, raw_model, raw_provider),
                 )
+    if not keep:
+        forget_released_names(conn)
     conn.commit()
     conn.close()
 
@@ -170,9 +195,16 @@ def meta_set_json(conn, key, obj):
 
 
 def insert_events(conn, rows):
-    rows = list(rows)
+    rows = [r for r in rows if r[9]]  # no time: not a row, see make_event
     if rows:
         conn.executemany(INSERT_SQL, rows)
+
+
+def insert_new_events(conn, rows):
+    """For a copy of a call (a fork, a restored session): whoever had it first keeps it."""
+    rows = [r for r in rows if r[9]]
+    if rows:
+        conn.executemany(INSERT_NEW_SQL, rows)
 
 
 SECRET = re.compile(
@@ -199,11 +231,29 @@ def upsert_sessions(conn, rows):
             "INSERT INTO sessions (source, id, title, project) VALUES (?,?,?,?) "
             "ON CONFLICT(source, id) DO UPDATE SET "
             "title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE title END, "
-            "project = CASE WHEN excluded.project <> '' THEN excluded.project ELSE project END, dirty = 1 "
+            "project = CASE WHEN excluded.project <> '' THEN excluded.project ELSE project END, "
+            "dirty = CASE WHEN dirty = 4 AND excluded.title = '' THEN 4 "
+            "WHEN dirty = 5 AND excluded.project = '' THEN 5 ELSE 1 END "
             "WHERE (excluded.title <> '' AND excluded.title <> title) "
             "OR (excluded.project <> '' AND excluded.project <> project)",
             cleaned,
         )
+
+
+def take_back(conn, column, where, params=()):
+    """Empty the title or project of sessions, here and then at the hub."""
+    conn.execute("UPDATE sessions SET %s='', dirty=%d WHERE %s<>'' AND %s" % (column, TAKEN_BACK[column], column, where),
+                 params)
+
+
+def forget_released_names(conn):
+    """Once: what may hold typed words is emptied, and the readers fill in what they trust. True when it was now."""
+    if conn.execute("SELECT 1 FROM meta WHERE k='released_names'").fetchone():
+        return False
+    for column, sources in UNTRUSTED.items():
+        take_back(conn, column, "source IN (%s)" % ",".join("?" * len(sources)), sources)
+    conn.execute("INSERT INTO meta (k, v) VALUES ('released_names', '1')")
+    return True
 
 
 def keep_rows(conn):
@@ -224,11 +274,28 @@ def _sanitize_ms(value):
         return None
     try:
         ms = int(round(float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if ms <= 0 or ms > MAX_EVENT_DURATION_MS:
         return None
     return ms
+
+
+def _count(value):
+    """A token count as written, nothing being 0. Raises for what no counter can have."""
+    number = int(value or 0)
+    if not 0 <= number <= MAX_TOKENS or (isinstance(value, float) and number != value):
+        raise ValueError("not a token count")
+    return number
+
+
+def amount(value):
+    """A price as written, or None for anything that is none."""
+    try:
+        value = None if value is None else float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if value is not None and 0 <= value <= MAX_COST else None
 
 
 def make_event(
@@ -251,17 +318,24 @@ def make_event(
     duration_ms=None,
     ttft_ms=None,
 ):
-    """Construct one row tuple for `events` in exact column order."""
-    inp = max(0, int(input_tokens or 0))
-    cr = max(0, int(cache_read or 0))
-    cw = max(0, int(cache_write or 0))
-    out = max(0, int(output or 0))
-    cw1 = min(max(0, int(cache_write_1h or 0)), cw)
+    """Construct one row tuple for `events` in exact column order.
+
+    Every reader's rows come through here. With a number no counter can have, or without a time, the row comes out with
+    no time and no numbers, and `insert_events` leaves it out: that one row, not the run.
+    """
+    try:
+        inp, cr, cw, out, cw1 = map(_count, (input_tokens, cache_read, cache_write, output, cache_write_1h))
+        ms = int(ms or 0)
+        if not 0 < ms < MAX_TIME_MS:
+            raise ValueError("not a time")
+    except (TypeError, ValueError, OverflowError):
+        inp = cr = cw = out = cw1 = ms = 0
+    cw1 = min(cw1, cw)
     raw = str(model if raw_model is None else raw_model).strip()
     fp = str(raw if fingerprint is None else fingerprint).strip() or raw
     canon = canonical_model(model or fp or raw)
     true_provider = infer_provider(canon, fallback=provider)
-    rc = None if reported_cost is None else max(0.0, float(reported_cost))
+    rc = amount(reported_cost)
     dur = _sanitize_ms(duration_ms)
     ttft = _sanitize_ms(ttft_ms)
     if dur is not None and ttft is not None and ttft > dur:
@@ -276,7 +350,7 @@ def make_event(
         raw,
         fp,
         kind,
-        int(ms or 0),
+        ms,
         inp,
         cr,
         cw,
@@ -288,19 +362,142 @@ def make_event(
     )
 
 
-def _open_ro(path, timeout):
-    """A tool that has quit leaves its database without the files SQLite keeps next to it. SQLite makes them again even
-    to read, and where it may not (the App Store's sandbox), it has to be told that nobody writes."""
-    uri = Path(os.path.abspath(str(path))).as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+SQLITE_WAIT = 0.5  # the most another tool's database is waited for; after that it is left for the next run
+
+
+def _signature(path):
+    """What would change if somebody wrote to the database while it was being copied."""
+    found = []
+    for name in (path, path + "-wal", path + "-journal"):
+        try:
+            st = os.stat(name)
+            found.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            found.append(None)
+    return found
+
+
+# The private copy's folder, and the process that made it: what a killed run left is told apart by it. Every copy is `copy.db`.
+COPY_PREFIX = "tally_db_%d_"
+COPY_FILE = re.compile(r"copy\.db(\.tmp)?(-wal|-shm|-journal)?")
+
+
+def _alive(pid):
+    if os.name == "nt":  # os.kill would interrupt it there
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if handle:
+            kernel.CloseHandle(handle)
+        return bool(handle) or kernel.GetLastError() == 5  # not ours to open
     try:
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-        return conn
-    except sqlite3.OperationalError as e:
-        conn.close()
-        if "locked" in str(e) or os.path.exists(str(path) + "-wal"):
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+    return True
+
+
+def sweep_copies():
+    """Remove the copies of other tools' databases that runs no longer alive have left in the temporary folder."""
+    try:
+        found = list(os.scandir(tempfile.gettempdir()))
+    except OSError:
+        return
+    for entry in found:
+        made = re.fullmatch(r"tally_db_(\d+)_.*", entry.name)
+        if made and entry.is_dir(follow_symlinks=False) and not _alive(int(made[1])):
+            try:
+                left = os.listdir(entry.path)
+                if all(map(COPY_FILE.fullmatch, left)):  # with anything else in it, it is not one of ours
+                    for name in left:
+                        os.unlink(os.path.join(entry.path, name))
+                    os.rmdir(entry.path)
+            except OSError:
+                pass
+
+
+def _clonefile():
+    """macOS copies a file on APFS without writing its bytes again."""
+    try:
+        call = ctypes.CDLL(None, use_errno=True).clonefile
+    except (OSError, AttributeError, TypeError):
+        return None
+    call.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+    return call
+
+
+_CLONE = _clonefile()
+
+
+def _copy_file(source, target):
+    if not (_CLONE and _CLONE(os.fsencode(source), os.fsencode(target), 0) == 0):
+        shutil.copyfile(source, target)
+    os.chmod(target, 0o600)
+
+
+class _Copy(sqlite3.Connection):
+    """A private copy of a database, thrown away with its connection."""
+
+    folder = ""
+
+    def close(self):
+        super().close()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+def _open_copy(path, wait):
+    """The files are copied as they are: SQLite never touches the other tool's folder and takes no lock there."""
+    deadline = time.monotonic() + wait
+    while True:
+        folder = tempfile.mkdtemp(prefix=COPY_PREFIX % os.getpid())
+        target = os.path.join(folder, "copy.db")
+        before = _signature(path)
+        try:
+            _copy_file(path, target)
+            for end in ("-wal", "-journal"):
+                if os.path.exists(path + end) and os.path.getsize(path + end):
+                    _copy_file(path + end, target + end)
+            if _signature(path) == before:
+                conn = sqlite3.connect(target, timeout=wait, factory=_Copy)
+                conn.folder = folder
+                weakref.finalize(conn, shutil.rmtree, folder, True)
+                return conn
+        except OSError as e:
+            if before[0] is None or not isinstance(e, FileNotFoundError):
+                shutil.rmtree(folder, ignore_errors=True)
+                raise sqlite3.OperationalError("unable to copy the database: %s" % type(e).__name__) from e
+        shutil.rmtree(folder, ignore_errors=True)
+        if time.monotonic() >= deadline:
+            raise sqlite3.OperationalError("the database is being written to")
+        time.sleep(0.05)
+
+
+def _open_ro(path, timeout):
+    """Open another tool's database without making a file in its folder.
+
+    While its owner runs, the log and the index beside it are there, and an ordinary read-only open makes nothing. A
+    tool that has quit leaves neither, and SQLite would make them again even to read: a private copy is read instead.
+    """
+    path = os.path.realpath(path)
+    wait = min(timeout, SQLITE_WAIT)
+    try:
+        running = os.path.getsize(path + "-wal") > 0 and os.path.exists(path + "-shm")
+    except OSError:
+        running = False
+    if running:
+        conn = sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=wait)
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return conn
+        except sqlite3.OperationalError as e:
+            conn.close()
+            if "locked" in str(e) or "busy" in str(e):
+                raise
+        except sqlite3.Error:
+            conn.close()
             raise
-    return sqlite3.connect(uri + "&immutable=1", uri=True, timeout=timeout)
+    return _open_copy(path, wait)
 
 
 def readonly_sqlite(path, timeout=5):

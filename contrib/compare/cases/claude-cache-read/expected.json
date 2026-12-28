@@ -1,0 +1,8 @@
+{
+  "tool": "claude",
+  "tokens": 4108,
+  "why": "4096 cached input, 10 fresh input and 2 output are disjoint.",
+  "source": [
+    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+  ]
+}

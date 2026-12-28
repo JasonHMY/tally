@@ -30,11 +30,11 @@ export function renderNames(ctx) {
   const rare = names.seen.filter((n) => tagOf(names, n) && (!s.model || n.model === s.model));
   const heads = [t("names.first"), t("names.last"), t("fig.calls")];
   const list = paged(ctx, "rare", rare.map((n) => row({
-    act: "name", val: nameKey(n), title: n.id, mark: word(n), dot: colour(n.provider), sub: facts([n.label]),
+    act: "name", val: nameKey(n), title: n.title, mark: word(n), dot: colour(n.provider), sub: facts([n.label]),
     cells: [fmtDay(n.first), fmtDay(n.last), fmtInt(n.calls)].map((text, i) => num(text, { name: heads[i] })),
   })), 6, 20);
   const used = paged(ctx, "names", names.names.map((n) => row({
-    act: "name", val: nameKey(n), title: n.id, mark: word({ ...seen.get(nameKey(n)), asked: n.asked }), dot: colour(n.provider), sub: facts(efforts(n)), cells: cells(FIGURES, n),
+    act: "name", val: nameKey(n), title: n.title, mark: word({ ...seen.get(nameKey(n)), asked: n.asked }), dot: colour(n.provider), sub: facts(efforts(n)), cells: cells(FIGURES, n),
   })), 15, 30);
   return (rare.length ? card({
     id: "rare", title: t("names.rare"), ...layout(ctx, 3), ...list, heads,

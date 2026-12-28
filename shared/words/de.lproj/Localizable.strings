@@ -82,3 +82,7 @@
 "There is no Tally at %@, or one from before 2.3." = "Unter %@ gibt es kein Tally oder nur eines vor 2.3.";
 "Hide Others" = "Andere ausblenden";
 "Show All" = "Alle einblenden";
+"%@ runs out in %@" = "%@ reicht noch %@";
+"%@: %@ left" = "%@: noch %@";
+"%@: %@" = "%@: %@";
+"%@ more" = "%@ weitere";

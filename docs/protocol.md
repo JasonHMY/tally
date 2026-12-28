@@ -24,7 +24,7 @@ A JSON array of exactly 18 values, in the order of `tally.db.EVENT_COLUMNS`:
 
 No `bool` where a number is asked for. No text of any conversation, no account names, no credentials, ever.
 
-One session record is `[source, id, title, project]`: strings, at most 40, 200, 80, 500.
+One session record is `[source, id, title, project]`: strings, at most 40, 200, 80, 500. An empty title or project never replaces one the hub has; one space takes the hub's away. A collector that sends no `X-Tally-Sent` is 2.4.2 or older: its titles of Kimi, Gemini CLI, Qwen Code, OpenCode and Copilot CLI and its folders of Cline, Roo Code and Kilo Code are not taken.
 
 ## Machine to hub
 
@@ -39,6 +39,11 @@ One session record is `[source, id, title, project]`: strings, at most 40, 200, 
 - The hub checks the whole request before writing, writes it in one transaction, and answers `200 {"ok": true, "events": n, "sessions": m}`. Any bad record: `400`, nothing written.
 - The sender clears its `dirty` marks only after that 200. Lost answer = same batch sent again = same ids = nothing counted twice.
 - A request with both lists empty is a heartbeat: it only moves the machine's last-seen time.
+- `X-Tally-Sent: n` numbers the requests of a machine, each greater than the last one the hub took. The answer then also has `after` (the number taken before this one), `copies` (a name for what the hub keeps of this machine) and `now` (the hub's clock, epoch ms).
+  - The last number again with the same content: `200`, it was done already. Any other number that is not greater: `409 {"error": "Conflict", "after": last}`, nothing written, and the sender goes on from `last`.
+  - `copies` has a new name (also after a gap in the numbers, which a hub sees whose backup was put back), or `after` is less than the sender's own last number (a backup was put back): the sender sends everything it has once more, after what is new, for at most three minutes in each run.
+  - Without the header, from a collector before the numbers: accepted as ever. Once the machine has used numbers, only ids that the hub does not know are added.
+- A record more than a day ahead of the hub's clock is refused like a bad one. The `400` carries `now`; the sender keeps the record until its time has come.
 
 ### What is left of each plan
 
@@ -50,9 +55,10 @@ A body may have one more key, `limits`: what the tools on this machine know abou
 ```
 
 - `provider` 1–40 characters, `name` 1–40, `plan` 0–40 (empty: not known). `at`: when the tool learned it, epoch ms.
-- 1 to 12 windows. `scope` 0–40: the models a window is only for, empty for the whole plan. `minutes` 1 … 527 040, `used` 0 … 100 percent, `resets` epoch ms, or null when it has not started.
+- 1 to 12 windows. `scope` 0–40: the models a window is only for, empty for the whole plan. `minutes` 1 … 527 040, `used` 0 … 100 percent, `resets` epoch ms, or null when it has not started. A window may have an `at` of its own, when it was read longer ago than the newest one.
+- Two more keys may be there. `seat`, 1 … 99: which of several accounts it is in T3 Code's own order, so that they are shown in that one. `before`, at most 8 pairs of epoch ms: when a week of this account would have ended that was broken off since, because the provider started the next one early, and an hour after that one began. What another machine read of such a week is out of date and is not shown. Read later than the second time, it is another account's. A hub before 2.5.2 refuses a list with any of these keys: update the hub first.
 - The list replaces what this machine sent before. It is sent by itself, after the usage, so that a hub from before this key refuses nothing else.
-- Nothing in it names an account. The hub takes two for the same one when their longest window starts again at the same time, to ten minutes, and keeps the newest number of each window.
+- Nothing in it names an account. The hub takes two for the same one when their longest window starts again at the same time, to ten minutes, or did before it was broken off, and keeps the newest number of each window.
 
 ## Files on the server itself
 
@@ -62,6 +68,6 @@ The hub treats those files as foreign input: regular files only, never through a
 
 ## At the hub
 
-- Rows are only added or updated, never deleted. An id that exists belongs to the machine that sent it first: only that machine can change its values, the same id from another one is ignored. A row whose numbers are all zero was taken back by its sender (it is counted under finer ids now) and counts as no call.
-- Rows of `cursor` and `grokbot` (`tally.config.ACCOUNT_SOURCES`) that a machine sends get the device `account`: each machine sees the same whole account. Rows from the server's own files stay the server's.
+- Rows are only added or updated, never deleted. When several machines sent the same id, one of them counts: the fullest of what each said last (input, cache read, cache write and output together), of equals the one that counted before, and only if none of them did, the one with the earliest `time`. So a call stays with its machine when another one sends a corrected time first; the time shown is the one of the owner's own latest copy. A machine changes only its own copy. A row whose numbers are all zero was taken back by its sender (it is counted under finer ids now) and counts as no call.
+- Rows of `cursor` and `grokbot` (`tally.config.ACCOUNT_SOURCES`) that a machine sends are shown under the device `account`: each machine sees the same whole account, and its fullest copy of a call counts as for all others. Rows from the server's own files stay the server's.
 - `devices.seen` = time of the last accepted push, or the mtime of `out/heartbeat` for the hub itself.

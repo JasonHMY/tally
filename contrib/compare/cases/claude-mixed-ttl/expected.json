@@ -1,0 +1,8 @@
+{
+  "tool": "claude",
+  "tokens": 6156,
+  "why": "4096 long and 2048 short writes partition the 6144 creation tokens. Add 10 fresh and 2 output once.",
+  "source": [
+    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+  ]
+}

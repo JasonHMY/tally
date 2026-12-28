@@ -16,31 +16,26 @@ import WidgetKit
     }
 }
 
-/// The five views, in the system's own bar: at the bottom of a phone, at the top or the side of an iPad.
+/// The first page and the way that was taken from it: on an iPad the same as on a phone.
 private struct Root: View {
-    @SceneStorage("tab") private var tab = Tab.overview
+    @SceneStorage("page") private var last = ""
+    @SceneStorage("tab") private var tab = "" // where 2.4 kept it: taken over once, and then empty for good
+    @State private var path: [Place] = []
     @State private var isSetting = false
 
     var body: some View {
-        TabView(selection: $tab) {
-            ForEach(Tab.allCases) { one in
-                SwiftUI.Tab(value: one) {
-                    NavigationStack {
-                        one.page
-                            .toolbar(removing: .title)
-                            .toolbar {
-                                ToolbarItem(placement: .topBarLeading) { MachinePicker() }
-                                ToolbarItem(placement: .topBarTrailing) {
-                                    Button { isSetting = true } label: { Label { Text(t("Settings")) } icon: { Image("settings").resizable().frame(width: 24, height: 24) } }
-                                }
-                            }
-                            .navigationDestination(for: Place.self) { $0.page }
-                    }
-                } label: { Label(one.name, image: one.rawValue) }
-            }
+        NavigationStack(path: $path) {
+            OverviewPage().toolbar(removing: .title).navigationDestination(for: Place.self) { $0.view }
         }
-        .tabViewStyle(.sidebarAdaptable)
         .environment(\.toSettings) { isSetting = true }
         .sheet(isPresented: $isSetting) { SettingsView { } }
+        .onOpenURL { url in if let way = Place.way(to: url) { (isSetting, path) = (false, way) } }
+        .onChange(of: tab, initial: true) {
+            guard !tab.isEmpty else { return }
+            if last.isEmpty, path.isEmpty { last = tab }
+            tab = ""
+        }
+        .onChange(of: last, initial: true) { if path.isEmpty, let page = Page(rawValue: last) { path = Place.way(to: page) } } // it may be known a moment later
+        .onChange(of: path) { last = if case .page(let page) = path.first { page.rawValue } else { "" } }
     }
 }

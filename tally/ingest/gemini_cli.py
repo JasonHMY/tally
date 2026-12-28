@@ -1,11 +1,25 @@
-"""Gemini CLI & Qwen Code ingestor: ~/.{gemini,qwen}/tmp/<project>/chats/session-*.json(l)."""
+"""Gemini CLI ingestor: ~/.gemini/tmp/<project>/chats/session-*.json(l), and the sub-agents in chats/<session>/.
+
+The same reader takes the session files Qwen Code wrote before 0.14 (qwen_code.py reads what it writes now).
+Checked against the source of google-gemini/gemini-cli (chatRecordingService.ts).
+"""
 
 import json
 from pathlib import Path
 
 from ..config import HOME
 from ..db import insert_events, make_event, meta_json, meta_set_json, upsert_sessions
-from .utils import dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms
+from .utils import (
+    BAD_ROW,
+    LineScan,
+    dedupe_paths,
+    env_paths,
+    file_signature,
+    is_dsbot_temp_dir,
+    iso_ms,
+    number,
+    read_json,
+)
 
 _FAMILIES = (
     {
@@ -13,16 +27,20 @@ _FAMILIES = (
         "label": "Gemini CLI",
         "default_provider": "google",
         "default_dir": ".gemini",
-        "env_vars": ("TALLY_GEMINI_DIR", "GEMINI_CLI_HOME"),
-        "sig_prefix": "gemini_cli_file_v1:",
+        "env_vars": ("TALLY_GEMINI_DIR",),
+        "home_vars": ("GEMINI_CLI_HOME",),  # stands in for the home folder: its data is in $VAR/.gemini
+        "sig_prefix": "gemini_cli_file_v2:",
+        "patterns": ("*/chats/session-*.json", "*/chats/session-*.jsonl", "*/chats/*/*.jsonl"),
     },
     {
         "id": "qwen_code",
         "label": "Qwen Code",
         "default_provider": "qwen",
         "default_dir": ".qwen",
-        "env_vars": ("TALLY_QWEN_DIR", "QWEN_CODE_HOME"),
-        "sig_prefix": "qwen_code_file_v1:",
+        "env_vars": ("TALLY_QWEN_DIR", "QWEN_CODE_HOME", "QWEN_HOME"),
+        "home_vars": (),
+        "sig_prefix": "qwen_code_file_v2:",
+        "patterns": ("*/chats/session-*.json", "*/chats/session-*.jsonl"),
     },
 )
 
@@ -35,6 +53,8 @@ def discover_roots(family, custom_root=None):
         raw = []
         for var in family["env_vars"]:
             raw.extend(env_paths(var))
+        for var in family["home_vars"]:
+            raw.extend(p / family["default_dir"] for p in env_paths(var))
         raw.append(HOME / family["default_dir"])
     out = []
     for item in dedupe_paths(raw):
@@ -45,20 +65,17 @@ def discover_roots(family, custom_root=None):
     return dedupe_paths(out)
 
 
-def _source_meta():
-    items = []
-    for fam in _FAMILIES:
-        items.append({
-            "id": fam["id"],
-            "label": fam["label"],
-            "paths_fn": (lambda f=fam: discover_roots(f)),
-            "missing": "无本地会话日志",
-            "missing_en": "No local session logs found",
-        })
-    return items
-
-
-SOURCE_META = _source_meta()
+SOURCE_META = [
+    {
+        "id": "gemini_cli",
+        "label": "Gemini CLI",
+        "paths_fn": lambda: discover_roots(_FAMILIES[0]),
+        "missing": "无本地会话日志",
+        "missing_en": "No local session logs found",
+        "checked": "code",
+        "partly": "Background calls (compression, checks, summaries) are not written to the session log.",
+    }
+]
 
 
 def _load_projects_map(tmp_root):
@@ -67,7 +84,7 @@ def _load_projects_map(tmp_root):
     if not pfile.is_file():
         return {}
     try:
-        data = json.loads(pfile.read_text(encoding="utf-8", errors="ignore"))
+        data = read_json(pfile)
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
@@ -85,7 +102,7 @@ def _load_projects_map(tmp_root):
 
 
 def _project_for_chat_file(path, tmp_root, projects_map):
-    proj_dir = path.parent.parent
+    proj_dir = tmp_root / path.relative_to(tmp_root).parts[0]
     marker = proj_dir / ".project_root"
     if marker.is_file():
         try:
@@ -104,12 +121,8 @@ def _split_gemini_tokens(tokens):
     """Split Gemini CLI `tokens` dict into mutually exclusive (input, cache_read, cache_write, output)."""
     if not isinstance(tokens, dict):
         return None
-    raw_in = max(0, int(tokens.get("input") or 0))
-    cached = max(0, int(tokens.get("cached") or 0))
-    out_raw = max(0, int(tokens.get("output") or 0))
-    thoughts = max(0, int(tokens.get("thoughts") or 0))
-    tool_tok = max(0, int(tokens.get("tool") or 0))
-    total = max(0, int(tokens.get("total") or 0))
+    raw_in, cached, out_raw, thoughts, tool_tok, total = (
+        number(tokens.get(k)) for k in ("input", "cached", "output", "thoughts", "tool", "total"))
 
     # Determine whether `cached` is already included inside `input` (standard Gemini API behavior).
     if total > 0 and (raw_in + cached + out_raw + thoughts + tool_tok) == total:
@@ -124,42 +137,37 @@ def _split_gemini_tokens(tokens):
     return inp, cached, 0, out
 
 
-def _read_session_payload(path):
-    """Parse either a single session JSON file or a JSONL session transcript."""
-    try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return None, []
-    stripped = text.strip()
-    if not stripped:
-        return None, []
-    if path.suffix.lower() == ".jsonl":
-        meta = {}
-        msgs = []
-        for line in stripped.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if "messages" in obj and isinstance(obj["messages"], list):
-                meta.update(obj)
-                msgs.extend(obj["messages"])
-            else:
-                msgs.append(obj)
-        return meta, msgs
-    try:
-        obj = json.loads(stripped)
-    except ValueError:
-        return None, []
-    if not isinstance(obj, dict):
-        return None, []
-    msgs = obj.get("messages")
-    return obj, msgs if isinstance(msgs, list) else []
+def _jsonl_parts(lines, meta):
+    """The messages in the lines added to a session log; what names the session goes into `meta`."""
+    for raw in lines:
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if isinstance(obj.get("$set"), dict):
+            obj = obj["$set"]  # a checkpoint may carry the whole list again: same ids, counted once
+        elif "id" in obj:
+            yield obj
+            continue
+        for key in ("sessionId", "summary", "model", "startTime"):
+            if obj.get(key):
+                meta[key] = str(obj[key])
+        if isinstance(obj.get("messages"), list):
+            yield from obj["messages"]
+
+
+def _call_id(conn, source, path, own, msg_id):
+    """The id released Tally gave this call: by the session for a .json file, by the file name for a .jsonl log.
+
+    A conversation moved from the one form to the other keeps the id it has here.
+    """
+    if path.parent.name != "chats":
+        return "%s:%s:%s" % (source, own, msg_id)
+    names = (path.stem, own) if path.suffix == ".jsonl" else (own, path.stem)
+    ids = ["%s:%s:%s" % (source, name, msg_id) for name in names]
+    return next((i for i in ids if conn.execute("SELECT 1 FROM events WHERE id=?", (i,)).fetchone()), ids[0])
 
 
 def _ingest_family(conn, family, custom_root=None):
@@ -172,83 +180,83 @@ def _ingest_family(conn, family, custom_root=None):
     for root in roots:
         projects_maps[root] = _load_projects_map(root)
         try:
-            for pattern in ("*/chats/session-*.json", "*/chats/session-*.jsonl"):
-                for p in sorted(root.glob(pattern)):
-                    if p.is_file():
-                        files.append((root, p))
+            for pattern in family["patterns"]:
+                files.extend((root, p) for p in sorted(root.glob(pattern)) if p.is_file())
         except OSError:
             continue
 
     source = family["id"]
-    agent = family["label"]
-    default_prov = family["default_provider"]
-    sig_prefix = family["sig_prefix"]
-
     total_events = 0
     seen_sessions = set()
     for root, path in files:
+        meta_key = family["sig_prefix"] + str(path)
+        state = meta_json(conn, meta_key)
+        meta = dict((state or {}).get("meta") or {})
         try:
-            sig = file_signature(path)
-        except OSError:
-            continue
-        meta_key = sig_prefix + str(path)
-        if meta_json(conn, meta_key) == sig:
-            continue
-
-        meta, messages = _read_session_payload(path)
-        if meta is None:
+            fallback_ms = int(path.stat().st_mtime * 1000)
+            if path.suffix == ".jsonl":
+                lines = LineScan(path, state or {"offset": 0})
+                if not lines.changed:
+                    continue
+                messages = _jsonl_parts(lines, meta)
+            else:
+                sig = file_signature(path)
+                if state and state.get("sig") == sig:
+                    continue
+                lines = None
+                meta = read_json(path)
+                if meta is None:
+                    continue
+                messages = meta.pop("messages", None) or []
+        except (OSError, ValueError, AttributeError, TypeError):
             continue
 
         project = _project_for_chat_file(path, root, projects_maps[root])
-        if is_dsbot_temp_dir(project):
-            meta_set_json(conn, meta_key, sig)
-            continue
-
-        sid = str(meta.get("sessionId") or meta.get("id") or path.stem)
-        title = str(meta.get("summary") or meta.get("title") or "").strip()
-        try:
-            fallback_ms = int(path.stat().st_mtime * 1000)
-        except OSError:
-            fallback_ms = 0
-
-        events = []
+        found = {}
         for idx, msg in enumerate(messages):
             if not isinstance(msg, dict):
                 continue
-            mtype = str(msg.get("type") or msg.get("role") or "").lower()
-            if mtype not in ("gemini", "assistant", "model", "qwen"):
+            if str(msg.get("type") or msg.get("role") or "").lower() not in ("gemini", "assistant", "model", "qwen"):
                 continue
-            split = _split_gemini_tokens(msg.get("tokens") or msg.get("usage"))
-            if split is None:
+            try:
+                split = _split_gemini_tokens(msg.get("tokens") or msg.get("usage"))
+            except BAD_ROW:
                 continue
-            inp, cr, cw, out = split
-            model = str(msg.get("model") or meta.get("model") or "unknown").strip() or "unknown"
-            msg_id = str(msg.get("id") or idx)
-            ts_ms = iso_ms(msg.get("timestamp")) or iso_ms(meta.get("startTime")) or fallback_ms
-            events.append(
-                make_event(
-                    "%s:%s:%s" % (source, sid, msg_id),
-                    source,
-                    sid,
-                    agent,
-                    default_prov,
-                    model,
-                    "turn",
-                    ts_ms,
-                    inp,
-                    cr,
-                    cw,
-                    out,
-                )
-            )
+            if split is not None:
+                found[str(msg.get("id") or idx)] = (msg, split)
 
-        if events:
-            conn.execute("DELETE FROM events WHERE source=? AND session=?", (source, sid))
+        own = str(meta.get("sessionId") or meta.get("id") or path.stem)
+        # A sub-agent's file lies in a folder named after the session that started it.
+        sid = own if path.parent.name == "chats" else path.parent.name
+
+        if not is_dsbot_temp_dir(project):
+            events = []
+            for msg_id, (msg, (inp, cr, cw, out)) in found.items():
+                events.append(
+                    make_event(
+                        _call_id(conn, source, path, own, msg_id),
+                        source,
+                        sid,
+                        family["label"],
+                        family["default_provider"],
+                        str(msg.get("model") or meta.get("model") or "unknown").strip() or "unknown",
+                        "turn",
+                        iso_ms(msg.get("timestamp")) or iso_ms(meta.get("startTime")) or fallback_ms,
+                        inp,
+                        cr,
+                        cw,
+                        out,
+                    )
+                )
             insert_events(conn, events)
-            upsert_sessions(conn, [(source, sid, title, project)])
-            total_events += len(events)
-            seen_sessions.add(sid)
-        meta_set_json(conn, meta_key, sig)
+            if events:
+                title = "" if sid != own else str(meta.get("summary") or "").strip()  # written by a model
+                upsert_sessions(conn, [(source, sid, title, project)])
+                total_events += len(events)
+                seen_sessions.add(sid)
+
+        kept = {k: meta[k] for k in ("sessionId", "summary", "model", "startTime") if k in meta}
+        meta_set_json(conn, meta_key, {**lines.mark, "meta": kept} if lines else {"sig": sig})
 
     return {
         "files": len(files),

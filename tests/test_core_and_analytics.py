@@ -52,7 +52,7 @@ class TestConfigAndPricing(unittest.TestCase):
             ("grok-bot-automation", "grok-bot-automation", "xai"),
             ("cursor-grok-4.6-high-fast", "grok-4.6", "xai"),
             ("grok-4.7-xhigh-fast", "grok-4.7", "xai"),
-            ("composer-2.5-fast", "composer-2.5", "cursor"),
+            ("composer-2.5-fast", "composer-2.5-fast", "cursor"),
         ]
         for raw, expected_model, expected_prov in cases:
             got = config.canonical_model(raw)
@@ -211,6 +211,77 @@ class TestAnalyticsAndDST(unittest.TestCase):
                 mock.patch.object(analytics, "zone_now", return_value=dt.datetime(2026, 10, 4, 23, 10)):  # half an hour is left out
             start = analytics.parse_range({"range": ["today"]})["start"]
             self.assertEqual(analytics.bucket_keys("hour", start, ()), ["2026-10-04 %02d" % hour for hour in range(24)])
+
+    def usage(self, *calls, **query):
+        """What the page gets of calls (id, epoch ms, tokens): the total, and the bars that have something."""
+        conn = db.open_db(self.db_path)
+        try:
+            conn.execute("DELETE FROM events")
+            db.insert_events(conn, [db.make_event(key, "claude", "s", "Claude Code", "anthropic", "claude-opus-5-5", "turn", ms, n, 0, 0, 0)
+                                    for key, ms, n in calls])
+            conn.commit()
+            args = {key.rstrip("_"): [value] for key, value in query.items()}
+            shown = analytics.build_overview(conn, args)
+            listed = analytics.build_calls(conn, args)
+            self.assertEqual((listed["totals"]["tokens"], sum(row["tokens"] for row in listed["rows"])), (shown["totals"]["tokens"],) * 2)
+            bars = [(bar["key"], sum(bar["by_model"].values())) for bar in shown["buckets"]]
+            return shown["totals"]["tokens"], [bar for bar in bars if bar[1]], len(bars)
+        finally:
+            conn.close()
+
+    def test_calls_of_a_clock_that_runs_ahead_wait_for_their_time(self):
+        """It is 23:20 on 12-01 in Brisbane. 5 tokens at 22:20, 1 at 23:40 which is this hour's bar, 10 at 01:20 tomorrow."""
+        now = dt.datetime(2026, 12, 1, 23, 20)
+        with mock.patch.dict(config.CONFIG, {"timezone": "Australia/Brisbane"}), mock.patch.object(analytics, "zone_now", return_value=now):
+            ms = config.zone_ms(now)
+            calls = ("a", ms - 3_600_000, 5), ("b", ms + 1_200_000, 1), ("c", ms + 7_200_000, 10)
+            for name in ("24h", "today", "7d", "30d", "all"):
+                total, bars, _ = self.usage(*calls, range=name)
+                self.assertEqual((total, sum(n for _, n in bars)), (6, 6), name)
+            self.assertEqual(self.usage(*calls, range="24h")[1:], ([("2026-12-01 22", 5), ("2026-12-01 23", 1)], 24))
+        with mock.patch.dict(config.CONFIG, {"timezone": "Australia/Brisbane"}), \
+                mock.patch.object(analytics, "zone_now", return_value=now + dt.timedelta(hours=2)):
+            self.assertEqual(self.usage(*calls, range="all")[:2], (16, [("2026-12-01", 6), ("2026-12-02", 10)]))
+
+    def test_the_widget_ends_where_the_overview_does(self):
+        """At 10:12 a call of 12:12 waits, in both."""
+        now = dt.datetime(2026, 12, 1, 10, 12)
+        with mock.patch.dict(config.CONFIG, {"timezone": "Australia/Brisbane"}), mock.patch.object(analytics, "zone_now", return_value=now):
+            self.assertEqual(self.usage(("a", config.zone_ms(now) + 7_200_000, 5), ("b", config.zone_ms(now), 2), range="today")[0], 2)
+            conn = db.open_db(self.db_path)
+            self.addCleanup(conn.close)
+            self.assertEqual(analytics.build_glance(conn)["days"][-1]["tokens"], {"anthropic": 2})
+
+    def test_the_hour_that_comes_twice_has_two_bars(self):
+        """In Los Angeles 01:15 on 2026-11-01 is at 08:15 UTC and, with the clock set back, at 09:15 UTC again."""
+        at = lambda *utc: int(dt.datetime(2026, *utc, tzinfo=dt.timezone.utc).timestamp() * 1000)
+        calls = ("a", at(11, 1, 7, 15), 4), ("b", at(11, 1, 8, 15), 1), ("c", at(11, 1, 9, 15), 2), ("d", at(11, 1, 10, 15), 8)
+        with mock.patch.dict(config.CONFIG, {"timezone": "America/Los_Angeles"}):
+            total, bars, count = self.usage(*calls, range="custom", from_="2026-11-01", to="2026-11-01")
+            self.assertEqual((total, count), (15, 25))
+            self.assertEqual([(key[:13], n) for key, n in bars], [("2026-11-01 00", 4), ("2026-11-01 01", 1), ("2026-11-01 01", 2), ("2026-11-01 02", 8)])
+            self.assertEqual(len({key for key, _ in bars}), 4)
+            for minute, seen in ((dt.datetime(2026, 11, 1, 1, 30), [4, 1]), (dt.datetime(2026, 11, 1, 1, 30, fold=1), [4, 1, 2])):
+                with mock.patch.object(analytics, "zone_now", return_value=minute):
+                    for name in ("today", "24h"):
+                        self.assertEqual([n for _, n in self.usage(*calls, range=name)[1]], seen)
+        with mock.patch.dict(config.CONFIG, {"timezone": "Australia/Lord_Howe"}):  # 01:30 to 02:00 twice, from 14:30 and 15:00 UTC
+            total, bars, count = self.usage(("a", at(4, 4, 14, 45), 1), ("b", at(4, 4, 15, 15), 2), range="custom", from_="2026-04-05", to="2026-04-05")
+            self.assertEqual((total, [n for _, n in bars], count), (3, [1, 2], 25))
+
+    def test_very_small_amounts_are_added_before_they_are_rounded(self):
+        """Three days of one token at $0.40 a million: $0.0000004 each and $0.0000012 together."""
+        day = 1796083200000
+        conn = db.open_db(self.db_path)
+        try:
+            db.insert_events(conn, [db.make_event(str(n), "claude", "s", "Claude Code", "anthropic", "claude-opus-5-5", "turn",
+                                                  day + n * 86_400_000, 1, 0, 0, 0, reported_cost=0.0000004) for n in range(3)])
+            shown = analytics.build_overview(conn, {"range": ["custom"], "from": ["2026-11-30"], "to": ["2026-12-05"]})
+        finally:
+            conn.close()
+        bars = sum(cost for bar in shown["buckets"] for cost in bar["cost_by_model"].values())
+        for value in (bars, shown["totals"]["cost"], shown["totals"]["cost_parts"]["input"], shown["by_model"][0]["cost"]):
+            self.assertAlmostEqual(value, 0.0000012, places=12)
 
     def test_the_name_of_the_zone(self):
         for chosen, name in (("Australia/Sydney", "Australia/Sydney"), ("UTC", "UTC"), ("UTC+08:00", ""), ("Mars/Olympus", "")):

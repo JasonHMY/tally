@@ -1,0 +1,8 @@
+{
+  "tool": "claude",
+  "tokens": 12,
+  "why": "One response used 10 input and 2 output tokens.",
+  "source": [
+    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+  ]
+}

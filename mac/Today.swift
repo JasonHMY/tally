@@ -11,9 +11,10 @@ extension Overview {
         }
     }
 
-    /// Of the window that has the least left.
+    /// Of the window that has the least left. What was read long ago only counts where nothing newer is known.
     private var left: Double? {
         let now = Date.now.timeIntervalSince1970 * 1000
-        return Snapshot(generated_at: now, midnight: 0, limits: limits, days: []).plans(at: now).flatMap(\.windows).map(\.left).min()
+        let plans = plans(now), known = plans.filter { !$0.isOld }
+        return (known.isEmpty ? plans : known).flatMap(\.windows).map(\.left).min()
     }
 }

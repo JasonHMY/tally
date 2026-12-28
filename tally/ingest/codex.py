@@ -1,6 +1,29 @@
-"""Codex CLI / Desktop ingestor: .jsonl + .jsonl.zst, chronological order, DS Bot exclusion."""
+"""Codex CLI / Desktop ingestor: .jsonl + .jsonl.zst, chronological order, DS Bot exclusion.
+
+A call is one response. Where the log has a `token_usage_record` for it, the response's id tells it apart; older lines
+only have the thread's running total, which is compared with the other files of the session and with the sessions it
+was forked from or that were forked from them, never with the file's own later lines (the total starts again). A fork
+copies its parent's records with its calls; they give the copy the response's id, so whichever file is read first counts
+the call and the other does not.
+
+Not handled, as the event id names the file a call was read from:
+- two machines with overlapping copies of one history (one has a session's first file, the other only a later one that
+  repeats it) each send the shared calls, and the hub adds both;
+- in the one re-read after an upgrade, a file that repeats a file already gone is counted beside the rows that one left;
+- a fork of a fork that names no grandparent, with the fork between them gone, counts the grandparent's calls again;
+- a response counted from its record alone has the record's id until its `token_count` is read, then that line's. A
+  copy of the log cut between the two, on a second machine, keeps the first id, and the hub counts both. Not seen in
+  the logs of two Macs. Waiting for the turn to end before counting a record would close it, and lose the last call of
+  a process that died there;
+- a deleted log that is restored takes back what was added in its place (`_give_back`) only on the machine whose
+  database holds those rows. What was added on another machine is counted twice, unless it is taken out there first;
+- a `token_count` followed in the same turn by the record of another response with the same numbers is taken for that
+  response. Codex writes the record first; the other order is only there in case a version does not.
+A `token_count` with `last_token_usage` but no `total_token_usage` is not counted: Codex writes both or neither.
+"""
 
 import glob
+import hashlib
 import io
 import json
 import os
@@ -25,6 +48,7 @@ from ..config import HOME
 from ..db import (
     insert_events,
     make_event,
+    meta_get,
     meta_json,
     meta_set,
     meta_set_json,
@@ -32,6 +56,7 @@ from ..db import (
     upsert_sessions,
 )
 from . import plans
+from .claude import _MODEL_NAME, request_text
 from .utils import (
     LineScan,
     dedupe_paths,
@@ -45,6 +70,12 @@ from .utils import (
 
 SESSION_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 STATE_NUM_RE = re.compile(r"state_(\d+)\.sqlite$")
+# The names Codex gives its rollouts, some with a second thread's id after the first.
+_ROLLOUT = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-%s(_%s)?" % ((SESSION_RE.pattern[1:-1],) * 2))
+_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_EFFORT = re.compile(r"\w{1,20}", re.ASCII)
+# `service_tier` as Codex records it (its "fast" is asked for as "priority"), in the words of the mark on the model.
+_TIERS = {"priority": "fast", "fast": "fast", "ultrafast": "ultrafast", "flex": "flex"}
 
 def _resolve_roots(codex_root=None):
     """Every CODEX_HOME on this machine. TALLY_CODEX_DIR may list several, separated by commas."""
@@ -56,7 +87,8 @@ def _resolve_roots(codex_root=None):
             break
     # Other tools' account folders have a `sessions` too; only Codex sorts its own by year.
     years = openbot_account_paths(HOME, "sessions/[0-9][0-9][0-9][0-9]")
-    return dedupe_paths((found or [HOME / ".codex"]) + [p.parent.parent for p in years])
+    xcode = sorted(HOME.glob("Library/Developer/Xcode/CodingAssistant/codex"))  # the home of Xcode's assistant
+    return dedupe_paths((found or [HOME / ".codex"]) + [p.parent.parent for p in years] + xcode)
 
 
 SOURCE_META = [
@@ -136,6 +168,16 @@ def _stat_mark(st):
     return [int(st.st_mtime_ns), int(st.st_size)]
 
 
+def _safe_id(text):
+    """Ids go to the hub. What does not look like one goes as a hash of itself."""
+    text = str(text)
+    return text if _ID.fullmatch(text) else "h" + hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _model_name(value):
+    return value if isinstance(value, str) and _MODEL_NAME.fullmatch(value) else None
+
+
 def _base_rollout_id(path):
     """Canonical filename stem shared between foo.jsonl and foo.jsonl.zst."""
     name = Path(path).name
@@ -143,7 +185,7 @@ def _base_rollout_id(path):
         name = name[:-4]
     if name.endswith(".jsonl"):
         name = name[:-6]
-    return name
+    return name if _ROLLOUT.fullmatch(name) else "rollout-" + _safe_id(" " + name)  # never as it stands
 
 
 def _discover_rollout_files(codex_dirs):
@@ -158,7 +200,8 @@ def _discover_rollout_files(codex_dirs):
     return files
 
 
-_HINTS = (b'"model', b"token_count", b"session_meta", b"turn_context")
+_HINTS = (b'"model', b"token_count", b"session_meta", b"turn_context", b"token_usage_record", b"task_started",
+          b"thread_settings_applied")
 _HEAD = re.compile(rb'\{"timestamp":"([^"]+)",(?:"ordinal":\d+,)?"type":"(\w+)","payload":\{(?:"type":"(\w+)")?')
 _ITEM = re.compile(rb'"item":\{"type":"(?:Reasoning|AgentMessage)"')
 _ITEM_START = re.compile(rb'"started_at_ms":(\d+)')
@@ -226,17 +269,89 @@ def _token_counts(usage):
     return [int(usage.get(name) or 0) for name in names]
 
 
+def _uncached(total_in, cached, written):
+    """OpenAI counts what was read from the cache, and what was written to it, inside input_tokens."""
+    return max(0, total_in - cached - written)
+
+
+def _seen_key(family, session, base_id):
+    return "codex_seen_v2:%s:%s:%s" % (family, session, base_id)
+
+
+def _family(conn, session):
+    """The session a fork descends from, or else the session itself."""
+    return meta_get(conn, "codex_family_v1:" + session) or session
+
+
+def _join(conn, session, other):
+    """`session` holds history of `other`, so they are one family, whichever was read first."""
+    new, old = _family(conn, other), _family(conn, session)
+    if new != old:
+        start = "codex_seen_v2:%s:" % old
+        conn.execute("UPDATE meta SET k = ? || substr(k, ?) WHERE k >= ? AND k < ?",
+                     ("codex_seen_v2:%s:" % new, len(start) + 1, start, start[:-1] + ";"))
+        conn.execute("UPDATE meta SET v=? WHERE k >= 'codex_family_v1:' AND k < 'codex_family_v1;' AND v=?", (new, old))
+        for member in (old, session):
+            meta_set(conn, "codex_family_v1:" + member, new)
+    return new
+
+
+def _counted(conn, family, own_key):
+    """What tells the calls counted so far in a family apart (their running total, or the response's id): under
+    `own_key`, and under its other keys."""
+    own, others = set(), set()
+    start = "codex_seen_v2:%s:" % family
+    for key, value in conn.execute("SELECT k, v FROM meta WHERE k >= ? AND k < ?", (start, start[:-1] + ";")):
+        (own if key == own_key else others).update(map(tuple, json.loads(value)))
+    return own, others
+
+
 def _rewritten(conn, path):
     """Whether a file that has been read before holds something else now. An archive has to be whole to count."""
     if path.suffix != ".zst":
-        state = meta_json(conn, "codex_file_v4:" + str(path))
+        state = meta_json(conn, "codex_file_v6:" + str(path))
         return bool(state) and LineScan(path, state).reset
-    known = (meta_json(conn, "codex_bad_v2:" + str(path)) or [0, meta_json(conn, "codex_zst_v1:" + str(path))])[1]
+    known = (meta_json(conn, "codex_bad_v2:" + str(path)) or [0, meta_json(conn, "codex_zst_v3:" + str(path))])[1]
     if not known or known == _stat_mark(path.stat()):
         return False
     for _ in _read_zst_lines(path):
         pass
     return True
+
+
+def _give_back(conn, session):
+    """A database can hold calls of logs that are gone, added by hand from what T3 Code still knew of them: `t3:` in the
+    id is one call, `run:` a whole run. Nothing in Tally adds such rows. A log of the session that is here again takes
+    back what it accounts for: each of its calls one row of the same four numbers at the same time, and any call of a
+    model the row for a whole run of it."""
+    start = "codex:%s:" % session
+    whole_run, one_call = start + "run:", start + "t3:"
+    added = conn.execute("SELECT id, time, model, calls FROM events WHERE id >= ? AND id < ? OR id >= ? AND id < ?",
+                         (whole_run, start + "run;", one_call, start + "t3;")).fetchall()
+    if not any(calls for *_, calls in added):
+        return
+    theirs = {}  # by the digest of the four numbers, which is in the id: a row taken back has lost them
+    for event_id, at, _, _ in added:
+        if event_id.startswith(one_call):
+            theirs.setdefault(event_id[len(one_call):].split("-")[0], []).append((at, event_id))
+    models, pairs = set(), []
+    for own_id, at, model, inp, cached, written, output in conn.execute(
+            "SELECT id, time, model, input, cache_read, cache_write, output FROM events "
+            "WHERE source='codex' AND session=? AND calls>0", (session,)):
+        if own_id.startswith((whole_run, one_call)):
+            continue
+        models.add(model)
+        # T3 may have counted what was written to the cache as input too, as this reader did up to 2.4.1.
+        for four in {(inp, cached, written, output), (inp + written, cached, written, output)}:
+            digest = hashlib.sha1(json.dumps(four).encode()).hexdigest()[:16]
+            pairs += [(abs(at - when), own_id, other) for when, other in theirs.get(digest, ()) if abs(at - when) <= 60_000]
+    used = set()  # one to one, the closest first
+    for _, own_id, other in sorted(pairs):
+        if own_id not in used and other not in used:
+            used.update((own_id, other))
+    conn.executemany("DELETE FROM events WHERE id=?", [
+        (event_id,) for event_id, _, model, calls in added
+        if calls and (event_id in used or event_id.startswith(whole_run) and model in models)])
 
 
 def _session_id_from_path(path):
@@ -250,6 +365,13 @@ def ingest(conn, codex_root=None):
     total = {key: sum(r[key] for r in results) for key in ("files", "events", "sessions", "excluded")}
     if codex_root is None:
         total["events"] += _ingest_t3_samples(conn)
+    if not meta_get(conn, "codex_gave_back_v1"):
+        # Once: a log that was read before its session's added rows were taken back will not be read again.
+        for (session,) in conn.execute(
+                "SELECT DISTINCT session FROM events WHERE id >= 'codex:' AND id < 'codex;' AND calls>0 "
+                "AND (id GLOB '*:t3:*' OR id GLOB '*:run:*')").fetchall():
+            _give_back(conn, session)
+        meta_set(conn, "codex_gave_back_v1", 1)
     meta_set(conn, "codex_excluded_dsbot", total["excluded"])
     return total
 
@@ -258,7 +380,7 @@ def _ingest_t3_samples(conn):
     """Calls whose usage Codex never logged (some 0.17x versions); T3 Code watched them live and kept only those."""
     events = []
     for path in [p for d in t3_userdata_dirs(HOME) for p in sorted(d.glob("usage/codex-samples/*/*.jsonl"))]:
-        key = "codex_sample_v1:" + str(path)
+        key = "codex_sample_v2:" + str(path)
         state = meta_json(conn, key) or {"offset": 0, "model": None}
         try:
             lines = LineScan(path, state)
@@ -274,15 +396,15 @@ def _ingest_t3_samples(conn):
                 continue
             payload = obj.get("payload") or {}
             if obj.get("type") == "turn_context":
-                model = payload.get("model") or model
+                model = _model_name(payload.get("model")) or model
             if obj.get("type") != "token_usage_record" or not payload.get("response_id"):
                 continue
             total_in, cached, written, output = _token_counts(payload.get("usage") or {})
             if not (total_in or output):
                 continue
             events.append(make_event(
-                "codex:sample:" + payload["response_id"], "codex", path.stem, "Codex", "openai", model or "unknown", "turn",
-                iso_ms(obj.get("timestamp")), max(0, total_in - cached), cached, written, output,
+                "codex:sample:" + _safe_id(payload["response_id"]), "codex", _safe_id(path.stem), "Codex", "openai", model or "unknown", "turn",
+                iso_ms(obj.get("timestamp")), _uncached(total_in, cached, written), cached, written, output,
             ))
         meta_set_json(conn, key, dict(lines.mark, model=model))
     insert_events(conn, events)
@@ -326,12 +448,9 @@ def _ingest_root(conn, root):
             prefix = "codex:%s:%s:" % (session, _base_rollout_id(path))
             conn.execute("DELETE FROM events WHERE source='codex' AND session=? AND substr(id, 1, ?)=?",
                          (session, len(prefix), prefix))
-            keys = [kind + str(path) for kind in ("codex_file_v4:", "codex_zst_v1:", "codex_bad_v2:")]
-            conn.executemany("DELETE FROM meta WHERE k=?", [(key,) for key in keys + ["codex_sess_v2:" + session]])
-    # The running totals in the files that are left include what the files that are gone had counted.
-    with_gaps = {session for session in rebuild if conn.execute(
-        "SELECT 1 FROM events WHERE source='codex' AND session=? AND calls>0 AND id NOT LIKE 'codex:sample:%' LIMIT 1",
-        (session,)).fetchone()}
+            keys = [kind + str(path) for kind in ("codex_file_v6:", "codex_zst_v3:", "codex_bad_v2:")]
+            keys.append(_seen_key(_family(conn, session), session, _base_rollout_id(path)))
+            conn.executemany("DELETE FROM meta WHERE k=?", [(key,) for key in keys])
 
     total_events = 0
     seen_sessions = set()
@@ -350,11 +469,11 @@ def _ingest_root(conn, root):
             st = path.stat()
             if is_zst:
                 sig = _stat_mark(st)
-                if meta_json(conn, "codex_zst_v1:" + str(path)) == sig:
+                if meta_json(conn, "codex_zst_v3:" + str(path)) == sig:
                     continue
                 lines = _read_zst_lines(path)
             else:
-                state = meta_json(conn, "codex_file_v4:" + str(path)) or state
+                state = meta_json(conn, "codex_file_v6:" + str(path)) or state
                 lines = LineScan(path, state)
                 if not lines.changed:
                     continue
@@ -362,16 +481,39 @@ def _ingest_root(conn, root):
             continue
         fallback_ms = int(st.st_mtime * 1000)
         base_id = _base_rollout_id(path)
-        counted_key = "codex_sess_v2:" + session
-        counted = meta_json(conn, counted_key) or [0, 0, 0, 0]
+        whole = is_zst or lines.reset or not state["offset"]  # read from the first line
+        family = _family(conn, session)
+        total = tuple(state["total"]) if state.get("total") else None  # None: no total seen in this file yet
+        mine, others = None, set()
+        # Responses whose token_count has not come, those that just had both, and a token_count whose record has not.
+        waiting, paired, loose = dict(state.get("waiting") or {}), list(state.get("paired") or []), state.get("loose")
+        claimed = []
+        # A fork's copies of its parent's records, and the records of turns that ended without a token_count.
+        inherited, unpaired = dict(state.get("inherited") or {}), {}
+        tier = state.get("tier")
+        learned = False
 
         model = state.get("model")
         effort = state.get("effort")
         line_no = state.get("line") or 0
         events = []
         clock = _Clock(None if is_zst or lines.reset else state.get("clock"))
+
+        def load():
+            nonlocal mine, others
+            if mine is None:
+                mine, others = _counted(conn, family, _seen_key(family, session, base_id))
+                if whole:
+                    mine = set()
+
+        def event(seq, at, used, model, effort, tier, duration_ms, ttft_ms):
+            base_model = model or "unknown"
+            raw_m = request_text(base_model, effort if model else "", tier or "")
+            return make_event(
+                "codex:%s:%s:%s" % (session, base_id, seq), "codex", session, "Codex", "openai", base_model, "turn",
+                iso_ms(at) or fallback_ms, _uncached(*used[:3]), used[1], used[2], used[3],
+                raw_model=raw_m, fingerprint=base_model, duration_ms=duration_ms, ttft_ms=ttft_ms)
         skip_session = False
-        joins = session in with_gaps
 
         damage = []
         for raw in _wanted(lines, damage, clock):
@@ -387,7 +529,8 @@ def _ingest_root(conn, root):
             payload = obj.get("payload") or {}
             if typ == "session_meta":
                 meta_obj = payload.get("meta") or {}
-                model = payload.get("model") or meta_obj.get("model") or model
+                given = payload.get("model") or meta_obj.get("model")
+                model = _model_name(given) if given else model
                 cwd = payload.get("cwd") or meta_obj.get("cwd") or ""
                 orig = (payload.get("originator") or meta_obj.get("originator") or "").strip().lower()
                 if orig == "ds-bot" or is_dsbot_temp_dir(cwd):
@@ -396,16 +539,57 @@ def _ingest_root(conn, root):
                     break
                 if cwd:
                     upsert_sessions(conn, [("codex", session, "", cwd)])
+                # A fork's file begins with a copy of its parent's calls, and of the session_meta of those before it.
+                forked_from = payload.get("forked_from_id") or meta_obj.get("forked_from_id")
+                for other in (payload.get("id") if idx else None, forked_from):
+                    if isinstance(other, str) and _ID.fullmatch(other) and other != session:
+                        family = _join(conn, session, other)
                 continue
             if typ == "turn_context":
-                model = payload.get("model") or payload.get("model_id") or model
-                eff = payload.get("effort") or payload.get("reasoning_effort")
+                given = payload.get("model") or payload.get("model_id")
+                model = _model_name(given) if given else model
+                eff = str(payload.get("effort") or payload.get("reasoning_effort") or "").strip()
                 if eff:
-                    effort = str(eff).strip()
+                    effort = eff if _EFFORT.fullmatch(eff) else None
                 continue
-            if typ != "event_msg":
+            if typ == "event_msg" and payload.get("type") == "thread_settings_applied":
+                asked = (payload.get("thread_settings") or {}).get("service_tier")
+                tier = _TIERS.get(asked) if isinstance(asked, str) else None
                 continue
-            if payload.get("type") != "token_count":
+            if typ == "event_msg" and payload.get("type") == "task_started":
+                # A token_count and a record are of one response only within a turn.
+                unpaired.update(waiting)
+                waiting, inherited, loose = {}, {}, None
+                continue
+            if typ in ("token_usage_record", "compacted"):
+                # One response. The token_count that follows counts it; the request that compacts the context, and a
+                # turn that was broken off, get none, and are counted from this.
+                record = payload
+                if typ == "compacted":
+                    record = payload.get("latest_token_usage_record") or {}
+                    if record.get("response_id") != payload.get("compaction_response_id"):
+                        continue  # the last call before, reported already
+                response, used = record.get("response_id"), _token_counts(record.get("usage") or {})
+                if not response or not any(used):
+                    continue
+                response = _safe_id(response)
+                if response in paired:
+                    continue
+                if used == loose:  # its token_count came first
+                    load()
+                    mine.add((response,))
+                    paired, loose, learned = paired + [response], None, True
+                    continue
+                if record.get("thread_id") not in (None, session):
+                    # A parent's record copied into a fork: it only says which response the copied token_count is.
+                    if typ != "compacted":
+                        inherited[response] = [used, obj.get("timestamp")]
+                    continue
+                call = waiting.setdefault(response, [used, obj.get("timestamp"), model, effort, tier, None, None])
+                if typ == "compacted":
+                    call[5:] = clock.close(obj.get("timestamp"), used[3])
+                continue
+            if typ != "event_msg" or payload.get("type") != "token_count":
                 continue
             left = payload.get("rate_limits")
             if isinstance(left, dict):
@@ -413,45 +597,60 @@ def _ingest_root(conn, root):
             info = payload.get("info") or {}
             if not info.get("total_token_usage"):
                 continue
-            cur = _token_counts(info["total_token_usage"])
-            if (joins or not any(counted)) and info.get("last_token_usage"):
-                # A fork's running total starts at its parent's; only the call just made is its own.
-                last = _token_counts(info["last_token_usage"])
-                counted = [max(was, c - l) for was, c, l in zip(counted, cur, last)]
-            joins = False
-            delta = [cur[i] - counted[i] if cur[i] > counted[i] else 0 for i in range(4)]
-            counted = [max(cur[i], counted[i]) for i in range(4)]
-            if not any(delta):
+            # The running total starts again from zero in long threads, and a fork's starts at its parent's: the
+            # size of a call is `last_token_usage`.
+            before, total = total, tuple(_token_counts(info["total_token_usage"]))
+            if total == (before or (0, 0, 0, 0)):
+                continue  # written once more
+            load()
+            if info.get("last_token_usage"):
+                used = _token_counts(info["last_token_usage"])
+            else:
+                if before is None:  # a resumed file: go on from where the session had come to
+                    before = max((k for k in others if len(k) == 4 and all(a <= b for a, b in zip(k, total))),
+                                 key=sum, default=(0, 0, 0, 0))
+                grew = [now - was for now, was in zip(total, before)]
+                used = grew if min(grew) >= 0 else total
+            if not any(used):
                 continue
-            # OpenAI includes cached_input_tokens inside input_tokens; separate them cleanly.
-            uncached_input = max(0, delta[0] - delta[1])
+            # The record written before this line says which response it is, and when that was.
+            response = next((r for r in reversed(list(waiting)) if waiting[r][0] == used), None)
+            at, its_tier = obj.get("timestamp"), tier
+            if response:
+                call = waiting.pop(response)
+                at, its_tier = call[1] or at, call[4]
+                mine.discard((response,))
+                paired, loose = paired + [response], None
+                claimed.append(response)  # if it was counted from its record, this takes its place
+            else:
+                response = next((r for r in reversed(list(inherited)) if inherited[r][0] == used), None)
+                if response:
+                    at, loose = inherited.pop(response)[1] or at, None
+                else:
+                    loose = used
             ordinal = obj.get("ordinal")
-            seq_part = str(ordinal) if ordinal is not None else ("line" + str(idx))
-            base_model = model or "unknown"
-            raw_m = ("%s (%s)" % (base_model, effort)) if (model and effort) else base_model
-            duration_ms, ttft_ms = clock.close(obj.get("timestamp"), delta[3])
-            events.append(make_event(
-                "codex:%s:%s:%s" % (session, base_id, seq_part),
-                "codex",
-                session,
-                "Codex",
-                "openai",
-                base_model,
-                "turn",
-                iso_ms(obj.get("timestamp")) or fallback_ms,
-                uncached_input,
-                delta[1],
-                delta[2],
-                delta[3],
-                raw_model=raw_m,
-                fingerprint=base_model,
-                duration_ms=duration_ms,
-                ttft_ms=ttft_ms,
-            ))
+            seq_part = str(ordinal) if isinstance(ordinal, int) else ("line" + str(idx))
+            duration_ms, ttft_ms = clock.close(obj.get("timestamp"), used[3])
+            if ((response,) in others or (response,) in mine) if response else total in others:
+                continue  # copied from another file of this session, or from a session of its family
+            mine.add(total)
+            if response:
+                mine.add((response,))
+            events.append(event(seq_part, at, used, model, effort, its_tier, duration_ms, ttft_ms))
+
+        unpaired.update(waiting)
+        if unpaired and not damage and not skip_session:
+            load()
+            # Another copy of this file may have counted the response already, from its token_count.
+            stored = set(map(tuple, meta_json(conn, _seen_key(family, session, base_id)) or ()))
+            for response, (used, at, its_model, its_effort, its_tier, duration_ms, ttft_ms) in unpaired.items():
+                if (response,) not in mine and (response,) not in others and (response,) not in stored:
+                    mine.add((response,))
+                    events.append(event(response, at, used, its_model, its_effort, its_tier, duration_ms, ttft_ms))
 
         if damage:
-            # Damaged or half-written archive: try again next time. The running totals in the session's later files
-            # include its calls, so they wait for it, but not for more than a day.
+            # Damaged or half-written archive: try again next time. A later file of the session may repeat its calls,
+            # so those wait for it, to leave them under this file's ids, but not for more than a day.
             since = (meta_json(conn, "codex_bad_v2:" + str(path)) or [time.time()])[0]
             meta_set_json(conn, "codex_bad_v2:" + str(path), [since, _stat_mark(st)])
             if time.time() - since < 86_400:
@@ -460,21 +659,34 @@ def _ingest_root(conn, root):
         if skip_session:
             conn.execute("DELETE FROM events WHERE source='codex' AND session=?", (session,))
             conn.execute("DELETE FROM sessions WHERE source='codex' AND id=?", (session,))
-            if is_zst:
-                meta_set_json(conn, "codex_zst_v1:" + str(path), sig)
-            else:
-                meta_set_json(conn, "codex_file_v4:" + str(path), dict(lines.mark, line=line_no, model=model, effort=effort, clock=clock.state))
-            continue
-
-        insert_events(conn, events)
-        total_events += len(events)
-        if events:
-            seen_sessions.add(session)
-        meta_set_json(conn, counted_key, counted)
-        if is_zst:
-            meta_set_json(conn, "codex_zst_v1:" + str(path), sig)
         else:
-            meta_set_json(conn, "codex_file_v4:" + str(path), dict(lines.mark, line=line_no, model=model, effort=effort, clock=clock.state))
+            insert_events(conn, events)
+            conn.executemany("DELETE FROM events WHERE id=?",
+                             [("codex:%s:%s:%s" % (session, base_id, response),) for response in claimed])
+            total_events += len(events)
+            if events:
+                seen_sessions.add(session)
+                _give_back(conn, session)  # in the transaction that records how far the file has been read
+            key_of_file = _seen_key(family, session, base_id)
+            kept = set(map(tuple, meta_json(conn, key_of_file) or ()))
+            if whole and not kept:
+                # The first time this reader meets the file: what an earlier one counted wrongly in it goes. Not later,
+                # when a shorter copy elsewhere must not take away what the whole one has (a rewritten log is dropped
+                # above).
+                prefix = "codex:%s:%s:" % (session, base_id)
+                ids = {event[0] for event in events}
+                conn.executemany("DELETE FROM events WHERE id=?", [(row[0],) for row in conn.execute(
+                    "SELECT id FROM events WHERE source='codex' AND session=? AND substr(id, 1, ?)=?",
+                    (session, len(prefix), prefix)) if row[0] not in ids])
+            if events or whole or learned:
+                meta_set_json(conn, key_of_file, list(kept | (mine or set())))
+        if is_zst:
+            meta_set_json(conn, "codex_zst_v3:" + str(path), sig)
+        else:
+            meta_set_json(conn, "codex_file_v6:" + str(path), dict(
+                lines.mark, line=line_no, model=model, effort=effort, clock=clock.state, total=total, loose=loose,
+                tier=tier, paired=paired[-8:], waiting=dict(list(waiting.items())[-8:]),
+                inherited=dict(list(inherited.items())[-8:])))
 
         done += 1
         if done % 100 == 0:

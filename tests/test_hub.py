@@ -4,6 +4,7 @@ import datetime as dt
 import gzip
 import http.client
 import io
+import itertools
 import json
 import os
 import random
@@ -20,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 from urllib.parse import parse_qs
 
 from tally import config, db
@@ -75,7 +77,7 @@ class TestHistory(unittest.TestCase):
 
 
 if os.name == "posix":
-    from tally import hub
+    from tally import collect, hub
 
 OWNER = "test-owner@example.invalid"
 HOST = "tally.example.invalid:8443"
@@ -119,7 +121,7 @@ def request(path, target="/api/health", method="GET", headers=None, body=None, l
 
 
 @unittest.skipUnless(os.name == "posix", "Unix socket required")
-class TestHub(unittest.TestCase):
+class HubCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
@@ -157,6 +159,16 @@ class TestHub(unittest.TestCase):
         with closing(db.open_db()) as conn:
             return [tuple(row) for row in conn.execute(sql)]
 
+    def test_known_tools(self):
+        self.assertEqual([x for x in self.fetch("/api/tools")[1]["read"] if x["used"]], [])
+        self.assertEqual(self.push(batch())[0], 200)
+        status, tools = self.fetch("/api/tools")
+        sources = {row[0] for row in self.rows("SELECT DISTINCT source FROM events")}
+        self.assertEqual((status, {x["id"] for x in tools["read"] if x["used"]}), (200, sources))
+        self.assertFalse({x["id"] for x in tools["read"]} & set(config.HUB["daily"]))  # names of the owner's own
+
+
+class TestHub(HubCase):
     def test_limits(self):
         now, week = time.time_ns() // 10**6, 7 * 86_400_000
         window = {"scope": "", "minutes": 10080, "used": 57.2, "resets": now + week // 2}
@@ -286,11 +298,124 @@ class TestHub(unittest.TestCase):
             self.assertEqual(self.push(data), (200, {"ok": True, "events": 3, "sessions": 1}))
         self.assertEqual(self.push(batch(event(tokens=99), device="desktop"))[0], 200)
         self.assertEqual(self.rows("SELECT id, device, input, dirty FROM events ORDER BY id"),
-                         [("e1", "laptop", 42, 0), ("e2", "account", 42, 0), ("e3", "account", 42, 0)])
+                         [("e1", "desktop", 99, 0), ("e2", "account", 42, 0), ("e3", "account", 42, 0)])
         self.assertEqual(self.rows("SELECT title, dirty FROM sessions"), [("Title", 0)])
         self.assertEqual(self.fetch("/api/session?source=codex&id=s1")[1]["label"], "Title")
         self.assertEqual(self.push(batch())[1], {"ok": True, "events": 0, "sessions": 0})
         self.assertEqual(self.rows("SELECT count(*) FROM devices WHERE seen>0"), [(2,)])
+
+    def test_a_call_that_one_machine_takes_back_counts_for_another_that_has_it(self):
+        """The laptop has 5 fresh tokens of a call and the desktop all 10, in another hour. 16 more are in every `event`."""
+        other = event("a", tokens=10)
+        other[9] += 5 * 3_600_000
+        gone = event("a")
+        gone[10:] = [0, 0, 0, 0, 0, None, None, None]
+        part = event("a", tokens=5)
+        everywhere = lambda: (self.rows("SELECT device, input, calls FROM events"),
+                              self.rows("SELECT device, i, n FROM hourly"), self.fetch("/api/overview?range=all")[1]["totals"]["tokens"])
+        for device, row, owner, tokens in (
+                ("laptop", part, "laptop", 5), ("desktop", other, "desktop", 10), ("laptop", gone, "desktop", 10),
+                ("desktop", other, "desktop", 10), ("laptop", part, "desktop", 10), ("desktop", gone, "laptop", 5)):
+            self.assertEqual(self.push(batch(row, device=device))[1]["events"], 1)
+            self.assertEqual(everywhere(), ([(owner, tokens, 1)], [(owner, tokens, 1)], tokens + 16))
+        self.push(batch(gone))
+        self.assertEqual(everywhere(), ([("laptop", 0, 0)], [], 0))  # nobody has it any more
+        self.push(batch(other, device="desktop"))  # and one that only now sends it
+        self.assertEqual(everywhere(), ([("desktop", 10, 1)], [("desktop", 10, 1)], 26))
+
+    def test_of_a_whole_account_the_fullest_copy_counts(self):
+        """The desktop's cache is older: it says 5 of a call, the laptop's says 10. One call of each source, 16 more in every
+        `event`. The hub from before did not keep who said it."""
+        gone = [0, 0, 0, 0, 0, None, None, None]
+        say = lambda device, tokens: self.push(batch(*(
+            event(s, s, tokens)[:10] + (event(s, s, tokens)[10:] if tokens else gone) for s in config.ACCOUNT_SOURCES), device=device))
+        for order in (("laptop", 10), ("desktop", 5)), (("desktop", 5), ("laptop", 10)):
+            say("laptop", 10)
+            with closing(db.open_db()) as conn, conn:
+                conn.execute("DELETE FROM held")
+            for (device, tokens), each in zip((*order, ("laptop", 3), ("laptop", 12), ("laptop", 0), ("desktop", 0)), (10, 10, 5, 12, 5, 0)):
+                say(device, tokens)
+                calls = int(each > 0)
+                self.assertEqual(self.rows("SELECT device, input, calls FROM events"), [("account", each, calls)] * 2, (order, device, tokens))
+                self.assertEqual(self.rows("SELECT device, i, n FROM hourly"), [("account", each, 1)] * 2 * calls)
+        say("laptop", 10)
+        with closing(db.open_db()) as conn, conn:
+            conn.execute("DELETE FROM held")
+        say("desktop", 0)  # it has them under other ids now
+        self.assertEqual(self.rows("SELECT SUM(calls) FROM events"), [(0,)])
+        self.assertEqual(self.rows("SELECT * FROM held"), [])
+
+    def test_a_corrected_time_does_not_move_a_call_to_another_machine(self):
+        """Both have the call. A new version finds that it was two hours earlier: the laptop, whose it is, says so last."""
+        for source, shown in (("claude", "laptop"), ("cursor", "account")):
+            late, early = event(source, source), event(source, source)
+            late[9] += 9 * 3_600_000
+            early[9] += 7 * 3_600_000
+            for device, row, hour in (("laptop", late, 9), ("desktop", late, 9), ("desktop", early, 9 if source == "claude" else 7),
+                                      ("laptop", early, 7), ("desktop", early, 7)):
+                self.push(batch(row, device=device))
+                self.assertEqual(self.rows("SELECT device, (time - 1735689600000) / 3600000, calls FROM events WHERE id='%s'" % source), [(shown, hour, 1)])
+                self.assertEqual(self.rows("SELECT device, (time - 1735689600000) / 3600000, n FROM hourly WHERE source='%s'" % source), [(shown, hour, 1)])
+        # The desktop says more: now it is its call, also when the laptop says as much.
+        more = event("claude", "claude", 43)
+        self.push(batch(more, device="desktop"))
+        self.push(batch(more))
+        self.assertEqual(self.rows("SELECT device FROM events WHERE id='claude'"), [("desktop",)])
+
+    def test_a_machine_that_took_its_copy_back_is_not_asked_for_it(self):
+        gone = event("a")
+        gone[10:] = [0, 0, 0, 0, 0, None, None, None]
+        for device, row in (("laptop", event("a")), ("desktop", event("a")), ("desktop", gone), ("laptop", gone)):
+            self.push(batch(row, device=device))
+        self.assertEqual(self.rows("SELECT calls FROM events"), [(0,)])
+
+    def test_the_fullest_of_what_each_machine_says_last_counts(self):
+        """Every order of four sendings: either machine, with some tokens or none. A call has 16 more than its number."""
+        gone = event("a")
+        gone[10:] = [0, 0, 0, 0, 0, None, None, None]
+        with closing(db.open_db()) as conn:
+            for order in itertools.product((("laptop", 0), ("laptop", 1), ("desktop", 0), ("desktop", 2)), repeat=4):
+                conn.execute("SAVEPOINT once")
+                said, owner = {}, None
+                for step, (device, times) in enumerate(order):
+                    row = event("a", tokens=times * (step % 3)) if times else gone
+                    row = [*row[:9], row[9] + step % 2 * 3_600_000, *row[10:]]
+                    said.pop(device, None)
+                    if times:
+                        said[device] = (sum(row[10:13]) + row[14], -row[9])
+                    owner = max(said, key=lambda x: (said[x][0], x == owner, said[x][1]), default=owner or device)
+                    for name in ("added", "changed"):
+                        conn.execute("DROP TRIGGER IF EXISTS temp." + name)
+                    hub.store_push(conn, {**batch(device=device), "events": [row], "sessions": []})
+                    self.assertEqual(tuple(conn.execute("SELECT device, calls FROM events").fetchone()), (owner, int(bool(said))))
+                    expected = [(owner, -said[owner][1] // 3_600_000 * 3_600_000, said[owner][0])] if said else []
+                    self.assertEqual([tuple(r) for r in conn.execute("SELECT device, time, i+cr+cw+o FROM hourly")], expected)
+                    self.assertEqual({r[0] for r in conn.execute("SELECT device FROM held")}, set(said) - {owner})
+                conn.execute("ROLLBACK TO once")
+
+    def test_a_late_retry_does_not_undo_a_correction(self):
+        """4 tokens are sent, corrected to 9, and then the first request arrives once more."""
+        old, new = batch(event(tokens=4)), batch(event(tokens=9))
+        tokens = lambda: self.rows("SELECT input FROM events")[0][0]
+        far = 10**15  # whatever clock it came from
+        for data, sent, status, after, left in (
+                (old, 5, 200, 0, 4), (old, 5, 200, 0, 4), (new, 5, 409, 5, 4), (new, 6, 200, 5, 9), (old, 5, 409, 6, 9),
+                ({**batch(), "limits": []}, 5, 409, 6, 9), (batch(event(tokens=11)), far, 200, 6, 11), (old, far - 1, 409, far, 11)):
+            code, answer = self.push(data, **{"X-Tally-Sent": str(sent)})
+            self.assertEqual((code, answer["after"], tokens()), (status, after, left))
+        self.assertEqual(self.push(batch(event("e2"), device="desktop"), **{"X-Tally-Sent": "1"})[0], 200)  # each machine by itself
+        for wrong in ("", "-1", "x", "1" * 17):
+            self.assertEqual(self.push(batch(event(tokens=15)), **{"X-Tally-Sent": wrong})[0], 400)
+
+    def test_a_collector_from_before_the_numbers(self):
+        """It is heard, but not over what a numbered request said. The machine is asked for everything when it has numbers again."""
+        self.assertEqual([self.push(batch(event(tokens=n)))[0] for n in (4, 5)], [200, 200])
+        first = self.push(batch(event(tokens=9)), **{"X-Tally-Sent": "1"})[1]
+        self.assertEqual(self.push(batch(event(tokens=30), event("new", tokens=3)))[1], {"ok": True, "events": 2, "sessions": 0})
+        self.assertEqual(self.rows("SELECT id, input FROM events ORDER BY id"), [("e1", 9), ("new", 3)])
+        again = self.push(batch(), **{"X-Tally-Sent": "2"})[1]
+        self.assertNotEqual(first["copies"], again["copies"])
+        self.assertEqual(self.push(batch(), **{"X-Tally-Sent": "3"})[1]["copies"], again["copies"])
 
     def test_lost_reply(self):
         data = batch(event())
@@ -339,7 +464,7 @@ class TestHub(unittest.TestCase):
         self.assertEqual(self.rows("SELECT id, seen FROM devices"), [("server", heartbeat.stat().st_mtime_ns // 10**6)])
         meta = json.loads(self.rows("SELECT v FROM meta WHERE k LIKE '%2025-01.jsonl.gz'")[0][0])
         self.assertEqual(meta["bad"], 3)
-        self.push(batch(event(tokens=77)))
+        self.push(batch(event(tokens=41)))
         self.server.import_files()
         self.assertEqual(self.rows("SELECT input, device FROM events WHERE id='e1'"), [(42, "server")])
         month.write_bytes(gzip.compress(json.dumps(event(tokens=90)).encode()))
@@ -532,7 +657,7 @@ class TestHub(unittest.TestCase):
                 mock.patch.object(hub.analytics, "build_calls", wraps=hub.analytics.build_calls) as calls:
             def built(body):
                 if body:
-                    self.assertEqual(self.push(body)[0], 200)
+                    self.assertEqual(self.push(body, **{"X-Tally-Sent": str(time.time_ns())[:16]})[0], 200)
                 for target in asked:
                     self.fetch(target)
                 found = (overview.call_count, glance.call_count, calls.call_count)
@@ -619,6 +744,72 @@ class TestHub(unittest.TestCase):
         self.server.import_files()
         self.assertEqual(self.rows("SELECT agent, calls FROM events ORDER BY source"), [("Coach", 5), ("Notes", 2)])
 
+    def test_a_day_that_is_taken_back_and_one_that_is_still_to_come(self):
+        """20 tokens on 12-27, then none: the row says so with zeros. A file without the day says nothing of it."""
+        self.exports.mkdir()
+        noon = 1798423200  # 2026-12-28 12:00 in Brisbane
+        day = dict.fromkeys(hub.DAILY_FIELDS, 0) | {"day": "2026-12-27", "provider": "openai", "model": "gpt-5", "kind": "own"}
+        full = {**day, "calls": 2, "input_tokens": 20, "cost_micros": 10}
+        file = self.exports / "coach.json"
+        with mock.patch.object(hub.time, "time_ns", return_value=noon * 10**9):
+            for number, (rows, tokens, bad) in enumerate((
+                    ([full], 20, 0), ([], 20, 0), ([day], 0, 0), ([full], 20, 0), ([{**day, "input_tokens": 5}], 20, 1),
+                    ([{**full, "day": "2026-12-29"}, {**full, "day": "2026-12-28", "input_tokens": 3}], 23, 1))):
+                file.write_text(json.dumps({"schema": 1, "source": "coach", "tz": "Australia/Brisbane", "generated_at": "", "rows": rows}))
+                os.utime(file, (number, number))
+                self.server.import_files()
+                self.assertEqual(self.rows("SELECT SUM(input) FROM events"), [(tokens,)])
+                self.assertEqual(json.loads(self.rows("SELECT v FROM meta WHERE k LIKE '%coach.json'")[0][0])["bad"], bad)
+        self.assertEqual(self.rows("SELECT time FROM events WHERE input=3"), [(noon * 1000,)])
+
+    def test_an_older_file_does_not_bring_back_what_a_newer_one_took_away(self):
+        self.exports.mkdir()
+        zero = dict.fromkeys(hub.DAILY_FIELDS, 0) | {"day": "2026-12-01", "provider": "openai", "model": "gpt-5", "kind": "own"}
+        full = {**zero, "calls": 2, "input_tokens": 20}
+        other = {**full, "day": "2026-12-02", "input_tokens": 7}
+        for number, (made, rows, tokens) in enumerate((
+                ("2026-12-03T09:00:00+10:00", [full], 20), ("2026-12-03T10:00:00+10:00", [zero], 0),
+                ("2026-12-03T09:00:00+10:00", [full, other], 7),  # nothing newer is known of the other day
+                ("", [full], 7), ("2026-12-03T00:00:00Z", [{**full, "input_tokens": 1}], 8))):  # the last one is of 10:00 as well
+            (self.exports / "coach.json").write_text(json.dumps(
+                {"schema": 1, "source": "coach", "tz": "Australia/Brisbane", "generated_at": made, "rows": rows}))
+            os.utime(self.exports / "coach.json", (number, number))
+            self.server.import_files()
+            self.assertEqual(self.rows("SELECT SUM(input) FROM events"), [(tokens,)], number)
+
+    def test_the_first_file_after_an_update_is_not_taken_if_it_may_be_older(self):
+        """What is stored came from a file of 10:00, which the version before did not write down."""
+        self.exports.mkdir()
+        def file(made, tokens, more=()):
+            full = dict.fromkeys(hub.DAILY_FIELDS, 0) | {"day": "2026-12-01", "provider": "openai", "model": "gpt-5", "kind": "own"}
+            rows = [{**full, "calls": int(tokens > 0), "input_tokens": tokens}, *({**full, "calls": 1, **x} for x in more)]
+            (self.exports / "coach.json").write_text(json.dumps(
+                {"schema": 1, "source": "coach", "tz": "Australia/Brisbane", "generated_at": made, "rows": rows}))
+            self.server.import_files()
+            return self.rows("SELECT SUM(input) FROM events")[0][0]
+
+        def update(hour):
+            with closing(db.open_db()) as conn, conn:
+                conn.execute("DELETE FROM meta WHERE k GLOB 'made:*'")
+                conn.execute("UPDATE meta SET v='another' WHERE k='hourly_sql'")
+            with mock.patch.object(hub.time, "time_ns", return_value=int(dt.datetime(2026, 12, 3, hour, tzinfo=dt.timezone.utc).timestamp()) * 10**9):
+                hub.init_storage()
+        day = "2026-12-03T%02d:00:00Z"
+        self.assertEqual(file(day % 10, 20), 20)
+        update(12)
+        self.assertEqual(file(day % 9, 7), 20)
+        self.assertEqual(file(day % 9, 7, [{"model": "gpt-6", "input_tokens": 3}]), 23)  # one more model is only added
+        self.assertEqual(file(day % 8, 21), 24)
+        self.assertEqual(file(day % 13, 6), 9)  # made after the update: newer than all there is
+        self.assertEqual(file(day % 14, 0), 3)
+        update(15)
+        self.assertEqual(file(day % 11, 6), 3)  # what was taken away is not known to be older either
+        self.assertEqual(file(day % 16, 20), 23)
+        update(18)
+        self.server.import_files()  # the file that lies there is read again, and says of when it is
+        self.assertEqual(file(day % 15, 30), 23)
+        self.assertEqual(file(day % 17, 2), 5)
+
     def test_file_limits_apply_before_first_chunk_is_saved(self):
         self.inbox.mkdir()
         self.exports.mkdir()
@@ -687,8 +878,7 @@ class TestHub(unittest.TestCase):
                     self.server.import_files()
                 else:
                     self.assertEqual(self.push(batch(row, device=device))[0], 200)
-                self.assertEqual(self.rows("SELECT device, input FROM events WHERE id='%s'" % key),
-                                 [(order[0], number if device == order[0] else 0)])
+                self.assertEqual(self.rows("SELECT device, input FROM events WHERE id='%s'" % key), [(device, number)])  # the fullest
                 self.assertEqual(self.fetch("/api/overview?range=all")[1]["totals"]["calls"], i + 1)
 
     def test_health_while_import_is_writing(self):
@@ -714,3 +904,214 @@ class TestHub(unittest.TestCase):
                 resume.set()
             future.result()
             self.assertEqual(self.fetch("/api/overview?range=all")[1]["totals"]["calls"], 1)
+
+
+@unittest.skipUnless(os.name == "posix", "Unix socket required")
+class TestMachinesAndHub(HubCase):
+    """The real collector against the real hub, for two machines."""
+
+    def setUp(self):
+        super().setUp()
+        self.lose = self.requests = 0
+        self.dbs = {}
+        for device in ("laptop", "desktop"):
+            path = self.root / (device + ".db")
+            db.init_db(path)
+            conn = db.open_db(path)
+            self.addCleanup(conn.close)
+            db.keep_rows(conn)
+            self.dbs[device] = conn
+        for patch in (mock.patch.object(collect, "build_opener", return_value=self), mock.patch.object(collect.plans, "look", return_value=([], False)),
+                      mock.patch.object(collect.time, "sleep")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def open(self, asked, timeout):
+        self.requests += 1
+        status, _, body = request(self.sock, "/api/push", "POST", dict(asked.header_items()), asked.data)
+        if self.lose:
+            self.lose -= 1
+            raise OSError
+        if status != 200:
+            raise HTTPError(asked.full_url, status, "", {}, io.BytesIO(body))
+        answer = io.BytesIO(body)
+        answer.status, answer.length = 200, None
+        return answer
+
+    def say(self, device, tokens=None, key="a", ms=0):
+        """The machine reads a call of so many tokens, or takes it back with 0, and pushes. What the hub counts then."""
+        conn, stats = self.dbs[device], collect.Stats()
+        with conn:
+            if tokens:
+                db.insert_events(conn, [db.make_event(key, "tool", "s", "Tool", "openai", "gpt-5", "turn", ms or 1735689600000, tokens, 0, 0, 0)])
+            elif tokens == 0:
+                conn.execute("DELETE FROM events WHERE id=?", (key,))
+        try:
+            collect.push(conn, "http://hub.invalid/api/push", device, stats)
+        except collect.TransferError as exc:
+            return str(exc)
+        return self.rows("SELECT COALESCE(SUM(input), 0) FROM events WHERE calls>0")[0][0]
+
+    def older_hub(self, *changes):
+        """A hub from before second copies runs for a while: it knows neither `held` nor the numbers, and sums hours its own way."""
+        with closing(db.open_db()) as conn, conn:
+            for change in ("UPDATE meta SET v='another' WHERE k='hourly_sql'", *changes):
+                conn.execute(change)
+
+    def names(self, at=None):
+        sql = "SELECT source, id, title, project FROM sessions"
+        return {tuple(r[:2]): tuple(r[2:]) for r in (at.execute(sql) if at else self.rows(sql))}
+
+    def old_names(self, conn, mine):
+        """As a collector up to 2.4.2 leaves its database, or as such collectors left the hub's."""
+        with conn:
+            conn.executemany("INSERT INTO sessions (source, id, title, project, dirty) VALUES (?,?,?,?,0)", mine)
+            conn.execute("DELETE FROM meta WHERE k='released_names'")
+
+    def test_names_that_may_hold_typed_words_are_gone_after_the_update_and_stay_gone(self):
+        mine = [("kimi", "k", "typed words", "/real"), ("copilot", "p", "typed words", ""),
+                ("cline", "l", "", "/typed/words"), ("kilo_code", "o", "", "/typed/words"),
+                ("codex", "c", "Kept", "/kept"), ("claude", "a", "Kept", "")]
+        theirs = [("qwen_code", "q", "typed words", ""), ("roo_code", "r", "", "/typed/words")]
+        laptop = self.dbs["laptop"]
+        self.old_names(laptop, mine)
+        with closing(db.open_db()) as at_hub:
+            self.old_names(at_hub, mine + theirs)
+        hub.init_storage()
+        blank = {("kimi", "k"): ("", "/real"), ("copilot", "p"): ("", ""), ("cline", "l"): ("", ""),
+                 ("kilo_code", "o"): ("", ""), ("codex", "c"): ("Kept", "/kept"), ("claude", "a"): ("Kept", ""),
+                 ("qwen_code", "q"): ("", ""), ("roo_code", "r"): ("", "")}
+        self.assertEqual(self.names(), blank)
+        # A machine that has not been updated goes on sending what it holds.
+        old = [["kimi", "k", "typed words", "/real"], ["cline", "l", "", "/typed/words"], ["codex", "n", "New", "/n"]]
+        self.assertEqual(self.push(batch(device="desktop", sessions=old))[0], 200)
+        self.assertEqual(self.names(), {**blank, ("codex", "n"): ("New", "/n")})
+
+        db.init_db(self.root / "laptop.db")  # the first run of the new version
+        forgotten = {key: value for key, value in blank.items() if key[0] not in ("qwen_code", "roo_code")}
+        self.assertEqual(self.names(laptop), forgotten)
+        self.say("laptop")
+        with laptop:  # what the readers trust comes back
+            db.upsert_sessions(laptop, [("kimi", "k", "Typed by me", ""), ("cline", "l", "", "/from/history")])
+        self.say("laptop")
+        self.assertEqual(self.names()[("kimi", "k")], ("Typed by me", "/real"))
+        self.assertEqual(self.names()[("cline", "l")], ("", "/from/history"))
+        db.init_db(self.root / "laptop.db")  # once only
+        self.assertEqual(self.names(laptop)[("kimi", "k")], ("Typed by me", "/real"))
+
+    def test_a_name_that_is_taken_back_reaches_the_hub(self):
+        laptop = self.dbs["laptop"]
+        with laptop:
+            db.upsert_sessions(laptop, [("qoder", "q", "From the other tool", "/w"), ("cline", "l", "", "/typed")])
+        self.say("laptop")
+        with laptop:
+            db.take_back(laptop, "title", "source=? AND id=?", ("qoder", "q"))
+            db.take_back(laptop, "project", "source=? AND id=?", ("cline", "l"))
+            db.upsert_sessions(laptop, [("qoder", "q", "", "/w2")])  # something else of it changes before the push
+        self.say("laptop")
+        self.assertEqual(self.names(), {("qoder", "q"): ("", "/w2"), ("cline", "l"): ("", "")})
+        self.assertEqual([r[0] for r in laptop.execute("SELECT dirty FROM sessions")], [0, 0])
+
+    def test_what_two_machines_sent_before_the_update_is_sent_again(self):
+        self.assertEqual([self.say("laptop", 10), self.say("desktop", 10)], [10, 10])
+        self.older_hub("DELETE FROM held", "DELETE FROM meta WHERE k GLOB 'sent:*' OR k GLOB 'copies:*'")
+        for conn in self.dbs.values():  # as a collector from before leaves its database
+            with conn:
+                conn.execute("DELETE FROM meta")
+        hub.init_storage()
+        self.assertEqual([self.say("laptop", 0), self.say("desktop"), self.say("desktop"), self.say("desktop", 0)], [0, 10, 10, 0])
+
+    def test_a_copy_taken_back_while_an_older_hub_ran_does_not_return(self):
+        self.assertEqual([self.say("laptop", 5), self.say("desktop", 10), self.say("laptop", 12)], [5, 10, 12])
+        self.older_hub()  # and the desktop takes its 10 back there, which that hub forgets
+        with self.dbs["desktop"] as conn:
+            conn.execute("DELETE FROM events")
+            conn.execute("UPDATE events SET dirty=0")
+        hub.init_storage()
+        self.assertEqual([self.say("laptop", 0), self.say("desktop"), self.say("laptop", 3)], [0, 0, 3])
+
+    def test_everything_again_goes_in_parts_after_what_is_new_and_goes_on_where_it_stopped(self):
+        conn = self.dbs["laptop"]
+        with mock.patch.object(collect, "BATCH", 2):
+            for n in range(6):
+                self.say("laptop", 1, "old%d" % n)
+            self.older_hub("DELETE FROM events", "DELETE FROM hourly")
+            hub.init_storage()
+            sent, real = [], self.open
+
+            def opened(asked, timeout):
+                sent.append([row[0] for row in json.loads(gzip.decompress(asked.data))["events"]])
+                if len(sent) in (3, 4, 5):
+                    raise OSError
+                return real(asked, timeout)
+            with mock.patch.object(self, "open", opened):
+                self.assertEqual(self.say("laptop", 1, "new"), "network")
+                self.assertEqual(sent, [["new"], ["old0", "old1"]] + [["old2", "old3"]] * 3)
+                self.assertEqual(self.say("laptop"), 7)
+                self.assertEqual(sent[5:], [[], ["old2", "old3"], ["old4", "old5"], ["new"]])
+                del sent[:]
+                self.assertEqual((self.say("laptop"), sent), (7, [[]]))
+            with mock.patch.object(collect, "AGAIN_SECONDS", 0):  # not longer than the time a run has for it
+                self.older_hub()
+                hub.init_storage()
+                self.requests = 0
+                self.say("laptop")
+                self.assertEqual(self.requests, 1)
+        self.assertEqual(conn.execute("SELECT SUM(dirty) FROM events").fetchone()[0], 0)
+
+    def test_a_new_collector_sends_nothing_twice(self):
+        with self.dbs["laptop"] as conn, mock.patch.object(collect, "BATCH", 2):
+            db.insert_events(conn, [db.make_event(str(n), "tool", "s", "Tool", "openai", "gpt-5", "turn", 1735689600000, 1, 0, 0, 0) for n in range(4)])
+            stats = collect.Stats()
+            collect.push(conn, "http://hub.invalid/api/push", "laptop", stats)
+        self.assertEqual((stats.events, self.say("laptop")), (4, 4))
+
+    def test_a_backup_put_back_on_either_side_is_made_good_in_the_next_run(self):
+        self.say("laptop", 5)
+        copy = lambda source, target: source.backup(target)
+        with closing(db.open_db()) as hub_db, closing(sqlite3.connect(":memory:")) as old_hub, closing(sqlite3.connect(":memory:")) as old_laptop:
+            copy(hub_db, old_hub)
+            copy(self.dbs["laptop"], old_laptop)
+            self.assertEqual([self.say("laptop", 8), self.say("laptop", 3, "b"), self.say("laptop", 2, "c")], [8, 11, 13])
+            copy(old_laptop, self.dbs["laptop"])
+            self.assertEqual(self.say("laptop", 9), 14)  # refused once, and at once sent with the next number
+            for n in range(3):
+                self.say("laptop", 9 + n)
+            copy(old_hub, hub_db)
+        self.say("laptop")
+        self.assertEqual(self.rows("SELECT id, input FROM events"), [("a", 11)])  # b and c are only in the lost database
+
+    def test_a_backup_put_back_is_noticed_even_if_the_first_answer_after_it_is_lost(self):
+        self.say("laptop", 10)
+        with closing(db.open_db()) as hub_db, closing(sqlite3.connect(":memory:")) as backup:
+            hub_db.backup(backup)
+            self.assertEqual([self.say("laptop", 20, "b"), self.say("laptop", 30, "c")], [30, 60])
+            backup.backup(hub_db)
+        self.lose = 3
+        self.assertEqual(self.say("laptop"), "network")
+        self.assertEqual(self.say("laptop", 7, "d"), 67)
+        self.requests = 0
+        self.assertEqual((self.say("laptop"), self.requests), (67, 1))
+
+    def test_a_lost_answer(self):
+        self.lose = 3
+        self.assertEqual(self.say("laptop", 4), "network")
+        self.assertEqual((self.requests, self.rows("SELECT input FROM events")), (3, [(4,)]))
+        self.assertEqual((self.say("laptop", 9), self.requests), (9, 5))  # the number was taken: the next one is
+        self.assertEqual((self.say("laptop"), self.requests), (9, 6))
+
+    def test_a_call_of_a_clock_that_is_ahead_is_sent_when_its_time_has_come(self):
+        """The machine's clock is 26 hours fast. The hub takes a call up to a day ahead."""
+        now = time.time_ns() // 10**6
+        self.assertEqual(self.say("laptop", 7, ms=now + 26 * 3_600_000), 0)
+        self.assertEqual(self.say("laptop", 1, "b"), 1)
+        self.requests = 0
+        self.assertEqual((self.say("laptop"), self.requests), (1, 1))  # not tried again before
+        with self.dbs["laptop"] as conn:
+            conn.execute("INSERT INTO events (%s, dirty) VALUES (%s, 1)" % (db.EVENT_COLUMNS, ",".join("?" * 18)),
+                         db.make_event("bad", "Not a tool", "s", "Tool", "openai", "gpt-5", "turn", now, 1, 0, 0, 0))
+        self.assertEqual(self.say("laptop"), 1)
+        self.assertEqual([tuple(r) for r in self.dbs["laptop"].execute("SELECT id, dirty FROM events ORDER BY id")], [("a", 3), ("b", 0), ("bad", 2)])
+        with mock.patch.object(hub.time, "time_ns", return_value=(now + 3 * 3_600_000) * 10**6):
+            self.assertEqual((self.say("laptop"), self.say("laptop")), (1, 8))  # the first answer says that it has come
+        self.assertEqual([r[0] for r in self.dbs["laptop"].execute("SELECT dirty FROM events ORDER BY id")], [0, 0, 2])

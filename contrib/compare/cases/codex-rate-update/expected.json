@@ -1,0 +1,9 @@
+{
+  "tool": "codex",
+  "tokens": 12,
+  "why": "A quota update sends the same token snapshot again. The cumulative total stays at 12.",
+  "source": [
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/protocol/src/protocol.rs#L2662-L2734",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/src/session/mod.rs#L6874-L6909"
+  ]
+}

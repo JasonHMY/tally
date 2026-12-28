@@ -28,7 +28,7 @@ from .config import (
     set_data_dir,
 )
 from .db import init_db, open_db
-from .ingest import ensure_fresh, plans, set_allow_ingest
+from .ingest import ensure_fresh, known_tools, plans, set_allow_ingest
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -234,6 +234,9 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {"ok": True, "version": VERSION, "db": str(db_path or _cfg.DB_PATH)}
             elif parsed.path == "/api/config":
                 payload = {**config_payload(), "demo": getattr(self.server, "demo", False)}
+            elif parsed.path == "/api/tools":
+                with closing(open_db(db_path=db_path)) as conn:
+                    payload = known_tools(conn)
             elif parsed.path in ("/api/overview", "/api/glance", "/api/calls", "/api/names", "/api/session"):
                 reading = getattr(self.server, "reading", None)
                 if allow_ingest and not (reading and reading.is_alive()):  # what is kept is shown meanwhile

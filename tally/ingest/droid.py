@@ -1,11 +1,15 @@
-"""Factory Droid ingestor: ~/.factory/sessions/**/<uuid>.jsonl & <uuid>.settings.json."""
+"""Factory Droid ingestor: ~/.factory/sessions/**/<uuid>.jsonl & <uuid>.settings.json.
+
+Calls that make up the running total (settings.json) count one by one; where some are missing, the session is one row
+with the total, on the day it began. See `utils.count_session`, also for the limit across two machines.
+"""
 
 import json
 from pathlib import Path
 
 from ..config import HOME
-from ..db import insert_events, make_event, meta_json, meta_set_json, upsert_sessions
-from .utils import dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms
+from ..db import make_event, meta_json, meta_set_json, upsert_sessions
+from .utils import call_key, count_session, dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms
 
 
 def discover_roots(custom_roots=None):
@@ -83,7 +87,7 @@ def ingest(conn, roots=None):
                 sig.append(["j"] + file_signature(jsonl_p))
         except OSError:
             continue
-        meta_key = "droid_sess_v1:" + base_key
+        meta_key = "droid_sess_v2:" + base_key  # v2: calls, or one row with the total
         if meta_json(conn, meta_key) == sig:
             continue
 
@@ -104,6 +108,7 @@ def ingest(conn, roots=None):
                 pass
 
         turn_events = []
+        unnamed, seen = {}, {}
         if jsonl_p:
             try:
                 fallback_ms = int(jsonl_p.stat().st_mtime * 1000)
@@ -111,7 +116,7 @@ def ingest(conn, roots=None):
             except OSError:
                 fallback_ms = 0
                 lines = []
-            for idx, line in enumerate(lines):
+            for line in lines:
                 if not line.strip():
                     continue
                 try:
@@ -137,8 +142,13 @@ def ingest(conn, roots=None):
                         parsed = _extract_usage(msg.get("usage") or obj.get("usage"))
                         if parsed:
                             inp, cr, cw, out = parsed
-                            ts_ms = iso_ms(obj.get("timestamp")) or created_ms or fallback_ms
-                            ev_id = "droid:%s:%s" % (sid, str(obj.get("id") or idx))
+                            logged = iso_ms(obj.get("timestamp"))
+                            ts_ms = logged or created_ms or fallback_ms
+                            if obj.get("id"):
+                                ev_id = "droid:%s:%s" % (sid, obj["id"])
+                            else:
+                                ev_id = call_key("droid:" + sid, logged, parsed, seen)
+                                unnamed[ev_id] = logged
                             turn_events.append(
                                 make_event(
                                     ev_id, "droid", sid, "Factory Droid", "anthropic",
@@ -150,36 +160,19 @@ def ingest(conn, roots=None):
             meta_set_json(conn, meta_key, sig)
             continue
 
-        events = turn_events
-        if not events and settings_usage is not None:
-            inp, cr, cw, out = settings_usage
-            ref_path = settings_p or jsonl_p
+        def session_row(inp, cr, cw, out):
             try:
-                ref_ms = int(ref_path.stat().st_mtime * 1000) if ref_path else 0
+                ref_ms = int(settings_p.stat().st_mtime * 1000) if settings_p else 0
             except OSError:
                 ref_ms = 0
-            events = [
-                make_event(
-                    "droid:%s:session" % sid,
-                    "droid",
-                    sid,
-                    "Factory Droid",
-                    "anthropic",
-                    model or "unknown",
-                    "session",
-                    created_ms or ref_ms,
-                    inp,
-                    cr,
-                    cw,
-                    out,
-                )
-            ]
+            when = created_ms or ref_ms or (turn_events[0][9] if turn_events else 0)
+            return make_event("droid:%s:session" % sid, "droid", sid, "Factory Droid", "anthropic",
+                              model or "unknown", "session", when, inp, cr, cw, out)
 
-        if events:
-            conn.execute("DELETE FROM events WHERE source='droid' AND session=?", (sid,))
-            insert_events(conn, events)
+        if turn_events or settings_usage:
+            count_session(conn, "droid:" + sid, settings_usage, None, session_row, turn_events, unnamed)
             upsert_sessions(conn, [("droid", sid, title, cwd)])
-            total_events += len(events)
+            total_events += len(turn_events) or 1
             seen_sessions.add(sid)
         meta_set_json(conn, meta_key, sig)
 

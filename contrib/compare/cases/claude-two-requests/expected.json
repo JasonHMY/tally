@@ -1,0 +1,8 @@
+{
+  "tool": "claude",
+  "tokens": 24,
+  "why": "Different messages and request IDs each used 10 + 2, even with identical counts.",
+  "source": [
+    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+  ]
+}

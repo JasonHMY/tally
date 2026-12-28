@@ -1,0 +1,12 @@
+{
+  "tool": "codex",
+  "tokens": 17,
+  "why": "Rollout names use local time, records use UTC. The parent filename uses UTC+1 and the later child uses UTC, so filename order puts the child first. Its copied resp_1 and snapshot are the parent\u2019s 12. Only resp_2 adds 5. Count 17 across both files.",
+  "source": [
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/rollout/src/recorder.rs#L1879-L1898",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/rollout/src/recorder.rs#L2352-L2377",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/src/session/mod.rs#L2172-L2222",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/src/state/session.rs#L265-L304",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/tests/suite/token_usage_rollout.rs#L32-L110"
+  ]
+}

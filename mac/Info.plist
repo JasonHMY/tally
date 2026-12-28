@@ -16,6 +16,7 @@
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>ITSAppUsesNonExemptEncryption</key><false/>
+  <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>com.jasonhmy.tally</string><key>CFBundleURLSchemes</key><array><string>tally</string></array></dict></array>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
   <key>NSHumanReadableCopyright</key><string>Apache License 2.0</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>

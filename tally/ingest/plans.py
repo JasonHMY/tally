@@ -2,10 +2,12 @@
 network, and no login, key or cookie is opened."""
 
 import json
+import re
+from itertools import groupby
 
 from ..config import HOME
 from ..db import meta_json
-from ..limits import OLD, TOOLS, from_codex, merge, reading, remember, window
+from ..limits import OLD, TOOLS, follow, from_codex, length, longest, merge, reading, remember, window
 from .claude import discover_roots
 from .utils import iso_ms, t3_userdata_dirs
 
@@ -23,30 +25,51 @@ def keep_codex(kept, left, at):
 
 
 def _t3(path):
-    """T3 Code asks for every account it knows and keeps the answers in a cache, one file for each."""
+    """T3 Code asks for every account it knows and keeps the answers in a cache, one file for each: `claudeAgent`, then
+    `claudeAgent_claude_2` and so on. The seat is the place in that order, whatever is left and whenever it starts again."""
     body = json.loads(path.read_bytes())
     usage, label = body["usageLimits"], body["auth"].get("label")
     # Cursor's tool can be signed in to Grok.
     tool = TOOLS["grok"] if str(label).startswith("Grok") else TOOLS[body["driver"]]
     at = iso_ms(usage["checkedAt"])
-    return [reading(tool, label, at, [
+    found = reading(tool, label, at, [
         window(w.get("label"), w.get("windowDurationMins"), w.get("usedPercent"), iso_ms(w.get("resetsAt")), at)
-        for w in usage["windows"]])]
+        for w in usage["windows"]])
+    alike = (p.stem for p in path.parent.glob("*.json") if p.stem.partition("_")[0] == path.stem.partition("_")[0])
+    place = sorted(alike, key=lambda name: re.sub("[0-9]+", lambda x: x[0].zfill(9), name)).index(path.stem)
+    return [found and {**found, "seat": min(99, place + 1)}]
+
+
+def _history(row, scope):
+    """What an account last said of one of its windows, from the last entry before each new time: see `follow`."""
+    kept = []
+    for _, run in groupby(row["entries"], key=lambda x: x.get("resetsAt")):
+        *_, last = run
+        try:
+            at = iso_ms(last["capturedAt"])
+            found = reading(TOOLS["codex"], "", at, [window(scope, row["windowMinutes"], last["usedPercent"], iso_ms(last.get("resetsAt")), at)])
+        except ODD:
+            continue
+        if found:
+            kept = remember(kept, found)
+    return max(follow(kept), key=lambda x: x["at"], default=None)
 
 
 def _codexbar(path):
     """CodexBar keeps a history of each account for its charts: the last entry of each window counts."""
     found = []
     for rows in json.loads(path.read_bytes())["accounts"].values():
-        windows = []
+        said = []
         for row in rows:
             scope = "Claude and GPT" if row["name"].startswith("antigravityClaudeGPT") else ""
-            if (scope or row["name"] in ("session", "weekly", "monthly")) and row["entries"]:
-                last = row["entries"][-1]
-                at = iso_ms(last["capturedAt"])
-                windows.append((at, window(scope, row["windowMinutes"], last["usedPercent"], iso_ms(last.get("resetsAt")), at)))
-        newest = max((at for at, _ in windows), default=0)
-        found.append(reading(TOOLS[path.stem], "", newest, [w for at, w in windows if newest - at < OLD]))
+            if scope or row["name"] in ("session", "weekly", "monthly"):
+                said.append(_history(row, scope))
+        said = [x for x in said if x]
+        newest = max((x["at"] for x in said), default=0)
+        said = [x for x in said if newest - x["at"] < OLD]
+        new = reading(TOOLS[path.stem], "", newest, [{**x["windows"][0], **({"at": x["at"]} if x["at"] < newest else {})} for x in said])
+        before = new and max(said, key=lambda x: length(longest(x))).get("before")
+        found.append({**new, "before": before} if before else new)
     return found
 
 
@@ -74,7 +97,7 @@ def look(conn, now=None):
     files += [(_claude, HOME / ".claude.json" if d == HOME / ".claude" else d / ".claude.json") for d in folders]
     found, unread = [], False
     for (key,) in conn.execute("SELECT k FROM meta WHERE k LIKE ?", (CODEX + "%",)).fetchall():
-        found += meta_json(conn, key) or []
+        found += follow(meta_json(conn, key) or [])
     for read_one, path in files:
         try:
             found += read_one(path)

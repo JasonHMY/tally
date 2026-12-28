@@ -1,11 +1,17 @@
-"""Mistral Vibe CLI ingestor: ~/.vibe/logs/session/*/meta.json (v2 & v3 unified layouts)."""
+"""Mistral Vibe CLI ingestor: ~/.vibe/logs/session/*/meta.json (v2 & v3 unified layouts).
+
+Calls that make up the running total (meta.json) count one by one, the session's cost whole on the last; where some are
+missing, the session is one row with the total and the cost, on the day it began. See `utils.count_session`, also for
+the limit across two machines.
+Limit: a single call that has no time of its own and is corrected in place counts again.
+"""
 
 import json
 from pathlib import Path
 
 from ..config import HOME
-from ..db import insert_events, make_event, meta_json, meta_set_json, upsert_sessions
-from .utils import dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms
+from ..db import make_event, meta_json, meta_set_json, upsert_sessions
+from .utils import call_key, count_session, dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms
 
 
 def discover_roots(custom_roots=None):
@@ -95,7 +101,7 @@ def ingest(conn, roots=None):
                 sig.extend(file_signature(msg_file))
         except OSError:
             continue
-        meta_key = "vibe_sess_v1:" + str(mf)
+        meta_key = "vibe_sess_v2:" + str(mf)  # v2: calls or one row, never by row number
         if meta_json(conn, meta_key) == sig:
             continue
 
@@ -122,12 +128,13 @@ def ingest(conn, roots=None):
         ts_default = iso_ms(meta.get("start_time") or meta.get("end_time") or meta.get("created_at")) or fallback_ms
 
         events = []
+        unnamed, seen = {}, {}
         if msg_file.is_file():
             try:
                 lines = msg_file.read_text(encoding="utf-8", errors="ignore").splitlines()
             except OSError:
                 lines = []
-            for idx, line in enumerate(lines):
+            for line in lines:
                 if not line.strip():
                     continue
                 try:
@@ -145,44 +152,41 @@ def ingest(conn, roots=None):
                 if not (inp or out or cr):
                     continue
                 m_turn = str(obj.get("model") or model).strip() or model
-                ts_ms = iso_ms(obj.get("timestamp")) or ts_default
+                logged = iso_ms(obj.get("timestamp"))
+                numbers = (max(0, inp - cr) if (cr and inp >= cr) else inp, cr, 0, out)
+                ev_id = call_key("vibe:" + sid, logged, numbers, seen)
+                unnamed[ev_id] = logged
                 events.append(
                     make_event(
-                        "vibe:%s:%d" % (sid, idx),
-                        "vibe", sid, "Mistral Vibe", "mistral", m_turn,
-                        "turn", ts_ms, max(0, inp - cr) if (cr and inp >= cr) else inp, cr, 0, out,
+                        ev_id, "vibe", sid, "Mistral Vibe", "mistral", m_turn,
+                        "turn", logged or ts_default, *numbers,
                     )
                 )
 
-        if not events:
-            stats = meta.get("stats") if isinstance(meta.get("stats"), dict) else {}
-            inp = max(0, int(stats.get("session_prompt_tokens") or stats.get("prompt_tokens") or 0))
-            out = max(0, int(stats.get("session_completion_tokens") or stats.get("completion_tokens") or 0))
-            cr = max(0, int(stats.get("session_cached_tokens") or stats.get("cache_read_tokens") or 0))
-            cost = None
-            if stats.get("session_cost") is not None:
-                try:
-                    cv = float(stats["session_cost"])
-                    if cv > 0:
-                        cost = cv
-                except (TypeError, ValueError):
-                    pass
-            if inp or out or cr or cost is not None:
-                events = [
-                    make_event(
-                        "vibe:%s:session" % sid,
-                        "vibe", sid, "Mistral Vibe", "mistral", model,
-                        "session", ts_default,
-                        max(0, inp - cr) if (cr and inp >= cr) else inp,
-                        cr, 0, out, reported_cost=cost,
-                    )
-                ]
+        stats = meta.get("stats") if isinstance(meta.get("stats"), dict) else {}
+        inp = max(0, int(stats.get("session_prompt_tokens") or stats.get("prompt_tokens") or 0))
+        out = max(0, int(stats.get("session_completion_tokens") or stats.get("completion_tokens") or 0))
+        cr = max(0, int(stats.get("session_cached_tokens") or stats.get("cache_read_tokens") or 0))
+        cost = None
+        if stats.get("session_cost") is not None:  # it prices the whole session, `count_session` places it
+            try:
+                cv = float(stats["session_cost"])
+                if cv > 0:
+                    cost = cv
+            except (TypeError, ValueError):
+                pass
+        total = (max(0, inp - cr) if (cr and inp >= cr) else inp, cr, 0, out)
+        if not any(total):
+            total = (0, 0, 0, 0) if cost else None
 
-        if events:
-            conn.execute("DELETE FROM events WHERE source='vibe' AND session=?", (sid,))
-            insert_events(conn, events)
+        def session_row(*numbers):
+            return make_event("vibe:%s:session" % sid, "vibe", sid, "Mistral Vibe", "mistral", model,
+                              "session", ts_default, *numbers)
+
+        if events or total:
+            count_session(conn, "vibe:" + sid, total, cost, session_row, events, unnamed)
             upsert_sessions(conn, [("vibe", sid, title, cwd)])
-            total_events += len(events)
+            total_events += len(events) or 1
             seen_sessions.add(sid)
         meta_set_json(conn, meta_key, sig)
 

@@ -542,7 +542,7 @@ struct LockGauge: View {
             }
         }
         .gaugeStyle(.accessoryCircularCapacity)
-        .accessibilityElement(children: .ignore).accessibilityLabel(plan.map { "\($0.name) \(numbers.percent($0.first.shown))" } ?? "")
+        .accessibilityElement(children: .ignore).accessibilityLabel(plan.map { t("%@: %@", $0.name, numbers.percent($0.first.shown)) } ?? "")
     }
 }
 

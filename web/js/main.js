@@ -1,7 +1,7 @@
 /* Tally: state, address, loading, and what a tap does. */
 
 import { inApp, inPanel, inPhone, tell } from "./app.js";
-import { fetchCalls, fetchConfig, fetchNames, fetchOverview, saveModelPrice, saveTimezone } from "./api.js";
+import { fetchCalls, fetchConfig, fetchNames, fetchOverview, fetchTools, modelName, saveModelPrice, saveTimezone } from "./api.js";
 import { press, showBrand } from "./brand.js";
 import { fold } from "./buckets.js";
 import { glide, patch, spring } from "./dom.js";
@@ -9,24 +9,34 @@ import { flow } from "./flow.js";
 import { esc, fmtClock, setZone, today } from "./format.js";
 import { followLang, getLang, ready, setLang, startIn, t } from "./i18n.js";
 import { icon } from "./icons.js";
-import { isSilent, machineName, machinesOf, syncText } from "./parts.js";
+import { isSilent, machineName, machinesOf } from "./parts.js";
 import { COLOURED, forget, keep, prefs, reread } from "./prefs.js";
 import { sheetContent } from "./sheets.js";
 import { renderCache } from "./views/cache.js";
 import { CALL_SORTS, CALLS_MAX, renderCalls } from "./views/calls.js";
+import { renderLimits, renderMachines, renderModels, renderTools } from "./views/full.js";
 import { renderNames } from "./views/names.js";
+import { renderReadable } from "./views/readable.js";
 import { renderOverview } from "./views/overview.js";
 import { projectName, renderSessions, SESSION_SORTS } from "./views/sessions.js";
 
 const $ = (id) => document.getElementById(id);
-const VIEWS = { overview: renderOverview, names: renderNames, sessions: renderSessions, cache: renderCache, calls: renderCalls };
+/* In the order of their keys: 1 is the overview. */
+const VIEWS = {
+  overview: renderOverview, models: renderModels, sessions: renderSessions, cache: renderCache, calls: renderCalls,
+  limits: renderLimits, machines: renderMachines, tools: renderTools, names: renderNames,
+  readable: renderReadable,
+};
+const NAMES = { models: "view.names", names: "names.used", limits: "limits", machines: "part.machines", tools: "part.tools", readable: "readable" };
+const nameOf = (view) => t(NAMES[view] || "view." + view);
+const OWN = ["sessions", "calls", "names", "readable"]; // these ask the server for more than the overview has
 /* The panel keeps its controls in place and scrolls what is under them. */
 const scroller = inPanel ? document.querySelector("main") : window;
 const RANGES = ["today", "24h", "7d", "30d", "all", "custom"];
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const REFRESH_MS = 60_000;
 const RETRY_MS = 15_000;
-const QUICK = ["today", "24h", "7d", "30d"]; // the rest are behind "more"
+const QUICK = ["today", "24h", "7d", "30d"]; // ready before they are asked for
 
 /* What the address holds. A key at its default is left out of it. pick: "m:" a model or "c:" a company, looked at alone. */
 const DEFAULTS = {
@@ -45,6 +55,7 @@ const seen = new Map();
 let latest = null; // { key, data }
 let latestCalls = null; // { key, data }
 let latestNames = null; // { key, data }
+let knownTools = null; // the same whatever is looked at
 
 /* ------------------------------------------------------------- address */
 
@@ -57,21 +68,58 @@ function readAddress() {
   return next;
 }
 
-function writeAddress(replace) {
+function hashOf(at) {
   const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(state)) if (value !== DEFAULTS[key]) params.set(key, value);
-  if (state.range !== "custom") ["from", "to"].forEach((key) => params.delete(key));
-  const hash = "#" + params;
-  if (hash !== (location.hash || "#")) history[replace ? "replaceState" : "pushState"](null, "", hash);
+  for (const [key, value] of Object.entries(at)) if (value !== DEFAULTS[key]) params.set(key, value);
+  if (at.range !== "custom") ["from", "to"].forEach((key) => params.delete(key));
+  return "#" + params;
 }
 
-function go(change, { replace = false } = {}) {
+/* The pages that led to this one, the overview first, each as it was left. `near`: the last of them is one step back in the browser. */
+const trail = () => history.state?.trail || [];
+const places = new Map(); // how far down each address was, and how many rows it showed
+let leaving = false;
+const topOf = () => (inPanel ? scroller.scrollTop : scrollY);
+
+function returnTo(place) {
+  ui.shown = place?.shown || {};
+  render();
+  scroller.scrollTo(0, place?.top || 0);
+}
+
+function writeAddress(replace, way = { trail: trail(), near: false }) {
+  const hash = hashOf(state);
+  if (hash !== (location.hash || "#")) history[replace ? "replaceState" : "pushState"](replace ? history.state : way, "", hash);
+}
+
+/** Back to the page this one was opened from. The time, the machine and the tool stay as they are now, what was only picked for this page goes. */
+function goBack(view) {
+  const at = trail().findIndex((x) => x.view === view);
+  const { range, from, to, device, agent } = state;
+  const next = { ...(at < 0 ? { ...DEFAULTS, view } : trail()[at]), range, from, to, device, agent };
+  if (history.state?.near && at === trail().length - 1 && at >= 0 && hashOf(next) === hashOf(trail()[at])) {
+    if (!leaving) history.back();
+    leaving = true; // pressed twice, it would lead one page too far
+    return;
+  }
+  const place = places.get(hashOf(next));
+  go(next, { way: trail().slice(0, Math.max(0, at)) });
+  returnTo(place);
+}
+const parent = () => trail().at(-1)?.view || { names: "models", readable: "tools" }[state.view] || "overview";
+
+function go(change, { replace = false, way } = {}) {
   const view = state.view;
   const asked = question();
+  const left = { ...state };
   state = { ...state, ...change };
   if (state.view !== view) Object.assign(state, { q: change.q ?? "", sort: change.sort ?? "" });
   if (state.view !== view || FILTERS.some((key) => key in change) || "range" in change || "q" in change || "sort" in change) ui.shown = {};
-  writeAddress(replace);
+  if (state.view === view) writeAddress(replace);
+  else {
+    const been = trail().findIndex((x) => x.view === state.view);
+    writeAddress(replace, { trail: way || (state.view === "overview" ? [] : been < 0 ? [...trail(), left] : trail().slice(0, been)), near: !way && been < 0 && state.view !== "overview" });
+  }
   const other = question() !== asked;
   if (other) ui.bar = null;
   render();
@@ -80,7 +128,7 @@ function go(change, { replace = false } = {}) {
 }
 
 /** All that the server is asked for. A change of anything else is only drawn. */
-const question = () => state.view + keyOf(state.view === "calls" ? callsParams() : overviewParams());
+const question = () => (OWN.includes(state.view) ? state.view : "") + keyOf(state.view === "calls" ? callsParams() : overviewParams());
 
 /* ------------------------------------------------------------- loading */
 
@@ -124,6 +172,7 @@ async function load() {
     jobs.push(fetchCalls(query, mine.signal).then((data) => { latestCalls = { key: keyOf(query), data }; }));
   }
   if (state.view === "names") jobs.push(fetchNames(params, mine.signal).then((data) => { latestNames = { key, data }; }));
+  if (state.view === "readable") jobs.push(fetchTools(mine.signal).then((data) => { knownTools = data; }));
   if (!config) jobs.push(fetchConfig().then(async (data) => { await startIn(data.lang); config = data; setZone(data.timezone, data); }));
   try {
     await Promise.all(jobs);
@@ -156,7 +205,7 @@ async function loadAhead() {
 
 /* ------------------------------------------------------------- drawing */
 
-const skeleton = () => `<div data-key="skeleton" class="skeleton" role="status" aria-label="${esc(t("loading"))}"><i></i><i></i></div>`;
+const skeleton = () => `<div data-key="skeleton" class="skeleton" role="status" aria-label="${esc(t("loading"))}"><i></i><i></i>${state.view === "overview" ? "<i></i>" : ""}</div>`;
 
 function context() {
   const key = keyOf(overviewParams());
@@ -171,35 +220,31 @@ function context() {
     callsExact: latestCalls?.key === query,
     names: failure && latestNames?.key !== key ? null : latestNames?.data,
     namesExact: latestNames?.key === key,
+    tools: knownTools,
   };
 }
 
 const options = (rows, value) => rows.map(([id, label]) => `<option value="${esc(id)}"${id === value ? " selected" : ""}>${esc(label)}</option>`).join("");
 
-function renderFilters(ctx) {
-  const at = QUICK.indexOf(state.range);
+function renderBar(ctx) {
   const max = today();
-  const machines = machinesOf(ctx.d).filter((m) => m.id);
-  const silent = machines.filter(isSilent);
-  if (state.device && !machines.some((m) => m.id === state.device)) machines.push({ id: state.device, label: state.device, state: "ok" });
-  patch($("range"), `<i class="thumb"></i>${QUICK.map((id, i) =>
-    `<button type="button" aria-pressed="${i === at}" data-act="range" data-val="${id}">${esc(t("range." + id))}</button>`).join("")}
-    <select data-change="range" aria-label="${esc(t("range.more"))}"${at < 0 ? ' class="on"' : ""}>${at < 0 ? "" : `<option value="" selected>${esc(t("range.more"))}</option>`}${options(["all", "custom"].map((id) => [id, t("range." + id)]), state.range)}</select>`);
-  $("range").style.setProperty("--n", QUICK.length + 1);
-  $("range").style.setProperty("--at", at < 0 ? QUICK.length : at);
-  $("range").setAttribute("aria-label", t("range"));
+  const machine = state.device && machinesOf(ctx.d).find((m) => m.id === state.device);
+  const silent = machinesOf(ctx.d).some((m) => m.id && isSilent(m));
+  const timed = !["limits", "readable"].includes(state.view); // these are so now, whatever time is looked at
+  patch($("back"), state.view === "overview" ? "" : `<button type="button" class="pill" data-act="back" data-val="${parent()}">${icon("back")}<span>${esc(nameOf(parent()))}</span></button>`);
   patch($("filters"), `
-    ${machines.length ? `<span class="${silent.length ? "alert" : ""}"><select class="pick" data-change="device" aria-label="${esc(t("machine"))}">${options([["", t("machine.all")], ...machines.map((m) => [m.id, machineName(m) + (isSilent(m) ? ` (${syncText(m)})` : "")])], state.device)}</select></span>` : "<span></span>"}
+    ${state.device ? `<button type="button" class="chip" data-act="device" data-val="${esc(state.device)}" aria-label="${esc(t("filter.clear", { name: machine ? machineName(machine) : state.device }))}"><span>${esc(machine ? machineName(machine) : state.device)}</span>${icon("close")}</button>` : ""}
+    <span>${timed ? `<select class="pick" data-change="range" aria-label="${esc(t("range"))}">${options(RANGES.map((id) => [id, t("range." + id)]), state.range)}</select>` : ""}
     ${inPanel ? `<button type="button" class="gear" data-act="app" data-val="open" aria-label="${esc(t("app.open"))}">${icon("open")}</button>` : ""}
-    <button type="button" class="gear" data-act="settings" aria-haspopup="dialog" aria-label="${esc(t("settings"))}">${icon("settings")}</button>`);
-  patch($("dates"), state.range === "custom" ? `<label>${esc(t("range.from"))}<input type="date" data-change="from" max="${esc(max)}" value="${esc(state.from)}"></label><label>${esc(t("range.to"))}<input type="date" data-change="to" max="${esc(max)}" value="${esc(state.to)}"></label>` : "");
+    <button type="button" class="gear${silent ? " alert" : ""}" data-act="settings" aria-haspopup="dialog" aria-label="${esc(t("settings"))}">${icon("settings")}</button></span>`);
+  patch($("dates"), timed && state.range === "custom" ? `<label>${esc(t("range.from"))}<input type="date" data-change="from" max="${esc(max)}" value="${esc(state.from)}"></label><label>${esc(t("range.to"))}<input type="date" data-change="to" max="${esc(max)}" value="${esc(state.to)}"></label>` : "");
 }
 
 /* A model, tool, project or session picked further down. The machine and the time show in their own controls. */
 function chips(ctx) {
   const labels = {
     agent: state.agent,
-    model: ctx.d?.focus_options.models.find((m) => m.id === state.model)?.label || state.model,
+    model: ctx.d?.focus_options.models.find((m) => m.id === state.model)?.label || modelName(state.model),
     project: projectName(state.project, state.project.split(/[\\/]/).filter(Boolean).at(-1) || state.project),
     session: ctx.d?.active_filters.find((f) => f.kind === "session" && f.id === state.session)?.label
       || ctx.d?.by_session?.find((x) => x.id === state.session)?.label || state.session.slice(0, 8),
@@ -220,8 +265,6 @@ function banner(ctx) {
   return `<div class="banner" role="alert"><p>${esc(text)}</p><button type="button" class="btn" data-act="retry">${esc(t("retry"))}</button></div>`;
 }
 
-for (const tab of $("nav").children) tab.innerHTML = `${icon(tab.dataset.val)}<span></span>`;
-
 /** The companies in the colours picked for them, or else in their own. The app's widgets take the same ones. */
 function paint(colours = prefs.colours) {
   for (const id of [...COLOURED, "other"]) document.documentElement.style.setProperty(`--company-${id}`, colours[id] || "");
@@ -236,16 +279,10 @@ function render(calm = false) {
   const ctx = context();
   document.documentElement.lang = getLang();
   tell(getLang());
-  document.title = state.view === "overview" ? "Tally" : `${t("view." + state.view)} – Tally`;
-  $("title").textContent = t("view." + state.view);
-  renderFilters(ctx);
-  $("nav").setAttribute("aria-label", t("nav"));
-  for (const tab of $("nav").children) {
-    tab.lastElementChild.textContent = t("view." + tab.dataset.val);
-    if (tab.dataset.val === state.view) tab.setAttribute("aria-current", "page");
-    else tab.removeAttribute("aria-current");
-  }
-  if (inPhone) tell({ view: state.view, names: [...$("nav").children].map((tab) => t("view." + tab.dataset.val)) });
+  document.title = state.view === "overview" ? "Tally" : `${nameOf(state.view)} – Tally`;
+  $("title").textContent = nameOf(state.view);
+  renderBar(ctx);
+  if (inPhone) tell({ view: { models: "names", sessions: "sessions", names: "names", cache: "cache", calls: "calls" }[state.view] || "overview", names: [...$("nav").children].map((tab) => t("view." + tab.dataset.val)) });
   patch($("banner"), banner(ctx));
   patch($("chips"), chips(ctx));
   const searching = state.view === "sessions" || state.view === "calls";
@@ -253,11 +290,13 @@ function render(calm = false) {
   const input = $("search").querySelector("input");
   if (input && input !== document.activeElement) input.value = state.q;
   const view = $("view");
-  const waiting = !failure && (!ctx.exact || (state.view === "calls" && !ctx.callsExact) || (state.view === "names" && !ctx.namesExact));
+  const waiting = !failure && (!ctx.exact || (state.view === "calls" && !ctx.callsExact) || (state.view === "names" && !ctx.namesExact) || (state.view === "readable" && !ctx.tools));
   view.setAttribute("aria-busy", waiting);
   const fresh = drawn !== state.view;
   glide(view, () => patch(view, ctx.d ? VIEWS[state.view](ctx) : ctx.skeleton), fresh || calm);
   flow(view, fresh);
+  // What was pressed is gone with its page: go on at the top of this one, or where the last one was opened from.
+  if (fresh && drawn && [document.body, $("title")].includes(document.activeElement)) (view.querySelector(`[data-act="view"][data-val="${drawn}"]`) || $("title")).focus({ preventScroll: true });
   drawn = state.view;
   renderSheet(ctx);
 }
@@ -304,7 +343,8 @@ const toggle = (key) => (val) => go({ [key]: state[key] === val ? "" : val });
 
 const ACTIONS = {
   app: tell,
-  home: () => (press($("brand")), ACTIONS.view("overview")),
+  home: () => (press($("brand")), state.view === "overview" ? ACTIONS.view("overview") : goBack("overview")),
+  back: goBack,
   view: (val) => (val === state.view ? scroller.scrollTo({ top: 0 }) : go({ view: val })),
   device: toggle("device"),
   agent: toggle("agent"),
@@ -331,6 +371,7 @@ const ACTIONS = {
   retry: load,
   clear: () => go(Object.fromEntries(FILTERS.map((key) => [key, ""]))),
   unfilter: (kind) => go(kind === "session" ? { session: "", session_source: "" } : { [kind]: "" }),
+  readable: () => (closeSheet(), ACTIONS.view("readable")),
   name: (val) => openSheet("name", val),
   modelNames: (val) => (closeSheet(), go({ model: val, view: "names" })),
   modelCalls: (val) => (closeSheet(), go({ model: val, view: "calls" })),
@@ -500,9 +541,9 @@ document.addEventListener("keydown", (event) => {
     render();
     return list.querySelector(`[data-key="${id}"] [data-grip]`).focus();
   }
-  if (el.matches("[role=radio], #range button") && step) {
+  if (el.matches("[role=radio]") && step) {
     event.preventDefault();
-    const all = [...el.parentElement.querySelectorAll("[role=radio], #range > button")];
+    const all = [...el.parentElement.querySelectorAll("[role=radio]")];
     const next = all[(all.indexOf(el) + (event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 1) + all.length) % all.length];
     next.focus();
     return next.click();
@@ -524,7 +565,17 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-addEventListener("popstate", () => { state = readAddress(); ui.shown = {}; ui.bar = null; closeSheet(); render(); load(); });
+/* The way back leads to the same place of a page. */
+history.scrollRestoration = "manual";
+(inPanel ? scroller : document).addEventListener("scroll", () => { if (drawn === state.view) places.set(hashOf(state), { top: topOf(), shown: ui.shown }); }, { passive: true });
+addEventListener("popstate", () => {
+  state = readAddress();
+  leaving = false;
+  ui.bar = null;
+  closeSheet();
+  returnTo(places.get(hashOf(state)));
+  load();
+});
 addEventListener("online", load);
 addEventListener("touchstart", () => {}, { passive: true }); // without it Safari on a phone shows nothing as pressed
 const follow = async () => {

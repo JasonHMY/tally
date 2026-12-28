@@ -1,10 +1,22 @@
 import Foundation
 
+/// Calls whose log names no model count for `unknown`. That id stays; what is shown for it are words, by this alone.
+@propertyWrapper nonisolated struct ModelName: Decodable, Hashable, Sendable {
+    static let none = "unknown"
+    var wrappedValue: String
+    init(from decoder: any Decoder) throws { wrappedValue = Self.shown(try decoder.singleValueContainer().decode(String.self)) }
+
+    static func shown(_ name: String) -> String { name == none ? say("model.unnamed") : name }
+    /// What the server finds them by.
+    static func asked(_ search: String) -> String { search.localizedCaseInsensitiveCompare(shown(none)) == .orderedSame ? none : search }
+}
+
 // What the server answers. Only what is shown here is read.
 
 /// Everything that can be added up. A model, a machine and an hour have the same.
 nonisolated struct Sum: Sendable, Hashable {
-    var cost = 0.0, tokens = 0.0, unpriced = 0.0, calls = 0.0, input = 0.0, cache_read = 0.0, cache_write = 0.0, output = 0.0
+    var cost = 0.0, tokens = 0.0, unpriced = 0.0, nameless = 0.0, calls = 0.0, input = 0.0, cache_read = 0.0, cache_write = 0.0, output = 0.0
+    /// `nameless` is how much of `unpriced` has no model that a price could be set for.
     /// output and ms after the first output, ms to the first output and how many calls, output and ms of whole calls
     var times = [0.0, 0, 0, 0, 0, 0]
     /// The cost by kind of token. Only the total of an answer has it.
@@ -14,7 +26,7 @@ nonisolated struct Sum: Sendable, Hashable {
 
     static func + (a: Sum, b: Sum) -> Sum {
         var sum = a
-        for part in [\Sum.cost, \.tokens, \.unpriced, \.calls, \.input, \.cache_read, \.cache_write, \.output] { sum[keyPath: part] += b[keyPath: part] }
+        for part in [\Sum.cost, \.tokens, \.unpriced, \.nameless, \.calls, \.input, \.cache_read, \.cache_write, \.output] { sum[keyPath: part] += b[keyPath: part] }
         sum.times = zip(a.times, b.times).map(+)
         return sum
     }
@@ -38,7 +50,10 @@ nonisolated extension Sum: Decodable {
 @dynamicMemberLookup nonisolated struct Of<Who: Decodable & Sendable>: Decodable, Sendable {
     var sum: Sum, who: Who
 
-    init(from decoder: any Decoder) throws { (sum, who) = (try Sum(from: decoder), try Who(from: decoder)) }
+    init(from decoder: any Decoder) throws {
+        (sum, who) = (try Sum(from: decoder), try Who(from: decoder))
+        if (who as? Overview.Model)?.id == ModelName.none { sum.nameless = sum.unpriced }
+    }
     subscript<T>(dynamicMember part: KeyPath<Who, T>) -> T { who[keyPath: part] }
 }
 
@@ -57,9 +72,10 @@ nonisolated struct Overview: Decodable, Sendable {
         }
     }
     struct Model: Decodable, Sendable {
-        var id: String, label: String, provider: String, providers: [String], agents: [String], priced: Bool, reported_cost: Bool, sessions: Double
+        var id: String, provider: String, providers: [String], agents: [String], priced: Bool, reported_cost: Bool, sessions: Double
+        @ModelName var label: String
         var rates: [String: Rate]?
-        var company: String { provider == "other" ? say("company.other") : providers.first ?? provider }
+        var company: String { ["other", ModelName.none].contains(provider) ? say("company.other") : providers.first ?? provider }
     }
     /// A price, or whether it is a guess.
     enum Rate: Decodable, Sendable {
@@ -73,7 +89,7 @@ nonisolated struct Overview: Decodable, Sendable {
         var silent: Bool { state == "stale" || state == "never" }
     }
     struct Session: Decodable, Sendable {
-        var id: String, source: String, agent: String, label: String, project: String, project_raw: String, project_path: String?, models: [String], devices: [String]
+        var id: String, source: String, agent: String, label: String, project: String, project_raw: String, project_path: String?, models: [ModelName], devices: [String]
         var first: Double?, last: Double?, duration_ms: Double?
     }
     struct Project: Decodable, Sendable { var id: String, label: String, project_path: String?, agents: [String], last: Double? }
@@ -87,7 +103,9 @@ nonisolated struct Overview: Decodable, Sendable {
 nonisolated struct Calls: Decodable, Sendable {
     struct Call: Decodable, Sendable, Identifiable, Hashable {
         var id: String, time: Double, source: String, agent: String, device: String, provider: String, session_id: String, session: String, project: String, project_raw: String
-        var model: String, model_label: String, exact: String, effort: String, kind: String, calls: Double?
+        @ModelName var model_label: String
+        @ModelName var exact: String
+        var model: String, effort: String, kind: String, calls: Double?
         var input: Double, cache_read: Double, cache_write: Double, output: Double, tokens: Double, hit_rate: Double, cost: Double, priced: Bool
         var duration_ms: Double?, ttft_ms: Double?, tps: Double?, decode_tps: Double?
         var times: Double { calls ?? 1 }
@@ -101,9 +119,9 @@ nonisolated struct Calls: Decodable, Sendable {
 }
 
 nonisolated struct Names: Decodable, Sendable {
-    struct Name: Decodable, Sendable { var model: String, id: String, label: String, provider: String, company: String, asked: [String], agents: [String], efforts: [Of<Effort>] }
+    struct Name: Decodable, Sendable { @ModelName var id: String; @ModelName var label: String; var model: String, provider: String, company: String, asked: [String], agents: [String], efforts: [Of<Effort>] }
     struct Effort: Decodable, Sendable { var effort: String }
-    struct Seen: Decodable, Sendable, Hashable { var model: String, id: String, label: String, provider: String, company: String, kind: String, first: Double, last: Double, calls: Double, asked: [String] }
+    struct Seen: Decodable, Sendable, Hashable { @ModelName var id: String; @ModelName var label: String; var model: String, provider: String, company: String, kind: String, first: Double, last: Double, calls: Double, asked: [String] }
     var generated_at: Double, since: Double?, names: [Of<Name>], seen: [Seen]
 }
 

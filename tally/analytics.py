@@ -7,7 +7,6 @@ import time
 from .config import (
     DEVICE_BY_ID,
     DEVICES,
-    LONG_STEPS,
     canonical_model,
     cost_of,
     effort_of,
@@ -15,11 +14,20 @@ from .config import (
     get_prices,
     infer_provider,
     is_variant_fingerprint,
+    change_moments,
     known_model,
-    long_tier,
+    listed_price,
+    long_steps,
     model_label,
     model_rates,
+    moment,
+    off_peak,
+    peak_times,
     price_for,
+    price_names,
+    speed_of,
+    steps_of,
+    two_caches,
     subscription_by_id,
     subscription_of,
     zone,
@@ -38,7 +46,22 @@ TYPES = ("input", "cache_write", "cache_read", "output")
 CONTEXT_BRACKETS = (("lt32k", 32000), ("32k_100k", 100000), ("100k_200k", 200000), ("200k_400k", 400000), ("400k_600k", 600000))
 
 CONTEXT_SQL = "((input+cache_read+cache_write)*1.0/calls)"
-TIER_SQL = " + ".join("(%s > %d)" % (CONTEXT_SQL, step) for step in LONG_STEPS)
+# The prompt by which a row's price step is found. A session's total, or a row of several calls, says nothing about how
+# long each prompt was: it gets the base price.
+STEP_SQL = "(CASE WHEN kind='session' OR calls>1 THEN 0 ELSE input+cache_read+cache_write END)"
+# config.speed_of, for rows added up in SQL
+UNMARKED_SQL = "substr(raw_model,-1) NOT IN (']','t','T','x','X','y','Y')"  # nearly every row: one cheap test
+SPEED_SQL = (
+    "CASE WHEN " + UNMARKED_SQL + " THEN '' "
+    "WHEN raw_model LIKE '%[ultrafast]' THEN 'ultrafast' WHEN raw_model LIKE '%[fast]' THEN 'fast' "
+    "WHEN raw_model LIKE '%[flex]' THEN 'flex' "
+    "WHEN model NOT LIKE 'claude-%' AND model NOT LIKE 'gpt-%' THEN '' "
+    "WHEN raw_model LIKE '%-ultrafast' OR raw_model LIKE '% ultrafast' THEN 'ultrafast' "
+    "WHEN raw_model LIKE '%-fast' OR raw_model LIKE '% fast' THEN 'fast' "
+    "WHEN model NOT LIKE 'gpt-%' THEN '' "
+    "WHEN raw_model LIKE '%-flex' OR raw_model LIKE '% flex' THEN 'flex' "
+    "WHEN raw_model LIKE '%-priority' OR raw_model LIKE '% priority' THEN 'fast' ELSE '' END"
+)
 
 BUCKET_SQL = {
     "day": "date(time/1000,'unixepoch','localtime')",
@@ -50,6 +73,8 @@ BUCKET_SQL = {
 }
 
 HOUR_MS = 3_600_000
+HALF_HOUR_MS = HOUR_MS // 2
+AGAIN = "+"  # after the hour in a bar's key, where the page and the apps do not look
 DAY_MS = 24 * HOUR_MS
 FIRST_MS = 1672531200000  # 2023: the hub takes no older call, see hub.valid_event
 BRACKET_SQL = (  # nothing asks for it any more, but the table of hours has the column
@@ -82,13 +107,82 @@ HOURLY_DETAIL = (
 )
 
 
-def group_sql(keys, where, *, hourly=False, detail=False, who=False):
+def by_model(has, column, none, otherwise, models=None):
+    """SQL for a column that only some prices need, so that the other models are not cut apart by it: `column(x)` for the
+    names with has(price) == x, `none` for those with nothing, `otherwise` for every other name. The names are those of
+    the price list. With `models`, the names the rows have, only those that need the column are tested for, and there is
+    no other name: most rows need one short test or none."""
+    if models is None:
+        priced = price_names()
+    else:
+        priced = {name: listed_price(name) for name in models if name is not None}
+        priced, otherwise = {name: price for name, price in priced.items() if price and has(price)}, none
+    names = {}
+    for name, price in priced.items():
+        if name.isprintable():  # a NUL or half a character would end the query; such a name gets `otherwise`
+            names.setdefault(has(price), []).append("'%s'" % name.replace("'", "''"))
+    cases = "".join("WHEN model IN (%s) THEN %s " % (",".join(found), column(x) if x else none) for x, found in names.items())
+    return "CASE %sELSE %s END" % (cases, otherwise) if cases else otherwise
+
+
+def tier_sql(models=None):
+    """The smallest prompt over the longest step a row passes, 0 under all of them: what price_for takes. For a model
+    with two cache prices a call that wrote to the cache is kept apart, as -1 - that: see tier_of."""
+    def column(found):
+        steps, two = found
+        cases = "".join("WHEN %s > %d THEN %d " % (STEP_SQL, step, step + 1) for step in reversed(steps))
+        tier = "CASE %sELSE 0 END" % cases if cases else "0"
+        return "CASE WHEN cache_write>0 THEN -1-(%s) ELSE %s END" % (tier, tier) if two else tier
+
+    def has(price):
+        found = steps_of(price), two_caches(price)
+        return found if any(found) else ()
+
+    return by_model(has, column, "0", column((long_steps(), True)), models)
+
+
+def tier_of(value):
+    """(prompt, wrote to the cache) as tier_sql wrote them in one number."""
+    return (-1 - value, True) if value < 0 else (value, False)
+
+
+def since_sql(models=None):
+    """The last day before the row on which its price changed, 0 before all of them and for a price that never does."""
+    def column(moments):
+        cases = "".join("WHEN time >= %d THEN %d " % (ms, ms) for ms in reversed(moments))
+        return "CASE %sELSE 0 END" % cases if cases else "0"
+
+    def has(price):
+        return tuple(sorted({moment(change["from"]) for change in price.get("changes", [])}))
+
+    return by_model(has, column, "0", column(change_moments()), models)
+
+
+def off_sql(models=None):
+    """config.off_peak in SQL, for the prices that have a cheaper time."""
+    hours, holidays = peak_times()
+    if not hours:
+        return "0"
+    off = ("NOT ((time/86400000+4)%%7 BETWEEN 1 AND 5 AND (time/3600000)%%24 IN (%s) AND time/86400000 NOT IN (%s))"
+           % (",".join(map(str, hours)), ",".join(map(str, holidays))))
+
+    def has(price):
+        return any("offpeak" in part for part in (price, *price.get("changes", [])))
+
+    return by_model(has, lambda _: off, "0", off, models)
+
+
+def group_sql(keys, where, *, hourly=False, detail=False, who=False, priced=True, models=None):
     """Group raw calls or combine their hourly sums using the same pricing dimensions."""
     fields = list(keys)
     if hourly:
-        fields.extend(("has_rc", "tier", HOURLY_TOKENS))
+        fields.extend(("has_rc", "tier"))
     else:
-        fields.extend(("(reported_cost IS NOT NULL) AS has_rc", TIER_SQL + " AS tier", TOKEN_SQL))
+        fields.extend(("(reported_cost IS NOT NULL) AS has_rc", tier_sql(models) + " AS tier"))
+    if priced:  # what a price depends on besides the size of the prompt; the hours keep time and name for this
+        fields.extend((since_sql(models) + " AS since", SPEED_SQL + " AS speed", off_sql(models) + " AS off"))
+    positions = ", ".join(str(i) for i in range(1, len(fields) + 1))  # what comes after these is added up
+    fields.append(HOURLY_TOKENS if hourly else TOKEN_SQL)
     if detail:
         fields.append(HOURLY_DETAIL if hourly else DETAIL_SQL)
         fields.append("MIN(device) AS d0, MAX(device) AS d1, %s AS row_count" % ("SUM(row_count)" if hourly else "COUNT(*)"))
@@ -97,9 +191,7 @@ def group_sql(keys, where, *, hourly=False, detail=False, who=False):
     table = "hourly AS events" if hourly else "events"
     if not hourly:
         where = "calls>0 AND (%s)" % where  # not the rows taken back, see db.keep_rows
-    positions = ", ".join(str(i) for i in range(1, len(keys) + 3))
     return "SELECT %s FROM %s WHERE %s GROUP BY %s" % (", ".join(fields), table, where, positions)
-
 
 def _call_speed(output, duration_ms, ttft_ms=None):
     """Return (tps, decode_tps) for one call; None when timing is unavailable."""
@@ -138,6 +230,8 @@ def parse_range(query):
     """Return time window start/end (ms) and bucket unit."""
     value = (query.get("range") or ["7d"])[0]
     now = zone_now()
+    # With the hour that is running. A call of a later one, by a clock that is ahead, waits: it has no bar yet either.
+    until = zone_ms(now.replace(second=0, microsecond=0)) + (60 - now.minute) * 60_000
     midnight = dt.datetime(now.year, now.month, now.day)
     unit = "day"
 
@@ -163,8 +257,7 @@ def parse_range(query):
 
     if value == "24h":
         # 24 real hours: by the clock it would be one less or one more when the clock is changed.
-        start_ms = zone_ms(now.replace(minute=0, second=0, microsecond=0)) - 23 * HOUR_MS
-        return {"id": value, "start": start_ms, "end": None, "from": None, "to": None, "unit": "hour"}
+        return {"id": value, "start": until - DAY_MS, "end": until, "from": None, "to": None, "unit": "hour"}
     elif value == "today":
         start, unit = midnight, "hour"
     elif value == "30d":
@@ -173,7 +266,7 @@ def parse_range(query):
         start = None
     else:
         value, start = "7d", midnight - dt.timedelta(days=6)
-    return {"id": value, "start": zone_ms(start) if start else 0, "end": None, "from": None, "to": None, "unit": unit}
+    return {"id": value, "start": zone_ms(start) if start else 0, "end": until, "from": None, "to": None, "unit": unit}
 
 
 def build_where(
@@ -283,14 +376,39 @@ def shifted_time_sql(start, end=None):
     return "tvshift(time)" if len(ahead) > 1 else "time/1000 + %d" % ahead.pop(), "'unixepoch'"
 
 
+def hour_key(ms):
+    """The hour on the zone's clock. The one that comes twice when the clock is set back has a mark the second time."""
+    clock = zone_clock_dt(ms)
+    return clock.strftime("%Y-%m-%d %H") + (AGAIN if clock.fold else "")
+
+
+def again_sql(start, end):
+    """The mark of `hour_key` for SQL. Hours are only asked for a day or two at a time."""
+    last = end or int(time.time() * 1000) + DAY_MS
+    twice = [ms for ms in range(start // HALF_HOUR_MS * HALF_HOUR_MS, last, HALF_HOUR_MS) if zone_clock_dt(ms).fold]
+    return " || CASE WHEN time>=%d AND time<%d THEN '%s' ELSE '' END" % (twice[0], twice[-1] + HALF_HOUR_MS, AGAIN) if twice else ""
+
+
 def bucket_sql(unit, start, end=None):
     """SQL expression for a bucket key in the configured timezone."""
     if unit not in ("day", "hour") or zone() is None:
-        return BUCKET_SQL[unit]
+        return BUCKET_SQL[unit] + (again_sql(start, end) if unit == "hour" else "")
     shifted, mods = shifted_time_sql(start, end)
     if unit == "day":
         return "date(%s,%s)" % (shifted, mods)
-    return "strftime('%%Y-%%m-%%d %%H', %s,%s)" % (shifted, mods)
+    return "strftime('%%Y-%%m-%%d %%H', %s,%s)" % (shifted, mods) + again_sql(start, end)
+
+
+def price_of(row):
+    """What a million tokens of one stored row cost."""
+    prompt = row["input"] + row["cache_read"] + row["cache_write"]
+    whole = row["kind"] == "session" or row["calls"] > 1  # STEP_SQL
+    how = (row["time"], speed_of(row["model"], row["raw_model"]), off_peak(row["time"]),
+           row["cache_write"] > 0, row["cache_read"] > 0)
+    price = price_for(row["model"], 0 if whole else prompt, *how)
+    if whole and price and price != price_for(row["model"], prompt, *how):
+        price["assumed"] = True  # some of its calls may have been over a step
+    return price
 
 
 class Group:
@@ -344,7 +462,8 @@ class Group:
         self.ttft_ms_sum = int(row["ttft_ms"] or 0)
         self.decode_ms_sum = int(row["dec_ms"] or 0)
         self.decode_output = int(row["dec_out"] or 0)
-        price = price_for(self.model, row["tier"])
+        prompt, wrote = tier_of(row["tier"])
+        price = price_for(self.model, prompt, row["since"], row["speed"], row["off"], wrote)
         self.reported = bool(row["has_rc"])
         self.priced = self.reported or (price is not None)
         self.unpriced = 0 if self.priced else self.tokens
@@ -496,7 +615,7 @@ class Acc:
             "cache_read": self.cache_read,
             "cache_write": self.cache_write,
             "output": self.output,
-            "cost": round(self.cost, 6),
+            "cost": money(self.cost),
             "unpriced": self.unpriced,
             "calls": self.calls,
             "hit_rate": self.hit_rate,
@@ -509,11 +628,31 @@ class Acc:
         }
 
 
+# The models the calls have, by one seek in the index on (source, model) for each: DISTINCT would read every row.
+MODELS_SQL = (
+    "WITH RECURSIVE s(source) AS (SELECT MIN(source) FROM events UNION ALL "
+    "SELECT (SELECT MIN(source) FROM events WHERE source > s.source) FROM s WHERE source IS NOT NULL), "
+    "p(source, model) AS (SELECT source, (SELECT MIN(model) FROM events WHERE source=s.source) FROM s "
+    "WHERE source IS NOT NULL UNION ALL "
+    "SELECT source, (SELECT MIN(model) FROM events WHERE source=p.source AND model > p.model) FROM p "
+    "WHERE model IS NOT NULL) "
+    "SELECT DISTINCT model FROM p WHERE model IS NOT NULL"
+)
+
+
 def fetch_groups(conn, start, bucket=None, end=None, hourly=False, **filters):
     where, params = build_where(start, end=end, **filters)
     keys = (bucket_sql(bucket, start, end) + " AS bucket", "source", "agent", "provider", "model")
-    sql = group_sql(keys, where, hourly=hourly, detail=True, who=bucket == "session")
-    return [Group(row) for row in conn.execute(sql, params)]
+    opened = not conn.in_transaction
+    if opened:  # the names and the rows as of one moment
+        conn.execute("BEGIN")
+    try:
+        present = [model for model, in conn.execute("SELECT DISTINCT model FROM hourly" if hourly else MODELS_SQL)]
+        sql = group_sql(keys, where, hourly=hourly, detail=True, who=bucket == "session", models=present)
+        return [Group(row) for row in conn.execute(sql, params)]
+    finally:
+        if opened:
+            conn.execute("COMMIT")
 
 
 def sessions_used(conn, start, end=None, hourly=False, **filters):
@@ -523,6 +662,11 @@ def sessions_used(conn, start, end=None, hourly=False, **filters):
     if hourly:
         sql = sql.replace("calls>0", "n>0")
     return {tuple(row) for row in conn.execute(sql % ("hourly AS events" if hourly else "events", where), params)}
+
+
+def money(usd):
+    """Exact for a single token, so that whoever adds up bars, days or models gets the same as the total."""
+    return round(usd, 10)
 
 
 def bump(table, key, value):
@@ -546,8 +690,7 @@ def bucket_keys(unit, start_ms, seen, end_ms=None):
     if unit == "hour":
         # By real hours: one that a clock change leaves out has no bar. In half steps, as Lord Howe moves by 30 minutes.
         last = end_ms - 1 if end_ms is not None else zone_ms(now)
-        return list(dict.fromkeys(zone_clock_dt(ms).strftime("%Y-%m-%d %H")
-                                  for ms in range(min(start_ms, last), last + 1, HOUR_MS // 2)))
+        return list(dict.fromkeys(hour_key(ms) for ms in range(min(start_ms, last), last + 1, HALF_HOUR_MS)))
     anchor = zone_clock_dt(max(start_ms, end_ms - 1)) if end_ms is not None else now
     last = dt.datetime(anchor.year, anchor.month, anchor.day)
     if start_ms:
@@ -576,7 +719,7 @@ def build_buckets(groups, unit, start_ms, end_ms=None):
     out = []
     for key in bucket_keys(unit, start_ms, set(by_key), end_ms=end_ms):
         slot = by_key.get(key) or blank_bucket(key)
-        slot["cost_by_model"] = {k: round(v, 6) for k, v in slot["cost_by_model"].items()}
+        slot["cost_by_model"] = {k: money(v) for k, v in slot["cost_by_model"].items()}
         out.append(slot)
     return out
 
@@ -794,7 +937,9 @@ def build_overview(conn, query, *, hourly=False):
     return {
         "generated_at": int(time.time() * 1000),
         "unit": unit,
-        "totals": dict(totals.row(), cost_parts=dict(zip(TYPES, (round(v, 6) for v in totals.parts)))),
+        # A tool's own price is one sum: how it divides into the four kinds is worked out, not told.
+        "totals": dict(totals.row(), cost_parts=dict(zip(TYPES, (money(v) for v in totals.parts))),
+                       cost_parts_estimated=any(group.reported and group.tokens for group in groups)),
         "buckets": build_buckets(groups, unit, start, end_ms=end),
         "by_model": by_model,
         "by_agent": by_agent,
@@ -839,7 +984,7 @@ def build_glance(conn, *, hourly=False):
         if path:  # not one in memory
             yesterday = (midnight - dt.timedelta(days=1)).date().isoformat()
             _glance[path] = (key, time.monotonic() + 3600, {k: day for k, day in days.items() if k < yesterday})
-    add(recent)
+    add(recent, parse_range({"range": ["today"]})["end"])
     return {"generated_at": int(time.time() * 1000), "midnight": zone_ms(midnight + dt.timedelta(days=1)), "days": list(days.values())}
 
 
@@ -897,7 +1042,7 @@ def build_session(conn, query):
         raw_m = (row["raw_model"] or m).strip()
         fp = (row["fingerprint"] or raw_m or m).strip()
         is_var = is_variant_fingerprint(m, fp)
-        price = price_for(m, long_tier((row["input"] + row["cache_read"] + row["cache_write"]) / row["calls"]))
+        price = price_of(row)
         rc = row["reported_cost"]
         has_rc = rc is not None
         assumed = (not has_rc) and bool(price and price.get("assumed"))
@@ -952,9 +1097,9 @@ def build_session(conn, query):
             "context": prompt / row["calls"],
             "tokens": tok,
             "hit_rate": row["cache_read"] / prompt if prompt else 0.0,
-            "cost": round(cost_val, 6),
+            "cost": money(cost_val),
             "cum_tokens": cum_tokens,
-            "cum_cost": round(cum_cost, 6),
+            "cum_cost": money(cum_cost),
             "duration_ms": dur_ms,
             "ttft_ms": ttft_ms,
             "tps": call_tps,
@@ -1014,27 +1159,50 @@ def build_session(conn, query):
     }
 
 
+def _case(branches, otherwise):
+    """CASE WHEN ... ELSE ... over (sql, params) pairs: just `otherwise` where no branch differs from it."""
+    if all(value == otherwise for _, value in branches):
+        return otherwise
+    sql, params = "CASE", []
+    for (when, when_params), (value, value_params) in branches:
+        sql += " WHEN %s THEN %s" % (when, value)
+        params += when_params + value_params
+    return "%s ELSE %s END" % (sql, otherwise[0]), params + otherwise[1]
+
+
 def cost_order_sql(conn):
     """SQL expression pricing every row in USD * 1e6, honoring authoritative reported_cost."""
+    steps, moments, off = long_steps()[::-1], change_moments()[::-1], off_sql()
+
+    def by_size(model, at, speed, is_off):
+        def rates(prompt, wrote):
+            price = price_for(model, prompt, at, speed, is_off, wrote)
+            return (
+                "input*? + cache_read*? + (cache_write-cache_write_1h)*? + cache_write_1h*? + output*?",
+                [price[k] for k in ("input", "cache_read", "cache_write", "cache_write_1h", "output")],
+            )
+
+        def sized(wrote):
+            return _case([(("%s > ?" % STEP_SQL, [step]), rates(step + 1, wrote)) for step in steps], rates(0, wrote))
+
+        return _case([(("cache_write>0", []), sized(True))], sized(False))
+
+    def by_time(model, at):
+        def by_peak(speed):
+            return _case([((off, []), by_size(model, at, speed, True))], by_size(model, at, speed, False))
+
+        standard = by_peak("")
+        marked = [((SPEED_SQL + " = ?", [speed]), by_peak(speed)) for speed in ("ultrafast", "fast", "flex")]
+        # nearly every row stops at the first test
+        return _case([((UNMARKED_SQL, []), standard), *marked], standard)
+
     parts, params = [], []
     for (model,) in conn.execute("SELECT DISTINCT model FROM events"):
-        price = price_for(model)
-        if not price or not any(price.get(k) for k in ("input", "output", "cache_read", "cache_write")):
+        if price_for(model) is None:
             continue
-        rate_sql = "input*? + cache_read*? + (cache_write-cache_write_1h)*? + cache_write_1h*? + output*?"
-        long = price.get("long")
-        parts.append("WHEN ? THEN " + ("CASE WHEN %s > ? THEN %s ELSE %s END" % (CONTEXT_SQL, rate_sql, rate_sql) if long else rate_sql))
-        params.append(model)
-        if long:
-            params.append(long["over"])
-        for rates in (long, price) if long else (price,):
-            params += [
-                rates["input"],
-                rates["cache_read"],
-                rates["cache_write"],
-                rates.get("cache_write_1h", rates["cache_write"]),
-                rates["output"],
-            ]
+        sql, values = _case([(("time >= ?", [ms]), by_time(model, ms)) for ms in moments], by_time(model, 0))
+        parts.append("WHEN ? THEN " + sql)
+        params += [model, *values]
     token_case = ("CASE model " + " ".join(parts) + " ELSE 0 END") if parts else "0"
     expr = "CASE WHEN reported_cost IS NOT NULL THEN reported_cost * 1000000.0 ELSE (%s) END" % token_case
     return expr, params
@@ -1130,7 +1298,7 @@ def build_calls(conn, query, *, hourly=False):
 
     items = []
     for row in rows:
-        price = price_for(row["model"], long_tier((row["input"] + row["cache_read"] + row["cache_write"]) / row["calls"]))
+        price = price_of(row)
         rc = row["reported_cost"]
         has_rc = rc is not None
         parts = cost_of(
@@ -1178,7 +1346,7 @@ def build_calls(conn, query, *, hourly=False):
             "context": prompt / row["calls"],
             "tokens": prompt + row["output"],
             "hit_rate": row["cache_read"] / prompt if prompt else 0.0,
-            "cost": round(cost_val, 6),
+            "cost": money(cost_val),
             "duration_ms": dur_ms,
             "ttft_ms": ttft_ms,
             "tps": call_tps,

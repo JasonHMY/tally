@@ -35,32 +35,35 @@
   <link rel="modulepreload" href="/js/sheets.js">
   <link rel="modulepreload" href="/js/views/cache.js">
   <link rel="modulepreload" href="/js/views/calls.js">
+  <link rel="modulepreload" href="/js/views/full.js">
   <link rel="modulepreload" href="/js/views/names.js">
   <link rel="modulepreload" href="/js/views/overview.js">
+  <link rel="modulepreload" href="/js/views/readable.js">
   <link rel="modulepreload" href="/js/views/sessions.js">
   <script type="module" src="/js/main.js"></script>
 </head>
 <body>
   <div class="top">
     <button type="button" id="brand" class="brand" data-act="home" aria-label="Tally"></button>
-    <nav id="nav">
-      <button type="button" data-act="view" data-val="overview"></button>
-      <button type="button" data-act="view" data-val="names"></button>
-      <button type="button" data-act="view" data-val="sessions"></button>
-      <button type="button" data-act="view" data-val="cache"></button>
-      <button type="button" data-act="view" data-val="calls"></button>
-    </nav>
+    <div id="back"></div>
     <div id="filters" class="filters"></div>
-    <div id="range" class="switch" role="group"></div>
     <div id="dates" class="dates"></div>
   </div>
   <main>
-    <h1 id="title" class="sr"></h1>
+    <h1 id="title" class="sr" tabindex="-1"></h1>
     <div id="banner"></div>
     <div id="search"></div>
     <div id="chips" class="chips"></div>
     <div id="view" class="view"></div>
   </main>
+  <!-- The first iPhone app has a bar of its own and presses these. -->
+  <nav id="nav" hidden>
+    <button type="button" data-act="view" data-val="overview"></button>
+    <button type="button" data-act="view" data-val="names"></button>
+    <button type="button" data-act="view" data-val="sessions"></button>
+    <button type="button" data-act="view" data-val="cache"></button>
+    <button type="button" data-act="view" data-val="calls"></button>
+  </nav>
   <dialog id="sheet" class="sheet" aria-labelledby="sheet-title"></dialog>
 </body>
 </html>

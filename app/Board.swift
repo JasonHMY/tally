@@ -12,6 +12,7 @@ struct FiguresView: View {
     var cache = false
     var chart = true
     var legend = false
+    var isFirst = false // the first page says only what has to be said
     @Environment(Desk.self) private var desk
     @Environment(\.isStacked) private var isStacked
     @Namespace private var space
@@ -22,42 +23,59 @@ struct FiguresView: View {
         let models = only ?? data.by_model
         let sum = own ?? only.map { $0.reduce(Sum()) { $0 + $1.sum } } ?? data.totals
         let across = isStacked ? 2 : figures.count < 5 ? figures.count : 4
+        let picks = chart || (isFirst && !desk.shown.has("models")) // whether anything follows the one that is picked
         VStack(alignment: .leading, spacing: 12) {
-            Grid(horizontalSpacing: 0, verticalSpacing: 4) {
-                ForEach(Array(stride(from: 0, to: figures.count, by: across)), id: \.self) { start in
-                    GridRow {
-                        ForEach(figures[start..<min(start + across, figures.count)]) { figure in
-                            Button { withAnimation(Motion.quick) { desk.shown.by[view] = figure.rawValue } } label: {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    Text(cache ? say("head." + figure.rawValue) : figure.name).font(.footnote).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
-                                    Spacer(minLength: 2) // a number that had to get smaller stands on the same line as the others
-                                    Num(amount: figure.show(sum), style: .title3, weight: .semibold)
+            if isFirst, Set(figures).isSubset(of: [.tokens, .cost]) { // nobody takes one for the other, so they need no names
+                let row = isStacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 20))
+                row {
+                    ForEach(figures) { figure in
+                        Button { pick(figure, view) } label: { Num(amount: figure.show(sum), style: .largeTitle, weight: .semibold).opacity(figure == picked || !picks ? 1 : 0.45).contentShape(.rect) }
+                            .buttonStyle(.plain).allowsHitTesting(picks).help(figure.name)
+                            .accessibilityLabel(figure.name + " " + (figure.show(sum)?.whole ?? "–")).accessibilityAddTraits(figure == picked ? .isSelected : [])
+                    }
+                }
+                .shrinksTogether(!isStacked).padding(.horizontal, edge).padding(.top, 4)
+            } else {
+                Grid(horizontalSpacing: 0, verticalSpacing: 4) {
+                    ForEach(Array(stride(from: 0, to: figures.count, by: across)), id: \.self) { start in
+                        GridRow {
+                            ForEach(figures[start..<min(start + across, figures.count)]) { figure in
+                                Button { pick(figure, view) } label: {
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        Text(cache ? say("head." + figure.rawValue) : figure.name).font(.footnote).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                                        Spacer(minLength: 2) // a number that had to get smaller stands on the same line as the others
+                                        Num(amount: figure.show(sum), style: .title3, weight: .semibold)
+                                    }
+                                    .padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                                    .background { if figure == picked, picks { RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.fill.tertiary).matchedGeometryEffect(id: "picked", in: space) } }
+                                    .contentShape(.rect)
                                 }
-                                .padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                                .background { if figure == picked, chart { RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.fill.tertiary).matchedGeometryEffect(id: "picked", in: space) } }
-                                .contentShape(.rect)
+                                .buttonStyle(.plain).allowsHitTesting(picks) // disabled, they would be pale
+                                .accessibilityElement(children: .combine).accessibilityAddTraits(!picks ? .isStaticText : figure == picked ? .isSelected : []).accessibilityRemoveTraits(picks ? [] : .isButton)
                             }
-                            .buttonStyle(.plain).allowsHitTesting(chart) // disabled, they would be pale
-                            .accessibilityElement(children: .combine).accessibilityAddTraits(!chart ? .isStaticText : figure == picked ? .isSelected : []).accessibilityRemoveTraits(chart ? [] : .isButton)
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .fixedSize(horizontal: false, vertical: true)
             if chart {
                 let plot = Plot(data, picked, of: models)
-                if !plot.isEmpty { PlotView(plot: plot, legend: legend).padding(.horizontal, 8).animation(Motion.standard, value: data.generated_at) }
+                if !plot.isEmpty { PlotView(plot: plot, legend: legend, isBare: isFirst).padding(.horizontal, isFirst ? edge : 8).animation(Motion.standard, value: data.generated_at) }
             }
         }
         .sensoryFeedback(.selection, trigger: picked)
         .listRowInsets(.init(top: 8, leading: 8, bottom: 12, trailing: 8))
     }
+
+    private func pick(_ figure: Figure, _ view: String) { withAnimation(Motion.quick) { desk.shown.by[view] = figure.rawValue } }
 }
 
 struct PlotView: View {
     var plot: Plot
     var legend: Bool
+    var isBare = false // only the bars, and the days they begin and end with
     @Environment(Desk.self) private var desk
+    @Environment(\.isInPanel) private var isInPanel
     @State private var picked: String?
 
     var body: some View {
@@ -111,9 +129,14 @@ struct PlotView: View {
             }
         }
         .chartLegend(.hidden)
+        .chartXAxis(isBare ? .hidden : .automatic).chartYAxis(isBare ? .hidden : .automatic)
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
-        .frame(height: 180)
+        .frame(height: !isBare ? 180 : isInPanel ? 100 : 150)
         .sensoryFeedback(.selection, trigger: picked) { $1 != nil }
+        if isBare, let first = plot.bars.first, let last = plot.bars.last {
+            HStack { Text(numbers.name(first, plot.unit)); Spacer(); if last.id != first.id { Text(numbers.name(last, plot.unit)) } }
+                .font(.round(.caption, .regular)).foregroundStyle(.secondary).dynamicTypeSize(...DynamicTypeSize.xLarge).accessibilityHidden(true) // each bar says it
+        }
         if legend { // one text, so that it goes on in a second line
             plot.series.reduce(Text(verbatim: "")) { $0 + Text(Image(systemName: "circle.fill")).font(.system(size: 9)).baselineOffset(1).foregroundStyle(desk.tint($1.id)) + Text("\u{a0}\u{a0}" + $1.name.replacing(" ", with: "\u{a0}") + "    ") }
                 .font(.footnote).foregroundStyle(.secondary).accessibilityLabel(listed(plot.series.map(\.name)))
@@ -176,6 +199,22 @@ private struct Tip: View {
 
 // MARK: tables
 
+/// Side by side on a phone, where there is only room for four.
+private struct Rows<Cell: View>: View {
+    var figures: [Figure]
+    @ViewBuilder var cell: (Figure) -> Cell
+
+    var body: some View {
+        ForEach(Array(stride(from: 0, to: figures.count, by: 4)), id: \.self) { start in
+            HStack(spacing: 8) {
+                ForEach(0..<(figures.count > 4 ? 4 : figures.count), id: \.self) { i in
+                    if start + i < figures.count { cell(figures[start + i]).frame(maxWidth: .infinity, alignment: .leading) } else { Color.clear.frame(maxWidth: .infinity, maxHeight: 1) }
+                }
+            }
+        }
+    }
+}
+
 /// The numbers of a row in columns: under its name on a phone, beside it where there is room.
 struct Columns<Name: View>: View {
     var figures: [Figure], sum: Sum
@@ -194,7 +233,7 @@ struct Columns<Name: View>: View {
         } else if isWide {
             HStack(spacing: 8) { name.frame(minWidth: 120, maxWidth: .infinity, alignment: .leading); numbers(.trailing, width).layoutPriority(1) } // the name has all that they leave
         } else {
-            VStack(alignment: .leading, spacing: 4) { name; HStack(spacing: 8) { numbers(.leading, .infinity) } }
+            VStack(alignment: .leading, spacing: 4) { name; Rows(figures: figures) { number($0, named: true) } }
         }
     }
 
@@ -204,9 +243,9 @@ struct Columns<Name: View>: View {
 
     /// A speed with the waiting in it is grey, and says so to whoever cannot see that.
     private func number(_ x: Figure, named: Bool = false) -> some View {
-        let amount = x.show(sum), waits = x == .speed && sum.waits
+        let amount = x.show(sum), waits = x == .speed && sum.waits, isNameless = x == .cost && sum.cost == 0 && sum.nameless > 0 && sum.nameless == sum.unpriced
         let said = [named ? x.name : "", amount?.whole ?? "–"].filter { !$0.isEmpty }.joined(separator: " ")
-        return Num(amount: amount, weight: weight).foregroundStyle(waits ? .secondary : .primary)
+        return Num(amount: amount, weight: weight).foregroundStyle(waits || isNameless ? .secondary : .primary)
             .accessibilityLabel(waits && amount != nil ? listed([said, say("times.whole")]) : said)
     }
 }
@@ -223,6 +262,7 @@ struct ModelsSection: View {
     var figures: [Figure]
     var scope = Scope()
     var cache = false
+    var isAlone = false // on a page that has its name already
     @Environment(Desk.self) private var desk
     @State private var open: Set<String> = []
 
@@ -234,7 +274,7 @@ struct ModelsSection: View {
         let companies = !desk.shown.grouped ? [] : Dictionary(grouping: sorted) { $0.provider }.map { (id: $0, sum: $1.reduce(Sum()) { $0 + $1.sum }, models: $1) }.sorted { by.before($0.sum, $1.sum, flipped: flipped) }
         let onShow = desk.shown.grouped ? companies.flatMap { fold($0.models, $0.id).shown } : fold(sorted, "all").shown
         Section {
-            Heads(title: say("by.model"), figures: figures, by: by, flipped: flipped, cache: cache) { figure in
+            Heads(title: isAlone ? "" : say("by.model"), figures: figures, by: by, flipped: flipped, cache: cache) { figure in
                 withAnimation(Motion.standard) { (desk.shown.sort[view], desk.shown.flipped[view]) = (figure.rawValue, figure == by && !flipped) }
             }
             if desk.shown.grouped {
@@ -250,14 +290,14 @@ struct ModelsSection: View {
                     }
                 }
             } else { rows(sorted, "all", dot: true) }
-            let missing = figures.contains(.cost) ? data.by_model.filter(\.lacksPrice) : []
+            let missing = figures.contains(.cost) ? data.by_model.filter(\.wantsPrice) : []
             ForEach(missing, id: \.id) { model in NavigationLink("\(say("price.missing")) \(model.label)", value: Place.model(model.id, scope)).font(.footnote) }
         } footer: { Waits(figures: figures, sums: companies.map(\.sum) + onShow.map(\.sum)) }
     }
 
     /// The ones that hardly count are behind one row.
     private func fold(_ models: [Of<Overview.Model>], _ key: String) -> (folds: Bool, small: Int, shown: [Of<Overview.Model>]) {
-        let small = models.filter { $0.sum.cost < 0.01 * data.totals.cost && $0.sum.tokens < 0.01 * data.totals.tokens && !$0.lacksPrice }
+        let small = models.filter { $0.sum.cost < 0.01 * data.totals.cost && $0.sum.tokens < 0.01 * data.totals.tokens && !$0.wantsPrice }
         let folds = models.count > 3 && small.count > 1
         return (folds, small.count, folds && !open.contains(key) ? models.filter { model in !small.contains { $0.id == model.id } } : models)
     }
@@ -296,11 +336,11 @@ private struct Heads: View {
     @Environment(\.dynamicTypeSize) private var type
 
     var body: some View {
-        let title = Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+        let title = Text(title).font(.headline).accessibilityAddTraits(.isHeader).accessibilityHidden(title.isEmpty)
         Group {
             if type.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 4) {
-                    title
+                if !self.title.isEmpty || sort != nil { VStack(alignment: .leading, spacing: 4) { // the names of the numbers are in each row
+                    if !self.title.isEmpty { title }
                     if let by, let sort {
                         HStack {
                             Picker(say("sort"), selection: Binding { by } set: { sort($0) }) { ForEach(figures) { Text($0.name).tag($0) } }.pickerStyle(.menu).labelsHidden().fixedSize()
@@ -308,9 +348,9 @@ private struct Heads: View {
                         }
                         .buttonStyle(.borderless)
                     }
-                }
+                } }
             } else if isWide { HStack(spacing: 8) { title.frame(minWidth: 120, maxWidth: .infinity, alignment: .leading); names(.trailing, width).layoutPriority(1) } } else {
-                VStack(alignment: .leading, spacing: 10) { title; HStack(spacing: 8) { names(.leading, .infinity) } }
+                VStack(alignment: .leading, spacing: 10) { if !self.title.isEmpty { title }; Rows(figures: figures) { name($0, .leading, .infinity) } }
             }
         }
         .padding(.trailing, leads ? arrowWidth : 0)
@@ -321,54 +361,173 @@ private struct Heads: View {
     private var arrow: some View { Image(systemName: "chevron.down").imageScale(.small).rotationEffect(.degrees(isUp ? 180 : 0)) }
 
     private func names(_ side: Alignment, _ width: CGFloat) -> some View {
-        ForEach(figures) { figure in
-            Button { sort?(figure) } label: {
-                HStack(spacing: 2) {
-                    Text(cache ? say("head." + figure.rawValue) : figure.name).lineLimit(1).minimumScaleFactor(0.6)
-                    if figure == by { arrow }
-                }
-                .font(.footnote).foregroundStyle(figure == by ? .primary : .secondary).frame(maxWidth: width, alignment: side).contentShape(.rect)
+        ForEach(figures) { name($0, side, width) }
+    }
+
+    private func name(_ figure: Figure, _ side: Alignment, _ width: CGFloat) -> some View {
+        Button { sort?(figure) } label: {
+            HStack(spacing: 2) {
+                Text(cache ? say("head." + figure.rawValue) : figure.name).lineLimit(1).minimumScaleFactor(0.6)
+                if figure == by { arrow }
             }
-            .buttonStyle(.plain).allowsHitTesting(sort != nil) // disabled, they would be pale
-            .accessibilityHidden(sort == nil) // each number says it
-            .accessibilityValue(figure == by ? say(isUp ? "sorted.up" : "sorted.down") : "")
+            .font(.footnote).foregroundStyle(figure == by ? .primary : .secondary).frame(maxWidth: width, alignment: side).contentShape(.rect)
         }
+        .buttonStyle(.plain).allowsHitTesting(sort != nil) // disabled, they would be pale
+        .accessibilityHidden(sort == nil) // each number says it
+        .accessibilityValue(figure == by ? say(isUp ? "sorted.up" : "sorted.down") : "")
     }
 }
 
 // MARK: pages
 
+/// How much, when and with whom. All the rest is a row that leads to it, unless it was put back here in the settings.
 struct OverviewPage: View {
-    var scope = Scope()
-    var title = Tab.overview.name
     @Environment(Desk.self) private var desk
 
     var body: some View {
-        Screen(query: desk.overview(scope), title: title) { (data: Overview) in
-            let shown = desk.shown
-            let figures = shown.figures.filter(\.on).compactMap { Figure(rawValue: $0.id) }
+        let shown = desk.shown, cards = shown.parts.filter(\.on).map(\.id)
+        Screen(query: desk.overview(), title: Page.overview.name, isFirst: true) { (data: Overview) in
+            let figures = shown.figures.filter(\.on).figures
             if data.totals.isEmpty { Empty() } else {
-                FiguresView(data: data, figures: figures, chart: shown.has("chart"), legend: !(shown.has("models") && shown.grouped))
+                FiguresView(data: data, figures: figures, chart: shown.has("chart"), legend: shown.has("models") && !shown.grouped, isFirst: true)
+                if !shown.has("models") { CompaniesSection(data: data, figure: figures.first { $0.rawValue == shown.by["overview"] } ?? figures[0]) }
             }
-            ForEach(shown.parts.filter(\.on)) { part in
-                switch part.id {
-                case "limits" where scope == Scope(): LimitsSection(data: data)
-                case "models" where !data.totals.isEmpty: ModelsSection(data: data, figures: figures, scope: scope)
-                case "machines" where !data.totals.isEmpty: machines(data, figures)
-                case "tools" where !data.totals.isEmpty && scope.agent.isEmpty: tools(data, figures)
+            ForEach(cards, id: \.self) { card in
+                switch card {
+                case "limits": LimitsSection(data: data)
+                case "models" where !data.totals.isEmpty: ModelsSection(data: data, figures: figures)
+                case "machines" where !data.totals.isEmpty: MachinesSection(data: data, figures: figures)
+                case "tools" where !data.totals.isEmpty: ToolsSection(data: data, figures: figures)
                 default: EmptyView()
                 }
             }
+            MoreSection(data: data)
         }
         .task { await desk.loadAhead() }
     }
+}
 
-    private func machines(_ data: Overview, _ figures: [Figure]) -> some View {
+/// The companies with one number each, best first.
+private struct CompaniesSection: View {
+    var data: Overview, figure: Figure
+    @State private var isOpen = false
+    private typealias Company = (id: String, sum: Sum, models: [Of<Overview.Model>])
+
+    var body: some View {
+        let all: [Company] = Dictionary(grouping: data.by_model) { $0.provider }.map { (id: $0, sum: $1.reduce(Sum()) { $0 + $1.sum }, models: $1) }.sorted { figure.before($0.sum, $1.sum, flipped: false) }
+        let most = min(4, all.count)
+        Section {
+            ForEach(all.prefix(most), id: \.id) { row($0) }
+            if most < all.count {
+                let rest = all[most...]
+                DisclosureGroup(isExpanded: $isOpen) { ForEach(rest, id: \.id) { row($0) } } label: {
+                    value(rest.reduce(Sum()) { $0 + $1.sum }) { Text(t("%@ more", numbers.whole(Double(rest.count)))).foregroundStyle(.secondary).padding(.leading, 19) }
+                }
+                .disclosureGroupStyle(Fold())
+            }
+        }
+    }
+
+    /// One with a single model has nothing to say that its model does not.
+    private func row(_ company: Company) -> some View {
+        NavigationLink(value: company.models.count == 1 ? Place.model(company.models[0].id, Scope()) : .company(company.id, Scope())) {
+            value(company.sum) { HStack(spacing: 10) { Dot(company: company.id); Text(company.models[0].who.company) } }
+        }
+    }
+
+    private func value(_ sum: Sum, @ViewBuilder _ name: () -> some View) -> some View {
+        LabeledContent { Num(amount: figure.show(sum), style: .body).foregroundStyle(Color.primary) } label: { name() }
+    }
+}
+
+/// The pages behind this one, each with a short word that is known already.
+private struct MoreSection: View {
+    var data: Overview
+    @Environment(Desk.self) private var desk
+
+    var body: some View {
+        let now = Date.now.timeIntervalSince1970 * 1000, shown = desk.shown, all = data.totals
+        Section {
+            if !shown.has("limits"), let plan = data.plans(now).min(by: Snapshot.Plan.sooner) { row(.limits) { if !plan.isOld { FirstLimit(plan: plan, now: now) } } }
+            row(shown.has("models") ? .names : .models) { }
+            row(.sessions) { }
+            row(.cache) { number(Figure.hit.show(all)) }
+            row(.calls) { number(Figure.calls.show(all)) }
+            if !shown.has("machines"), desk.machines.count > 1 { row(.machines) { number(Figure.calls.show(Double(desk.machines.count))) } }
+            if !shown.has("tools"), data.by_agent.count > 1 { row(.tools) { number(Figure.calls.show(Double(data.by_agent.count))) } }
+        }
+    }
+
+    private func row(_ page: Page, @ViewBuilder _ value: () -> some View) -> some View {
+        NavigationLink(value: Place.page(page)) { LabeledContent { value() } label: { Text(page.name) } }
+    }
+
+    @ViewBuilder private func number(_ amount: Amount?) -> some View { if let amount { Num(amount: amount, style: .body, weight: .regular).foregroundStyle(Color.secondary) } }
+}
+
+/// The models with all that is known of them, and the way to the names they answered with.
+struct ModelsPage: View {
+    @Environment(Desk.self) private var desk
+
+    var body: some View {
+        Screen(query: desk.overview(), title: Page.models.name) { (data: Overview) in
+            if data.totals.isEmpty { Empty() } else { ModelsSection(data: data, figures: desk.shown.details.figures, isAlone: true) }
+            Section { NavigationLink(say("act.names"), value: Place.names(Scope())).font(.subheadline) }
+        }
+    }
+}
+
+/// One tool alone.
+struct ToolPage: View {
+    var id: String
+    @Environment(Desk.self) private var desk
+
+    var body: some View {
+        let scope = Scope(agent: id)
+        Screen(query: desk.overview(scope), title: id) { (data: Overview) in
+            let figures = desk.shown.details.figures
+            if data.totals.isEmpty { Empty() } else {
+                FiguresView(data: data, figures: figures, legend: !desk.shown.grouped)
+                ModelsSection(data: data, figures: figures, scope: scope)
+                if desk.shown.has("machines") { MachinesSection(data: data, figures: figures) }
+            }
+        }
+    }
+}
+
+struct MachinesPage: View {
+    @Environment(Desk.self) private var desk
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Screen(query: desk.overview(), title: Page.machines.name) { (data: Overview) in
+            MachinesSection(data: data, figures: desk.shown.details.figures) { dismiss() } // to what it did: the first page says its name
+        }
+    }
+}
+
+struct ToolsPage: View {
+    @Environment(Desk.self) private var desk
+
+    var body: some View {
+        Screen(query: desk.overview(), title: Page.tools.name) { (data: Overview) in
+            if data.totals.isEmpty { Empty() } else { ToolsSection(data: data, figures: desk.shown.details.figures, isAlone: true) }
+        }
+    }
+}
+
+/// A tap shows only that one, a second tap all of them again.
+private struct MachinesSection: View {
+    var data: Overview, figures: [Figure]
+    var picked: (() -> Void)? // on a page of its own, which has its name already
+    @Environment(Desk.self) private var desk
+
+    var body: some View {
         let machines = data.by_device.filter { !$0.sum.isEmpty || $0.silent }
-        return Section {
-            Heads(title: say("part.machines"), figures: figures, leads: false)
+        Section {
+            Heads(title: picked == nil ? say("part.machines") : "", figures: figures, leads: false)
             ForEach(machines, id: \.id) { x in
-                Button { desk.device = desk.device == x.id ? "" : x.id } label: {
+                Button { desk.device = desk.device == x.id ? "" : x.id; picked?() } label: {
                     Columns(figures: figures, sum: x.sum) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(name(x.who)).font(.subheadline)
@@ -376,14 +535,20 @@ struct OverviewPage: View {
                         }
                     }
                 }
-                .wholeRow().disabled(x.id.isEmpty || x.state == "account")
+                .wholeRow()
+                .allowsHitTesting(!x.id.isEmpty && x.state != "account").accessibilityRemoveTraits(x.id.isEmpty || x.state == "account" ? .isButton : []) // disabled, it would be pale
             }
         } footer: { Waits(figures: figures, sums: machines.map(\.sum)) }
     }
+}
 
-    private func tools(_ data: Overview, _ figures: [Figure]) -> some View {
+private struct ToolsSection: View {
+    var data: Overview, figures: [Figure]
+    var isAlone = false
+
+    var body: some View {
         Section {
-            Heads(title: say("part.tools"), figures: figures)
+            Heads(title: isAlone ? "" : say("part.tools"), figures: figures)
             ForEach(data.by_agent, id: \.id) { x in
                 NavigationLink(value: Place.tool(x.id)) { Columns(figures: figures, sum: x.sum) { Text(x.label).font(.subheadline) } }
             }
@@ -396,7 +561,7 @@ struct CachePage: View {
     @Environment(Desk.self) private var desk
 
     var body: some View {
-        Screen(query: desk.overview(), title: Tab.cache.name) { (data: Overview) in
+        Screen(query: desk.overview(), title: Page.cache.name) { (data: Overview) in
             let figures = [Figure.hit, .read, .write, .fresh]
             if data.totals.isEmpty { Empty() } else {
                 FiguresView(data: data, figures: figures, cache: true, legend: !desk.shown.grouped)
@@ -429,9 +594,9 @@ struct CompanyPage: View {
     var body: some View {
         let known: Overview? = desk.kept(desk.overview(scope))
         Screen(query: desk.overview(scope), title: known?.by_model.first { $0.provider == id }?.who.company ?? Words.company(id)) { (data: Overview) in
-            let figures = desk.shown.figures.filter(\.on).compactMap { Figure(rawValue: $0.id) }
-            let by = figures.first { $0.rawValue == desk.shown.sort["overview"] } ?? figures[0]
-            let models = data.by_model.filter { $0.provider == id }.sorted { by.before($0.sum, $1.sum, flipped: desk.shown.flipped["overview"] ?? false) }
+            let figures = desk.shown.details.figures
+            let by = figures.first { $0.rawValue == desk.shown.by["overview"] } ?? figures[0] // the one the chart shows
+            let models = data.by_model.filter { $0.provider == id }.sorted { by.before($0.sum, $1.sum, flipped: false) }
             if models.isEmpty { Empty() } else {
                 FiguresView(data: data, figures: figures, only: models)
                 Section { ForEach(models, id: \.id) { x in NavigationLink(value: Place.model(x.id, scope)) { Columns(figures: figures, sum: x.sum) { Text(x.label).font(.subheadline) } } } } footer: { Waits(figures: figures, sums: models.map(\.sum)) }
@@ -448,10 +613,10 @@ struct ModelPage: View {
 
     var body: some View {
         let data: Overview? = desk.kept(desk.overview(scope))
-        let title = data?.by_model.first { $0.id == id }?.label ?? id
+        let title = data?.by_model.first { $0.id == id }?.label ?? ModelName.shown(id)
         Screen(query: desk.overview(scope), title: title) { (data: Overview) in
             if let x = data.by_model.first(where: { $0.id == id }) {
-                let figures = desk.shown.figures.filter(\.on).compactMap { Figure(rawValue: $0.id) }
+                let figures = desk.shown.details.figures
                 FiguresView(data: data, figures: figures, only: [x])
                 if x.sum.times[3] == 0 { Text(say(x.sum.waits ? "times.whole" : "times.none")).font(.footnote).foregroundStyle(.secondary) }
                 Section {
@@ -467,12 +632,12 @@ struct ModelPage: View {
                     NavigationLink(say("act.calls"), value: Place.calls(inside))
                 }
                 .font(.subheadline)
-                Section {
+                if id != ModelName.none { Section {
                     if x.reported_cost, !x.lacksPrice { Text(say("price.reported")).font(.subheadline).foregroundStyle(.secondary) } else {
                         if let rates = x.rates { ForEach(Self.rates, id: \.0) { key, word in Fact(word, rates[key].map { $0.price == 0 ? say("cost.free") : numbers.rate($0.price) }) } }
                         Opens { Text(say(x.rates == nil ? "price.set" : "price.edit")).font(.subheadline).foregroundStyle(.tint) } leaf: { PriceView(model: x) }
                     }
-                } header: { Text(say("price")) }
+                } header: { Text(say("price")) } }
             } else { Empty() }
         }
     }

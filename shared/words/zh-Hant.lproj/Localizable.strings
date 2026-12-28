@@ -82,3 +82,7 @@
 "There is no Tally at %@, or one from before 2.3." = "%@ 上沒有 Tally，或者版本早於 2.3。";
 "Hide Others" = "隱藏其他";
 "Show All" = "全部顯示";
+"%@ runs out in %@" = "%@：%@後用完";
+"%@: %@ left" = "%@ 剩 %@";
+"%@: %@" = "%@：%@";
+"%@ more" = "其他 %@ 家";

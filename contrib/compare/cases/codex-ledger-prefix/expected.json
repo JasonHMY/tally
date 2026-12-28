@@ -1,0 +1,10 @@
+{
+  "tool": "codex",
+  "tokens": 12,
+  "why": "A log prefix ends after persistence of one completed response, before a snapshot. Its usage is 12. This tests partial history.",
+  "source": [
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/protocol/src/protocol.rs#L2662-L2734",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/tests/suite/token_usage_rollout.rs#L32-L110",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/src/session/mod.rs#L6696-L6714"
+  ]
+}

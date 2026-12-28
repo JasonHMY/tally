@@ -1,0 +1,9 @@
+{
+  "tool": "claude",
+  "tokens": 15,
+  "why": "Two blocks of one message and request. Output is cumulative (5 then 5), so count 10 + 5 once.",
+  "source": [
+    "https://platform.claude.com/docs/en/build-with-claude/streaming",
+    "https://github.com/anthropics/claude-code/issues/48808"
+  ]
+}

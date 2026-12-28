@@ -4,11 +4,11 @@
 import { fmtCost, fmtInt, fmtPct, group, join, tokenParts } from "./format.js";
 import { t } from "./i18n.js";
 
-const zero = () => ({ cost: 0, tokens: 0, unpriced: 0, calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, times: [0, 0, 0, 0, 0, 0] });
+const zero = () => ({ cost: 0, tokens: 0, unpriced: 0, nameless: 0, calls: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, times: [0, 0, 0, 0, 0, 0] });
 const PARTS = ["calls", "input", "cache_read", "cache_write", "output", "unpriced"];
 
 function add(into, x) {
-  for (const key of ["cost", "tokens", ...PARTS]) into[key] += x[key] || 0;
+  for (const key of ["cost", "tokens", "nameless", ...PARTS]) into[key] += x[key] || 0;
   x.times?.forEach((n, i) => { into.times[i] += n; });
   return into;
 }
@@ -79,3 +79,10 @@ export const shortName = (id, view) => t((view === "cache" ? "head." : "fig.") +
 
 /** As one text, for a scale or a hint. */
 export const figureText = (id, n) => (id === "hit" ? fmtPct(n, 1) : join(...FIGURES[id].show(n)));
+
+/** The size in px at which two figures fit beside each other. figures: [text, unit] of each. A digit is 0.62 of its size wide. */
+export function fitting(figures, width) {
+  const ems = figures.flatMap(([text]) => [...(text || "–")]).reduce((n, c) => n + (/[.,\s]/.test(c) ? 0.3 : c > "\u2e80" ? 1 : 0.62), 0);
+  const units = figures.reduce((n, [, unit]) => n + [...unit].reduce((n, c) => n + (c > "\u2e80" ? 17 : 11), unit ? 2 : 0), 0);
+  return Math.floor((Math.min(width - 36, 432) - units - 8) / ems);
+}

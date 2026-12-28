@@ -1,5 +1,11 @@
-"""OpenCode ingestor: per-turn session_message + session_v2 fallback with fixed `id` key."""
+"""OpenCode, Kilo CLI and MiCode ingestors: the OpenCode database (and OpenCode's older JSON storage).
 
+One row per model reply: `message` (+ `part`) in released OpenCode 1.x and its forks, `session_message` in 2.x, which
+also records what compaction used. Both tables are read and a reply in both is one reply. Checked against the source of
+sst/opencode (v1.19.6 and dev), Kilo-Org/kilocode and XiaomiMiMo/MiMo-Code.
+"""
+
+import hashlib
 import json
 import os
 import sqlite3
@@ -10,36 +16,65 @@ from ..config import HOME
 from ..db import (
     insert_events,
     make_event,
+    meta_get,
     meta_json,
     meta_set,
     meta_set_json,
     readonly_sqlite,
     upsert_sessions,
 )
-from .utils import dedupe_paths, file_signature, is_dsbot_temp_dir, iso_ms, platform_data_candidates
+from .utils import (
+    BAD_ROW,
+    beyond,
+    dedupe_paths,
+    env_paths,
+    file_signature,
+    is_dsbot_temp_dir,
+    iso_ms,
+    number,
+    platform_data_candidates,
+    read_json,
+)
 
 OPENCODE_CANDIDATES = (
     HOME / ".local/share/opencode/opencode.db",
 )
 
+# source id -> label, name of the data folder and database, variable for another database, variables for other folders
+_FLAVORS = {
+    "opencode": ("OpenCode", "opencode", "OPENCODE_DB", ("OPENCODE_DATA_DIR",)),
+    "kilo_cli": ("Kilo CLI", "kilo", "KILO_DB", ("TALLY_KILO_CLI_DIR",)),
+    "micode": ("MiCode", "mimocode", "MIMOCODE_DB", ("TALLY_MICODE_DIR",)),
+}
 
-def _candidate_data_dirs():
+
+def _candidate_data_dirs(source="opencode"):
+    _label, app, _db_env, dir_envs = _FLAVORS[source]
     dirs = []
-    env_dir = (os.environ.get("OPENCODE_DATA_DIR") or "").strip()
-    if env_dir:
-        dirs.append(Path(env_dir).expanduser())
-    dirs.extend(platform_data_candidates("opencode", HOME))
+    for var in dir_envs:
+        dirs.extend(env_paths(var))
+    if source == "micode":
+        dirs.extend(p / "data" for p in env_paths("MIMOCODE_HOME"))
+    dirs.extend(platform_data_candidates(app, HOME))
     return dedupe_paths(dirs)
 
 
-def _candidate_dbs():
+def _candidate_dbs(source="opencode"):
+    """Every database of the tool: each release channel keeps its own (`<app>-<channel>.db`)."""
+    _label, app, db_env, _dirs = _FLAVORS[source]
+    if source == "opencode":
+        only = (os.environ.get("TALLY_OPENCODE_DB") or "").strip()
+        if only:
+            return [Path(only).expanduser()]
+    dirs = _candidate_data_dirs(source)
     out = []
-    env_db = (os.environ.get("TALLY_OPENCODE_DB") or "").strip()
-    if env_db:
-        out.append(Path(env_db).expanduser())
-    for d in _candidate_data_dirs():
-        out.append(d / "opencode.db")
-    out.extend(OPENCODE_CANDIDATES)
+    moved = (os.environ.get(db_env) or "").strip()
+    if moved and moved != ":memory:":
+        path = Path(moved).expanduser()
+        out.extend([path] if path.is_absolute() else [d / path for d in dirs])
+    for d in dirs:
+        out.append(d / (app + ".db"))
+        out.extend(sorted(d.glob(app + "-*.db")))
     return dedupe_paths(out)
 
 
@@ -47,26 +82,22 @@ def _candidate_storage_dirs():
     return dedupe_paths(d / "storage/message" for d in _candidate_data_dirs())
 
 
-SOURCE_META = [
-    {
-        "id": "opencode",
-        "label": "OpenCode",
-        "paths_fn": lambda: _candidate_dbs() + _candidate_storage_dirs(),
+def _source_meta(source):
+    paths = (lambda: _candidate_dbs() + _candidate_storage_dirs()) if source == "opencode" else (
+        lambda: _candidate_dbs(source)
+    )
+    return {
+        "id": source,
+        "label": _FLAVORS[source][0],
+        "paths_fn": paths,
         "missing": "无本地日志",
         "missing_en": "No local logs found",
-        "meta_excluded_key": "opencode_excluded_dsbot",
+        "meta_excluded_key": source + "_excluded_dsbot",
+        "checked": "code",
     }
-]
 
 
-def _resolve_db(db_path=None):
-    if db_path:
-        p = Path(db_path).expanduser()
-        return p if p.is_file() else None
-    for candidate in _candidate_dbs():
-        if candidate.is_file():
-            return candidate
-    return None
+SOURCE_META = [_source_meta(source) for source in _FLAVORS]
 
 
 def _resolve_storage_dir(storage_dir=None):
@@ -89,7 +120,7 @@ def _ingest_json_storage(conn, msg_root):
     if sess_root.is_dir():
         for sf in sess_root.rglob("*.json"):
             try:
-                sobj = json.loads(sf.read_text(encoding="utf-8", errors="ignore"))
+                sobj = read_json(sf)
             except (OSError, ValueError):
                 continue
             if not isinstance(sobj, dict):
@@ -99,7 +130,7 @@ def _ingest_json_storage(conn, msg_root):
             if is_dsbot_temp_dir(directory):
                 excluded_sessions.add(sid)
                 continue
-            sess_meta[sid] = (str(sobj.get("title") or ""), directory)
+            sess_meta[sid] = directory
 
     msg_files = sorted(p for p in msg_root.rglob("*.json") if p.is_file())
     if not msg_files:
@@ -113,12 +144,14 @@ def _ingest_json_storage(conn, msg_root):
             sig = file_signature(mf)
         except OSError:
             continue
-        meta_key = "opencode_json_v1:" + str(mf)
+        meta_key = "opencode_json_v2:" + str(mf)
         if meta_json(conn, meta_key) == sig:
             continue
         try:
-            obj = json.loads(mf.read_text(encoding="utf-8", errors="ignore"))
+            obj = read_json(mf)
         except (OSError, ValueError):
+            continue
+        if obj is None:  # over the size limit
             continue
         if not isinstance(obj, dict) or (obj.get("role") or obj.get("type") or "").lower() != "assistant":
             meta_set_json(conn, meta_key, sig)
@@ -131,14 +164,11 @@ def _ingest_json_storage(conn, msg_root):
         if not isinstance(tokens, dict):
             meta_set_json(conn, meta_key, sig)
             continue
-        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-        input_tokens = max(0, int(tokens.get("input") or 0))
-        cache_read = max(0, int(cache.get("read") or 0))
-        cache_write = max(0, int(cache.get("write") or 0))
-        output = max(0, int(tokens.get("output") or 0)) + max(0, int(tokens.get("reasoning") or 0))
-        raw_total = max(0, int(tokens.get("total") or 0))
-        if raw_total > 0 and (input_tokens + output) == raw_total and (cache_read + cache_write) > 0:
-            input_tokens = max(0, input_tokens - cache_read - cache_write)
+        try:
+            input_tokens, cache_read, cache_write, output = _tokens(tokens)
+        except BAD_ROW:
+            meta_set_json(conn, meta_key, sig)
+            continue
         if not (input_tokens or cache_read or cache_write or output):
             meta_set_json(conn, meta_key, sig)
             continue
@@ -154,18 +184,12 @@ def _ingest_json_storage(conn, msg_root):
         first_tok_ms = iso_ms(time_obj.get("firstToken"))
         dur_ms = (completed_ms - ts_ms) if (ts_ms and completed_ms and completed_ms > ts_ms) else None
         ttft_ms = (first_tok_ms - ts_ms) if (ts_ms and first_tok_ms and first_tok_ms > ts_ms) else None
-        cost = None
-        if obj.get("cost") is not None:
-            try:
-                cv = float(obj["cost"])
-                if cv > 0:
-                    cost = cv
-            except (TypeError, ValueError):
-                pass
         mid = str(obj.get("id") or mf.stem)
+        # One message has one id, the database's. Tally up to 2.4 gave a message read from a file another.
+        conn.execute("DELETE FROM events WHERE id=?", ("opencode:json:%s" % mid,))
         insert_events(conn, [
             make_event(
-                "opencode:json:%s" % mid,
+                "opencode:msg:%s" % mid,
                 "opencode",
                 sid,
                 "OpenCode",
@@ -177,13 +201,13 @@ def _ingest_json_storage(conn, msg_root):
                 cache_read,
                 cache_write,
                 output,
-                reported_cost=cost,
+                reported_cost=_cost(obj),
                 duration_ms=dur_ms,
                 ttft_ms=ttft_ms,
             )
         ])
-        title, directory = sess_meta.get(sid, ("", ""))
-        upsert_sessions(conn, [("opencode", sid, title, directory)])
+        # No title: the older storage does not show whether a title is the first message.
+        upsert_sessions(conn, [("opencode", sid, "", sess_meta.get(sid, ""))])
         meta_set_json(conn, meta_key, sig)
         total_events += 1
         seen_sessions.add(sid)
@@ -212,23 +236,44 @@ def _parse_model_obj(raw):
     return provider, model_id
 
 
-def _message_event(row, valid_sessions):
+def _tokens(tokens):
+    """(input, cache_read, cache_write, output) of a `tokens` object, from a JSON file or a database alike.
+
+    Its parts do not overlap today. A declared total of just input and output shows an input that holds the cache too.
+    """
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    input_tokens = number(tokens.get("input"))
+    cache_read = number(cache.get("read"))
+    cache_write = number(cache.get("write"))
+    output = number(tokens.get("output")) + number(tokens.get("reasoning"))
+    if cache_read + cache_write and number(tokens.get("total")) == input_tokens + output:
+        input_tokens = max(0, input_tokens - cache_read - cache_write)
+    return input_tokens, cache_read, cache_write, output
+
+
+def _cost(data):
+    try:
+        cost = float(data.get("cost") or 0)
+    except (TypeError, ValueError):
+        return None
+    return cost if cost > 0 else None
+
+
+def _message_event(source, row, valid_sessions, steps=None):
+    """(event, when the reply was created) or None."""
     sid = row["session_id"]
     try:
         data = json.loads(row["data"] or "{}")
     except ValueError:
         return None
-    role = (data.get("role") or data.get("type") or "").lower()
-    if role and role != "assistant":
+    kind = row["type"] or (data.get("role") or data.get("type") or "").lower()
+    if kind and kind not in ("assistant", "compaction"):
         return None
     tokens = data.get("tokens")
     if not isinstance(tokens, dict):
         return None
-    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-    input_tokens = int(tokens.get("input") or 0)
-    cache_read = int(cache.get("read") or 0)
-    cache_write = int(cache.get("write") or 0)
-    output = int(tokens.get("output") or 0) + int(tokens.get("reasoning") or 0)
+    # A reply that took several steps keeps only the last step's numbers: add up the steps.
+    input_tokens, cache_read, cache_write, output = steps or _tokens(tokens)
     if not (input_tokens or cache_read or cache_write or output):
         return None
     provider, model_id = _parse_model_obj(data.get("model"))
@@ -243,250 +288,386 @@ def _message_event(row, valid_sessions):
     first_tok_ms = iso_ms(time_obj.get("firstToken"))
     dur_ms = (completed_ms - ts_ms) if (ts_ms and completed_ms and completed_ms > ts_ms) else None
     ttft_ms = (first_tok_ms - ts_ms) if (ts_ms and first_tok_ms and first_tok_ms > ts_ms) else None
-    return make_event(
-        "opencode:msg:%s" % row["id"],
-        "opencode",
+    event = make_event(
+        "%s:msg:%s" % (source, row["id"]),
+        source,
         sid,
-        "OpenCode",
+        _FLAVORS[source][0],
         provider,
         model_id,
-        "turn",
+        "compaction" if kind == "compaction" else "turn",
         ts_ms,
         input_tokens,
         cache_read,
         cache_write,
         output,
+        reported_cost=_cost(data),
         duration_ms=dur_ms,
         ttft_ms=ttft_ms,
     )
+    return event, ts_ms
 
 
-def _fallback_event(row):
+def _released_total(conn, source, sid):
+    """What a session with a rest row counts in all: its total, where no record of it was kept."""
+    if not conn.execute("SELECT 1 FROM events WHERE id=? AND calls<>0", ("%s:%s" % (source, sid),)).fetchone():
+        return None
+    return list(conn.execute(
+        "SELECT SUM(input), SUM(cache_read), SUM(cache_write), SUM(output) FROM events "
+        "WHERE source=? AND session=? AND calls<>0", (source, sid)).fetchone())
+
+
+def _originals_take_over(conn, events, copied, aside):
+    """An original read after its copy takes the copy's place: same moment and numbers, another id."""
+    waiting = {}
+    for copy in copied:
+        row = conn.execute(
+            "SELECT time, input, cache_read, output, session FROM events WHERE id=? AND calls<>0", (copy,)).fetchone()
+        if row:
+            waiting.setdefault(tuple(row)[:4], []).append((copy, row["session"]))
+    for event in events:
+        found = waiting.get((event[_TIME], event[_INPUT], event[_CACHED], event[_OUTPUT]))
+        if found and event[_ID] not in copied:
+            copy, session = found.pop()
+            aside[copy.split(":", 2)[2]] = (session, [event[i] for i in _NUMBERS])
+            conn.execute("DELETE FROM events WHERE id=?", (copy,))
+            copied.remove(copy)
+
+
+def _add_the_rest(conn, source, row, aside, totals):
+    """What a session's total holds beyond its replies, as one row. Replies that are gone from the database stay counted
+    here, and `aside` ones are counted elsewhere (a fork's copies, imports): neither belongs to the rest."""
     sid = row["id"]
-    input_tokens = int(row["tokens_input"] or 0)
-    cache_read = int(row["tokens_cache_read"] or 0)
-    cache_write = int(row["tokens_cache_write"] or 0)
-    output = int(row["tokens_output"] or 0) + int(row["tokens_reasoning"] or 0)
-    if not (input_tokens or cache_read or cache_write or output):
+    total = [number(row[c]) for c in ("tokens_input", "tokens_cache_read", "tokens_cache_write")]
+    total.append(number(row["tokens_output"]) + number(row["tokens_reasoning"]))
+    own = "%s:%s" % (source, sid)
+    if any(total):
+        totals[sid] = total
+    else:
+        total = totals.get(sid)  # the tool may drop a total once it has the details: go on from the last one
+        if not total:
+            return None
+    stored = conn.execute(
+        "SELECT COALESCE(SUM(input), 0), COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_write), 0), "
+        "COALESCE(SUM(output), 0) FROM events WHERE source=? AND session=? AND id<>? AND calls<>0", (source, sid, own)
+    ).fetchone()
+    others = [tokens for session, tokens in aside.values() if session == sid]
+    rest = beyond(total, [sum(column) for column in zip(tuple(stored), *others)])
+    if not any(rest):
+        conn.execute("DELETE FROM events WHERE id=? AND calls<>0", (own,))
         return None
     provider, model_id = _parse_model_obj(row["model"])
-    return make_event(
-        "opencode:%s" % sid,
-        "opencode",
-        sid,
-        "OpenCode",
-        provider,
-        model_id,
-        "session",
-        iso_ms(row["time_created"]),
-        input_tokens,
-        cache_read,
-        cache_write,
-        output,
-    )
+    event = make_event(
+        own, source, sid, _FLAVORS[source][0], provider, model_id, "session", iso_ms(row["time_created"]), *rest)
+    insert_events(conn, [event])
+    return event
+
+
+def _columns(src, table):
+    return {r[1] for r in src.execute("PRAGMA table_info(%s)" % table)}
+
+
+def _read_sessions(src, tables):
+    """session id -> its row, from `session` and (where both exist, preferred) `session_v2`."""
+    wanted = ("title", "title_source", "directory", "model", "tokens_input", "tokens_output", "tokens_reasoning",
+              "tokens_cache_read", "tokens_cache_write", "time_created")
+    sessions = {}
+    for table in ("session", "session_v2"):
+        cols = _columns(src, table) if table in tables else set()
+        if "id" not in cols:
+            continue
+        # Only session_v2 totals stand in for missing replies.
+        names = [c if c in cols and (table == "session_v2" or not c.startswith("tokens_")) else "NULL AS " + c
+                 for c in wanted]
+        for row in src.execute("SELECT id, %s FROM %s" % (", ".join(names), table)):
+            sessions[row["id"]] = row
+    return sessions
+
+
+def _read_replies(src, tables, marks):
+    """Rows of both message tables, for every session that changed since `marks`, and the marks as they are now.
+
+    Compared session by session: a late correction of an old session is older than the newest change of another.
+    """
+    usable = {t: cols for t, cols in ((t, _columns(src, t)) for t in ("message", "session_message") if t in tables)
+              if {"id", "session_id", "data"} <= cols}
+    now, changed = {}, set()
+    for table, cols in usable.items():
+        summed = "SUM(time_updated % 1000000007)" if "time_updated" in cols else "NULL"
+        sql = "SELECT session_id, COUNT(*), MAX(rowid), %s FROM %s GROUP BY session_id" % (summed, table)
+        now[table] = {str(r[0]): list(r[1:]) for r in src.execute(sql)}
+        before = marks.get(table) or {}
+        changed |= {sid for sid, mark in now[table].items() if mark[2] is None or mark != before.get(sid)}
+
+    rows, changed = {}, sorted(changed)
+    for table, cols in usable.items():
+        data = "data"
+        if table == "session_message":
+            # The text of a reply can be large and holds nothing that is counted.
+            data = ("CASE WHEN json_valid(data) THEN "
+                    "json_remove(data, '$.content', '$.summary', '$.snapshot', '$.recent') ELSE data END AS data")
+        sql = "SELECT id, session_id, %s, %s AS type, %s FROM %s WHERE session_id IN (%%s)" % (
+            "time_created" if "time_created" in cols else "0 AS time_created",
+            "type" if table == "session_message" else "''",
+            data,
+            table,
+        )
+        if table == "session_message":
+            sql += " AND type IN ('assistant', 'compaction')"
+        for start in range(0, len(changed), 500):
+            chunk = changed[start:start + 500]
+            for row in src.execute(sql % ",".join("?" * len(chunk)), chunk):
+                rows.setdefault(row["id"], []).append(row)
+    return rows, now, set(changed)
+
+
+def _step_sums(src, tables, ids):
+    """message id -> the added up tokens of a reply made of several steps."""
+    if "part" not in tables or not {"message_id", "data"} <= _columns(src, "part"):
+        return {}
+    sums = {}
+    ids = list(ids)
+    fields = ("input", "cache.read", "cache.write", "output", "reasoning")
+    select = ", ".join("SUM(COALESCE(json_extract(data, '$.tokens.%s'), 0))" % f for f in fields)
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        for row in src.execute(
+            "SELECT message_id, %s FROM part WHERE message_id IN (%s) AND "
+            "CASE WHEN json_valid(data) THEN json_extract(data, '$.type') = 'step-finish' END "
+            "GROUP BY message_id HAVING COUNT(*) > 1" % (select, ",".join("?" * len(chunk))),
+            chunk,
+        ):
+            try:
+                inp, cr, cw, out, reasoning = (number(v) for v in row[1:])
+            except BAD_ROW:
+                continue
+            sums[row[0]] = (inp, cr, cw, out + reasoning)
+    return sums
+
+
+def _imports(src, tables):
+    """(message ids, session -> time) that MiCode copied in from other tools: those tools count them.
+
+    Limit: MiCode's own data merge drops this record, so what was imported before it counts here as well.
+    """
+    ids, until = set(), {}
+    if "external_import" not in tables:
+        return ids, until
+    for row in src.execute("SELECT session_id, time_imported, message_ids FROM external_import"):
+        try:
+            listed = json.loads(row["message_ids"] or "[]")
+        except ValueError:
+            listed = []
+        if listed:
+            ids.update(listed)
+        else:
+            until[row["session_id"]] = row["time_imported"] or 0
+    return ids, until
+
+
+def _told_by_the_user(src, tables, sid, title):
+    """Whether a title is taken from what was typed: `run --title ""` cuts the message, a goal becomes the title."""
+    start = " ".join(title.rstrip(".\u2026").split()).lstrip('"')
+    if not start:
+        return False
+    texts = []  # (text, whether the user's own; a synthetic one may only hold it)
+    if "part" in tables and "message" in tables:
+        texts.extend((r[0], True) for r in src.execute(
+            "SELECT substr(json_extract(p.data, '$.text'), 1, 2000) FROM message m JOIN part p ON p.message_id=m.id "
+            "WHERE m.session_id=? AND CASE WHEN json_valid(m.data) AND json_valid(p.data) THEN "
+            "json_extract(m.data, '$.role')='user' AND json_extract(p.data, '$.type')='text' END", (sid,)))
+    if "session_message" in tables:
+        texts.extend((r[0], r[1] == "user") for r in src.execute(
+            "SELECT substr(json_extract(data, '$.text'), 1, 2000), type FROM session_message WHERE session_id=? "
+            "AND type IN ('user', 'synthetic') AND json_valid(data)", (sid,)))
+    for text, own in texts:
+        text = " ".join(str(text or "").split()).lstrip('"')
+        if text.startswith(start) if own else start in text:
+            return True
+    return False
+
+
+def _titles(src, tables, source, sessions, changed, seen):
+    """session id -> its title, if somebody or a model wrote it. `seen` remembers the answer for each."""
+    # Kilo CLI and MiCode name a session they imported after its first message, and MiCode forgets which were imported.
+    if source != "opencode":
+        return {}
+    out = {}
+    for sid, row in sessions.items():
+        title = "" if row["title_source"] == "fallback" else str(row["title"] or "")
+        if not title:
+            continue
+        mark = hashlib.blake2b(title.encode("utf-8", "replace"), digest_size=8).hexdigest()
+        if sid in changed or (seen.get(sid) or [None])[0] != mark:
+            seen[sid] = [mark, not _told_by_the_user(src, tables, sid, title)]
+        if seen[sid][1]:
+            out[sid] = title
+    return out
+
+
+# Columns of a `make_event` row.
+_ID, _SESSION, _TIME, _INPUT, _CACHED, _OUTPUT = 0, 2, 9, 10, 11, 14
+_NUMBERS = (10, 11, 12, 14)  # input, cache_read, cache_write, output
+
+
+def _ingest_db(conn, source, path):
+    """Read what changed in one database. Returns (events, sessions) read now."""
+    key = "%s_db_v4:%s" % (source, path.resolve())
+    state = meta_json(conn, key) or {}
+    sig = file_signature(path)
+    if state.get("sig") == sig:
+        return [], set()
+
+    src = readonly_sqlite(path, timeout=5)
+    try:
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        sessions = _read_sessions(src, tables)
+        replies, marks, changed = _read_replies(src, tables, state.get("marks") or {})
+        steps = _step_sums(src, tables, [i for i, rows in replies.items() if any(not r["type"] for r in rows)])
+        imported, imported_until = _imports(src, tables)
+
+        valid_sessions, excluded = {}, set()
+        for sid, row in sessions.items():
+            if is_dsbot_temp_dir(row["directory"] or ""):
+                excluded.add(sid)
+            else:
+                valid_sessions[sid] = row
+
+        events, copies, not_counted, twins = [], [], [], []
+        copied = set(state.get("copied") or ())  # copies that count, as long as their original is not seen
+        aside = state.get("aside") or {}  # message id -> (session, tokens) of replies that count somewhere else
+        for msg_id, rows in replies.items():
+            found = None
+            # The 2.x record first; the 1.x one says it where that has no numbers.
+            for row in sorted(rows, key=lambda r: not r["type"]):
+                if row["session_id"] not in excluded:
+                    try:
+                        found = _message_event(source, row, valid_sessions, None if row["type"] else steps.get(msg_id))
+                    except BAD_ROW:
+                        continue
+                if found:
+                    break
+            sid = rows[0]["session_id"]
+            aside.pop(msg_id, None)
+            if not found or msg_id in imported or found[1] < imported_until.get(sid, 0):
+                not_counted.append("%s:msg:%s" % (source, msg_id))
+                if found:
+                    aside[msg_id] = (sid, [found[0][i] for i in _NUMBERS])
+                continue
+            if source == "opencode":
+                twins.append(("opencode:json:%s" % msg_id,))  # the same message, read from a file before
+            born = iso_ms(valid_sessions[sid]["time_created"]) if sid in valid_sessions else None
+            (copies if born and found[1] < born else events).append(found[0])
+
+        conn.executemany("DELETE FROM events WHERE id=?", [(i,) for i in not_counted] + twins)
+        for sid in excluded:
+            conn.execute("DELETE FROM events WHERE source=? AND session=?", (source, sid))
+            conn.execute("DELETE FROM sessions WHERE source=? AND id=?", (source, sid))
+        totals = state.get("totals") or {}
+        for sid in valid_sessions.keys() - totals.keys():
+            before = _released_total(conn, source, sid)
+            if before:
+                totals[sid] = before
+        insert_events(conn, events)
+        _originals_take_over(conn, events, copied, aside)
+        # A forked session starts with copies of replies, under new ids but with the same moment and numbers.
+        for event in sorted(copies, key=lambda e: (e[_TIME], e[_ID])):
+            twin = conn.execute(
+                "SELECT 1 FROM events WHERE time=? AND source=? AND input=? AND cache_read=? AND output=? AND id<>?"
+                " AND calls<>0 LIMIT 1",
+                (event[_TIME], source, event[_INPUT], event[_CACHED], event[_OUTPUT], event[_ID]),
+            ).fetchone()
+            if twin:
+                copied.discard(event[_ID])
+                conn.execute("DELETE FROM events WHERE id=?", (event[_ID],))
+                aside[event[_ID].split(":", 2)[2]] = (event[_SESSION], [event[i] for i in _NUMBERS])
+            else:
+                copied.add(event[_ID])
+                insert_events(conn, [event])
+                events.append(event)
+
+        for row in valid_sessions.values():
+            try:
+                total = _add_the_rest(conn, source, row, aside, totals)
+            except BAD_ROW:
+                continue
+            if total:
+                events.append(total)
+        told = state.get("titles") or {}
+        titles = _titles(src, tables, source, valid_sessions, changed, told)
+    finally:
+        src.close()
+
+    upsert_sessions(conn, [
+        (source, sid, titles.get(sid, ""), row["directory"] or "")
+        for sid, row in valid_sessions.items()
+    ])
+    meta_set_json(conn, key, {"sig": sig, "marks": marks, "aside": aside, "copied": sorted(copied), "totals": totals,
+                              "titles": told, "excluded": len(excluded)})
+    return events, {e[_SESSION] for e in events}
+
+
+def _ingest_dbs(conn, source, paths):
+    totals = {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
+    sessions = set()
+    for path in paths:
+        if _whose(conn, path) not in (source, None):
+            continue
+        try:
+            events, seen = _ingest_db(conn, source, path)
+        except (OSError, sqlite3.Error):
+            traceback.print_exc()
+            totals["error"] = True
+            continue
+        totals["files"] += 1
+        totals["events"] += len(events)
+        sessions |= seen
+        totals["excluded"] += (meta_json(conn, "%s_db_v4:%s" % (source, path.resolve())) or {}).get("excluded", 0)
+    totals["sessions"] = len(sessions)
+    if meta_get(conn, source + "_excluded_dsbot") != str(totals["excluded"]):
+        meta_set(conn, source + "_excluded_dsbot", totals["excluded"])
+    return totals
+
+
+def _databases(source, db_path):
+    paths = [Path(db_path).expanduser()] if db_path else _candidate_dbs(source)
+    return [p for p in paths if p.is_file()]
+
+
+def _whose(conn, path):
+    """The one tool that reads a database several of them name: the one that has, else the one it is named after."""
+    real = path.resolve()
+    listed = [s for s in _FLAVORS if any(p.is_file() and p.resolve() == real for p in _candidate_dbs(s))]
+    for wanted in (
+        lambda s: meta_get(conn, "%s_db_v4:%s" % (s, real)) or meta_get(conn, "%s_db_v3:%s" % (s, real)),
+        lambda s: real.name.startswith(_FLAVORS[s][1]),
+    ):
+        found = [s for s in listed if wanted(s)]
+        if found:
+            return found[0]
+    return listed[0] if listed else None
 
 
 def ingest(conn, db_path=None, storage_dir=None):
-    """Ingest OpenCode SQLite DB (session_message/message/session_v2) or legacy JSON storage.
+    """Ingest OpenCode's databases, or its legacy JSON storage where there is none.
 
-    Uses `time_updated` cursors on the modern schema so active OpenCode sessions only
-    upsert changed assistant messages instead of rewriting the full event history.
+    What OpenCode deletes later stays counted: only a reply that no longer has numbers is taken back.
     """
-    if storage_dir is not None and db_path is None:
+    paths = [] if storage_dir is not None and db_path is None else _databases("opencode", db_path)
+    if paths:
+        return _ingest_dbs(conn, "opencode", paths)
+    if db_path is None:
         msg_root = _resolve_storage_dir(storage_dir)
-        if not msg_root:
-            return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
-        return _ingest_json_storage(conn, msg_root)
+        if msg_root:
+            return _ingest_json_storage(conn, msg_root)
+    return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
 
-    target = _resolve_db(db_path)
-    if not target:
-        if db_path is None:
-            msg_root = _resolve_storage_dir()
-            if msg_root:
-                return _ingest_json_storage(conn, msg_root)
-        return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
 
-    try:
-        sig = file_signature(target)
-    except OSError:
-        return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
+def ingest_kilo(conn, db_path=None):
+    """Ingest Kilo CLI's database (the newer Kilo editor extension writes it too)."""
+    return _ingest_dbs(conn, "kilo_cli", _databases("kilo_cli", db_path))
 
-    try:
-        target_key = str(target.resolve())
-    except OSError:
-        target_key = str(target)
-    cursor = meta_json(conn, "opencode_cursor_v2")
-    if meta_json(conn, "opencode_sig_v2") == sig and cursor and cursor.get("db") == target_key:
-        return {"files": 1, "events": 0, "sessions": 0, "excluded": 0}
 
-    try:
-        src = readonly_sqlite(target, timeout=5)
-        try:
-            tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            session_rows = []
-            if "session_v2" in tables:
-                session_cols = {r[1] for r in src.execute("PRAGMA table_info(session_v2)")}
-                tu_c = "time_updated" if "time_updated" in session_cols else "0 AS time_updated"
-                session_rows = src.execute(
-                    "SELECT id, title, directory, model, tokens_input, tokens_output, tokens_reasoning, "
-                    "tokens_cache_read, tokens_cache_write, time_created, %s FROM session_v2" % tu_c
-                ).fetchall()
-            elif "session" in tables:
-                cols = {r[1] for r in src.execute("PRAGMA table_info(session)")}
-                if "id" in cols:
-                    title_c = "title" if "title" in cols else "'' AS title"
-                    dir_c = "directory" if "directory" in cols else "'' AS directory"
-                    tc_c = "time_created" if "time_created" in cols else "0 AS time_created"
-                    session_rows = src.execute(
-                        "SELECT id, %s, %s, '' AS model, 0 AS tokens_input, 0 AS tokens_output, "
-                        "0 AS tokens_reasoning, 0 AS tokens_cache_read, 0 AS tokens_cache_write, %s, "
-                        "0 AS time_updated FROM session" % (title_c, dir_c, tc_c)
-                    ).fetchall()
-
-            msg_rows = []
-            msg_count = 0
-            has_msg_updated = False
-            incremental = False
-            if "session_message" in tables:
-                msg_cols = {r[1] for r in src.execute("PRAGMA table_info(session_message)")}
-                has_msg_updated = "time_updated" in msg_cols
-                has_sess_updated = "time_updated" in session_cols if "session_v2" in tables else False
-                msg_count = src.execute(
-                    "SELECT COUNT(*) FROM session_message WHERE type='assistant'"
-                ).fetchone()[0]
-                sess_count = len(session_rows)
-                if (
-                    cursor
-                    and cursor.get("db") == target_key
-                    and cursor.get("kind") == "session_message"
-                    and has_msg_updated
-                    and has_sess_updated
-                ):
-                    prev_msg = cursor.get("msg_count")
-                    prev_sess = cursor.get("sess_count")
-                    deleted = (
-                        isinstance(prev_msg, int) and msg_count < prev_msg
-                    ) or (
-                        isinstance(prev_sess, int) and sess_count < prev_sess
-                    )
-                    incremental = not deleted
-                tu_m = "time_updated" if has_msg_updated else "0 AS time_updated"
-                if incremental:
-                    last_msg = int(cursor.get("max_msg_updated") or 0)
-                    msg_rows = src.execute(
-                        "SELECT id, session_id, time_created, time_updated, data FROM session_message "
-                        "WHERE type='assistant' AND time_updated >= ?",
-                        (last_msg,),
-                    ).fetchall()
-                else:
-                    msg_rows = src.execute(
-                        "SELECT id, session_id, time_created, %s, data FROM session_message WHERE type='assistant'" % tu_m
-                    ).fetchall()
-            elif "message" in tables:
-                mcols = {r[1] for r in src.execute("PRAGMA table_info(message)")}
-                if {"id", "session_id", "data"} <= mcols:
-                    tc_c = "time_created" if "time_created" in mcols else "0 AS time_created"
-                    msg_rows = src.execute(
-                        "SELECT id, session_id, %s, 0 AS time_updated, data FROM message" % tc_c
-                    ).fetchall()
-        finally:
-            src.close()
-    except sqlite3.Error:
-        traceback.print_exc()
-        return {"files": 0, "events": 0, "sessions": 0, "excluded": 0, "error": True}
-
-    sess_last = int(cursor.get("max_sess_updated") or 0) if incremental else 0
-    excluded_sessions = set()
-    valid_sessions = {}
-    session_meta_rows = []
-    changed_excluded = set()
-    for row in session_rows:
-        sid = row["id"]
-        directory = row["directory"] or ""
-        if is_dsbot_temp_dir(directory):
-            excluded_sessions.add(sid)
-            if incremental and int(row["time_updated"] or 0) >= sess_last:
-                changed_excluded.add(sid)
-            continue
-        valid_sessions[sid] = row
-        if not incremental or int(row["time_updated"] or 0) >= sess_last:
-            session_meta_rows.append(("opencode", sid, row["title"] or "", directory))
-
-    events = []
-    sessions_with_msgs = set()
-    changed_msg_sids = set()
-    stale_ids = []
-
-    # 1. Per-turn assistant messages from session_message
-    for row in msg_rows:
-        sid = row["session_id"]
-        ev = None if sid in excluded_sessions else _message_event(row, valid_sessions)
-        if ev is None:
-            if incremental:
-                stale_ids.append("opencode:msg:%s" % row["id"])
-            continue
-        events.append(ev)
-        sessions_with_msgs.add(sid)
-        changed_msg_sids.add(sid)
-
-    # 2. Fallback to session_v2 for any session that has token totals but no message rows
-    fallback_rows = session_rows if not incremental else [
-        row for row in session_rows
-        if row["id"] in valid_sessions and int(row["time_updated"] or 0) >= sess_last
-    ]
-    for row in fallback_rows:
-        sid = row["id"]
-        if sid in sessions_with_msgs:
-            continue
-        if incremental:
-            prior = conn.execute(
-                "SELECT 1 FROM events WHERE source='opencode' AND session=? AND calls>0 "
-                "AND id LIKE 'opencode:msg:%' LIMIT 1",
-                (sid,),
-            ).fetchone()
-            if prior:
-                # Session gained per-turn rows since the previous sync; drop stale fallback.
-                conn.execute("DELETE FROM events WHERE source='opencode' AND id=?", ("opencode:%s" % sid,))
-                continue
-        ev = _fallback_event(row)
-        if ev is not None:
-            events.append(ev)
-
-    if incremental:
-        for sid in changed_excluded:
-            conn.execute("DELETE FROM events WHERE source='opencode' AND session=?", (sid,))
-            conn.execute("DELETE FROM sessions WHERE source='opencode' AND id=?", (sid,))
-        for ev_id in stale_ids:
-            conn.execute("DELETE FROM events WHERE source='opencode' AND id=?", (ev_id,))
-        for sid in changed_msg_sids:
-            conn.execute("DELETE FROM events WHERE source='opencode' AND id=?", ("opencode:%s" % sid,))
-    else:
-        conn.execute("DELETE FROM events WHERE source='opencode'")
-        conn.execute("DELETE FROM sessions WHERE source='opencode'")
-    insert_events(conn, events)
-    upsert_sessions(conn, session_meta_rows)
-    meta_set(conn, "opencode_excluded_dsbot", len(excluded_sessions))
-    meta_set_json(conn, "opencode_sig_v2", sig)
-
-    if "session_message" in tables and has_msg_updated and "session_v2" in tables and "time_updated" in session_cols:
-        msg_max = max((int(row["time_updated"] or 0) for row in msg_rows), default=0)
-        if incremental:
-            msg_max = max(msg_max, int(cursor.get("max_msg_updated") or 0))
-        sess_max = max((int(row["time_updated"] or 0) for row in session_rows), default=0)
-        meta_set_json(conn, "opencode_cursor_v2", {
-            "db": target_key,
-            "kind": "session_message",
-            "max_msg_updated": msg_max,
-            "max_sess_updated": sess_max,
-            "msg_count": msg_count,
-            "sess_count": len(session_rows),
-        })
-    else:
-        meta_set_json(conn, "opencode_cursor_v2", {"db": target_key, "kind": "full"})
-
-    return {
-        "files": 1,
-        "events": len(events),
-        "sessions": len(sessions_with_msgs) + sum(1 for e in events if e[8] == "session"),
-        "excluded": len(excluded_sessions),
-    }
+def ingest_micode(conn, db_path=None):
+    """Ingest MiCode's database, without the sessions it imported from other tools."""
+    return _ingest_dbs(conn, "micode", _databases("micode", db_path))

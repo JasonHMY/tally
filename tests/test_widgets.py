@@ -28,6 +28,7 @@ func entries(_ snapshot: Snapshot, _ plans: Bool, from: Double = now) -> [Double
 let near = show([plan("openai", "Codex", "", 2.3), plan("anthropic", "Claude", "", 90)]), limits = entries(near, true), usage = entries(near, false)
 let left = limits.map { time in near.plans(at: time)[0].first.left }
 var said: [String: Any] = [
+    "mixed": show([plan("openai", "Codex", "Plus"), plan("openai", "Codex", "Pro"), plan("openai", "Codex", "Pro"), plan("xai", "Grok"), plan("xai", "Grok")]).plans(at: now).map { "\\($0.name) | \\($0.whole)" },
     "names": plans.map(\\.name), "ids": plans.map(\\.id), "one": later.map(\\.id),
     "old": ["google", "google  2", "openai Pro", "openai Pro 2", "openai Codex Pro 2", "xai"].map { Snapshot.chosen($0, of: plans)?.name ?? "" },
     "usage": usage.map { (($0 - now) / hour * 10).rounded() / 10 }, "over": usage.map { $0 >= near.midnight }, "aged": usage.map { near.generated_at < $0 - 86_400_000 },
@@ -36,6 +37,17 @@ var said: [String: Any] = [
     "past": entries(near, true, from: now + 30 * hour).count,
     "pages": ["HTTPS://Tally.Example:443/#view=calls", "tally.example", "https://tally.example:8452", "http://LOCALHOST:80", "http://127.0.0.1:8798/x?y", "https://tally.example:0", "http://tally.example", "https://a:b@tally.example"].map { pageAddress($0)?.absoluteString ?? "" },
 ]
+func week(_ used: Double, _ left: Double, _ ago: Double) -> Snapshot.Plan {
+    .init(provider: "openai", name: "Codex", plan: "", at: now - ago * hour, windows: [.init(scope: "", minutes: 10_080, used: used, resets: now + left * hour)])
+}
+// One that was read long ago comes after all others, and no time is said for it.
+let ghost = week(45, 128.3, 14.3), aged = show([ghost, week(5, 90, 0)]).plans(at: now)
+said["aged first"] = [aged.min(by: Snapshot.Plan.sooner)!.name] + aged.map { "\\($0.isOld)" }
+said["aged out"] = [week(45, 128.3, 0.9), ghost].map { $0.windows[0].out(read: $0.at, now: now) < .infinity }
+var mixed = week(10, 4, 0)
+mixed.windows = [.init(scope: "", minutes: 300, used: 10, resets: now + 4 * hour), .init(scope: "", minutes: 10_080, used: 50, resets: now + 150 * hour, at: now - 3 * hour)]
+let mix = show([mixed, week(5, 90, 0)]).plans(at: now)
+said["mixed ages"] = ["\\(mix[0].isOld)", "\\(mix[0].read(mix[0].first) == now - 3 * hour)", mix.min(by: Snapshot.Plan.sooner)!.name]
 async let a = Store.newest(), b = Store.newest(), c = Store.newest()
 let first = await [a, b, c].compactMap { $0?.generated_at }
 said["asked"] = [first.count, await Store.newest() == nil ? 0 : 1]
@@ -98,11 +110,17 @@ class WidgetTests(unittest.TestCase):
             self.assertEqual(made.returncode, 0, made.stderr)
             said = json.loads(subprocess.run([f"{folder}/say"], capture_output=True, text=True, check=True).stdout)
         with self.subTest("two tools of one company are two plans"):
-            self.assertEqual(said["names"], ["Antigravity", "Gemini", "Codex Pro", "Codex Pro 2"])
+            self.assertEqual(said["names"], ["Antigravity", "Gemini", "Codex 1", "Codex 2"])
             self.assertEqual(said["ids"], ["google Antigravity", "google Gemini", "openai Codex Pro", "openai Codex Pro 2"])
             self.assertEqual(said["one"], ["google Gemini", "openai Codex Pro"])
+        with self.subTest("accounts that look the same are counted, and the plan is said where it tells them apart"):
+            self.assertEqual(said["mixed"], ["Codex Plus | Codex Plus", "Codex Pro 1 | Codex Pro 1", "Codex Pro 2 | Codex Pro 2", "Grok 1 | Grok 1", "Grok 2 | Grok 2"])
+        with self.subTest("what was read long ago is not what runs out first"):
+            self.assertEqual(said["aged first"], ["Codex 2", "true", "false"])
+            self.assertEqual(said["aged out"], [True, False])
+            self.assertEqual(said["mixed ages"], ["true", "true", "Codex 2"])  # by the window that decides
         with self.subTest("a widget from before keeps its plan"):
-            self.assertEqual(said["old"], ["Antigravity", "Gemini", "Codex Pro", "Codex Pro 2", "Codex Pro 2", ""])
+            self.assertEqual(said["old"], ["Antigravity", "Gemini", "Codex 1", "Codex 2", "Codex 2", ""])
         with self.subTest("midnight, a reset and the age of a day come without an answer"):
             self.assertEqual((said["usage"], said["over"], said["aged"]), ([0, 5, 24], [False, True, True], [False, False, True]))
             self.assertTrue(said["reset"] and said["soon"] and said["sorted"])

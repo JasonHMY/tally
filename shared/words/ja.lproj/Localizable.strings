@@ -82,3 +82,7 @@
 "There is no Tally at %@, or one from before 2.3." = "%@ に Tally がないか、2.3 より前のバージョンです。";
 "Hide Others" = "ほかを隠す";
 "Show All" = "すべてを表示";
+"%@ runs out in %@" = "%@ はあと%@で使い切り";
+"%@: %@ left" = "%@ 残り %@";
+"%@: %@" = "%@：%@";
+"%@ more" = "ほか %@ 社";

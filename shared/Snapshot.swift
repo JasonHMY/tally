@@ -4,10 +4,11 @@ import Foundation
 nonisolated struct Snapshot: Codable, Sendable {
     struct Window: Codable, Hashable, Sendable {
         var scope: String, minutes: Double, used: Double, resets: Double?
+        var at: Double? // when it was read, if that is longer ago than for the plan as a whole
     }
     struct Plan: Codable, Hashable, Sendable {
         var provider: String, name: String, plan: String, at: Double, windows: [Window]
-        var now: Double?, number: Int?, tool: String? // the time it is looked at, which of several that look the same, and its name without that: set by `plans(at:)`
+        var now: Double?, number: Int?, tool: String? // the time it is looked at, which of several that look the same, and its name without what tells it apart: set by `plans(at:)`
     }
     struct Day: Codable, Hashable, Sendable {
         var key: String, cost: [String: Double], tokens: [String: Double]
@@ -46,6 +47,9 @@ nonisolated extension Snapshot {
 }
 
 nonisolated extension Snapshot {
+    /// Read more than an hour before. As on the page.
+    static func isOld(_ read: Double, _ now: Double) -> Bool { now - read > 3_600_000 }
+
     /// Made up, for a widget that has not been put anywhere yet.
     static let example: Snapshot = {
         let now = Date.now.timeIntervalSince1970 * 1000, hour = 3_600_000.0
@@ -61,19 +65,20 @@ nonisolated extension Snapshot {
         return Snapshot(generated_at: now, midnight: now + 24 * hour, limits: [plan("anthropic", "Claude Code", 38, 76), plan("openai", "Codex", 71, 31), plan("google", "Antigravity", 12, 120)], days: days)
     }()
 
-    /// The plans at that time. A window that has started again since is empty, as far as anybody knows. Two accounts of one
-    /// tool are told apart by their plan, or else by a number. One without a window that can be read says nothing: it is left out,
-    /// not shown as full.
+    /// The plans at that time. A window that has started again since is empty, as far as anybody knows. Accounts of one tool are
+    /// told apart by their plan, those with the same one by a number, as on the page. One without a window that can be read says
+    /// nothing: it is left out, not shown as full.
     func plans(at now: Double) -> [Plan] {
         let all = limits ?? []
         return all.enumerated().map { i, plan in
             var plan = plan
+            let same = { (x: Plan) in (x.provider, x.name, x.plan) == (all[i].provider, all[i].name, all[i].plan) }
+            let alike = all.count(where: same), accounts = all.count { $0.provider == plan.provider && $0.name == plan.name }
             (plan.now, plan.tool) = (now, plan.name)
-            let before = all[..<i].count { $0.id == plan.id }
-            if all.count(where: { $0.provider == plan.provider && $0.name == plan.name }) > 1 { plan.name = plan.whole }
-            if before > 0 { (plan.name, plan.number) = ("\(plan.name) \(before + 1)", before + 1) }
+            if alike > 1 { plan.number = all[...i].count(where: same) }
+            if accounts > alike { plan.name = plan.whole } else if let n = plan.number { plan.name += " \(n)" }
             plan.windows = plan.windows.map { w in
-                if let resets = w.resets, resets <= now { Window(scope: w.scope, minutes: w.minutes, used: 0, resets: nil) } else { w }
+                if let resets = w.resets, resets <= now { Window(scope: w.scope, minutes: w.minutes, used: 0, resets: nil, at: w.at) } else { w }
             }
             return plan
         }.filter { !$0.windows.isEmpty } // last, so that the others keep their numbers
@@ -122,10 +127,11 @@ nonisolated extension Snapshot.Window {
     var shown: Double { left <= 0 || left >= 100 ? left : min(99, max(1, left.rounded())) }
 
     /// When nothing is left at the pace it had when it was read, if that is 10 points faster than an even one. Once that time
-    /// has come nobody knows.
+    /// has come nobody knows, and neither does anybody from a reading that is old.
     func out(read: Double, now: Double) -> Double {
+        let read = at ?? read
         if used >= 100 { return 0 }
-        guard let resets else { return .infinity }
+        guard let resets, !Snapshot.isOld(read, now) else { return .infinity }
         let length = minutes * 60_000
         let gone = min(length, max(0, read - resets + length))
         let out = used - gone / length * 100 >= 10 ? read + gone * (100 - used) / used : .infinity
@@ -134,12 +140,18 @@ nonisolated extension Snapshot.Window {
 }
 
 nonisolated extension Snapshot.Plan {
-    /// Two accounts of one tool differ only in their numbers, so the plan is part of it.
-    var id: String { [provider, tool ?? name, plan, number.map(String.init) ?? ""].filter { !$0.isEmpty }.joined(separator: " ") }
-    var whole: String { "\(name) \(plan)".trimmingCharacters(in: .whitespaces) }
+    /// Two accounts of one tool differ only in their numbers, so the plan is part of it. The first has no number here: widgets have kept it that way.
+    var id: String { [provider, tool ?? name, plan, number.map { $0 > 1 ? "\($0)" : "" } ?? ""].filter { !$0.isEmpty }.joined(separator: " ") }
+    /// With its plan, also where that tells nothing apart.
+    var whole: String { [tool ?? name, plan, number.map { "\($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: " ") }
 
-    /// Which of two stops the work first.
-    static func sooner(_ a: Self, _ b: Self) -> Bool { (a.out(a.first), a.first.left) < (b.out(b.first), b.first.left) }
+    func read(_ window: Snapshot.Window) -> Double { window.at ?? at }
+    func isOld(_ window: Snapshot.Window) -> Bool { Snapshot.isOld(read(window), now ?? at) }
+    /// Its first window says when it was read, and nothing of what is to come.
+    var isOld: Bool { isOld(first) }
+
+    /// Which of two stops the work first. One that is old comes after all others.
+    static func sooner(_ a: Self, _ b: Self) -> Bool { (a.isOld ? 1 : 0, a.out(a.first), a.first.left) < (b.isOld ? 1 : 0, b.out(b.first), b.first.left) }
     private func out(_ window: Snapshot.Window) -> Double { window.out(read: at, now: now ?? at) }
 
     /// The window that stops the work first: one that is full, or will be at this pace, or else the one with the least left. As on the page.

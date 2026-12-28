@@ -1,0 +1,12 @@
+{
+  "tool": "codex",
+  "tokens": 17,
+  "why": "On context overflow Codex replaces the snapshot with the window size and zero input and output. The 199988 delta is capacity, not generation. After the next request the running scalar is 200005, but the two response records report just 12 + 5 = 17.",
+  "source": [
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/src/session/turn.rs#L2398-L2404",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/src/session/mod.rs#L6912-L6918",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/src/context_manager/history.rs#L786-L793",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/protocol/src/protocol.rs#L2728-L2753",
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/core/src/state/session.rs#L265-L304"
+  ]
+}

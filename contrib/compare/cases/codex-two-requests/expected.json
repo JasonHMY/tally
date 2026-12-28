@@ -1,0 +1,8 @@
+{
+  "tool": "codex",
+  "tokens": 17,
+  "why": "12 then 5 new tokens. The second running total already includes the first 12.",
+  "source": [
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/protocol/src/protocol.rs#L2662-L2734"
+  ]
+}

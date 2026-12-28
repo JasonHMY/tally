@@ -14,7 +14,14 @@ WEB = ROOT / "web/js"
 
 SCRIPT = """
 import assert from "node:assert/strict";
-const { FIGURES, figureText, order, overTime, sumOf, sumOfBuckets, waitsInSpeed } = await import(process.argv[1] + "/figures.js");
+// Asked before the words of the page have come, as when the address of the calls is opened.
+globalThis.location = { origin: "https://tally.example" };
+const urls = [];
+globalThis.fetch = async (url) => (urls.push(url.search), { ok: true, json: async () => ({ rows: [] }) });
+const { fetchCalls } = await import(process.argv[1] + "/api.js");
+await Promise.all(["", "gpt", "not named"].map((q) => fetchCalls({ q, limit: 1 })));
+assert.deepEqual(urls.sort(), ["?limit=1", "?limit=1&q=gpt", "?limit=1&q=unknown"]);
+const { FIGURES, figureText, fitting, order, overTime, sumOf, sumOfBuckets, waitsInSpeed } = await import(process.argv[1] + "/figures.js");
 const { fold } = await import(process.argv[1] + "/buckets.js");
 await (await import(process.argv[1] + "/i18n.js")).setLang("zh");
 
@@ -67,6 +74,28 @@ assert.equal(money({ tokens: 0, cost: 2.5, unpriced: 0 }), "$2.50");
 assert.equal(money({ tokens: 9, cost: 2.5, unpriced: 4, priced: true }), "$2.50+");
 assert.deepEqual([money({ tokens: 0, cost: 0 }), money({ tokens: 9, cost: 0, unpriced: 9 }), money({ tokens: 9, cost: 0, unpriced: 0 })], ["", "没有价格", "免费"]);
 assert.deepEqual([{ priced: true, unpriced: 4 }, { priced: true, unpriced: 0 }, { priced: false, unpriced: 0 }].map(lacksPrice), [true, false, true]);
+
+// Calls that name no model: words for them in the language of the moment, and no price to set. The id stays.
+const { modelName, named } = await import(process.argv[1] + "/api.js");
+const { wantsPrice } = await import(process.argv[1] + "/parts.js");
+const { setLang } = await import(process.argv[1] + "/i18n.js");
+const none = { tokens: 9, cost: 0, unpriced: 9, id: "unknown", label: "unknown", providers: ["unknown"], priced: false };
+const said = named({ by_model: [none, { ...none, id: "x", label: "X", providers: ["Y"] }], by_agent: [{ models: ["unknown"], unpriced: 9 }, { models: ["unknown", "X"], unpriced: 9 }],
+  by_session: [{ models: ["X", "unknown"], label: "unknown" }], focus_options: { models: [{ id: "unknown", label: "unknown" }] } });
+const calls = named({ rows: [{ model: "unknown", model_label: "unknown", exact: "unknown" }] }), names = named({ names: [{ model: "unknown", id: "unknown", label: "unknown", company: "unknown" }], seen: [] });
+const texts = () => [said.by_model[0].label, said.by_session[0].models[1], said.focus_options.models[0].label, calls.rows[0].model_label, calls.rows[0].exact, names.names[0].title, names.names[0].label, modelName("unknown")];
+assert.deepEqual([...new Set(texts())], ["没写型号"]);
+await setLang("en");
+assert.deepEqual([...new Set(texts())], ["Not named"]);
+await setLang("zh");
+assert.deepEqual([said.by_model[0].id, said.by_model[0].providers[0], said.by_model[1].label, said.by_session[0].label, names.names[0].id, names.names[0].company], ["unknown", "其他", "X", "unknown", "unknown", "其他"]);
+assert.deepEqual(said.by_model.map(wantsPrice), [false, true]);
+assert.deepEqual([sumOf([said.by_model[0]]).nameless, sumOf(said.by_model).nameless, ...said.by_agent.map((x) => x.nameless)], [9, 9, 9, undefined]);
+
+// The two large figures have one size, which leaves room for both at any length.
+const pairs = [[["4,567.8", "亿"], ["$234,567+", ""]], [["457", "B"], ["234.567 $+", ""]], [["12.3", "亿"], ["$12,345+", ""]]];
+assert.deepEqual(pairs.map((x) => fitting(x, 358) >= 30 && fitting(x, 288) >= 22), [true, true, true]);
+assert.ok(fitting(pairs[0], 288) < fitting(pairs[2], 288) && fitting(pairs[2], 1080) >= 40);
 
 // One line shows one kind of speed: an hour without a known first output is left out of it.
 const row = (key, times) => ({ key, last: key, buckets: [{ by_model: { m: 1 }, cost_by_model: {}, parts_by_model: { m: [1, 0, 0, 0, 0, 0] }, times_by_model: { m: times } }] });
@@ -222,9 +251,9 @@ LIMITS = """
 import assert from "node:assert/strict";
 const lib = process.argv[1];
 const kept = { parts: ["chart", "tools", "models", "machines"], partsOn: ["models", "tools"], figures: ["cost"], figuresOn: ["cost"], colours: { openai: "#10a37f", google: "red", nobody: "#123456" } };
-globalThis.localStorage = { getItem: (key) => (key === "tally.shown.v1" ? JSON.stringify(kept) : null), setItem() {} };
+globalThis.localStorage = { getItem: (key) => (key === "tally.shown.v2" ? JSON.stringify(kept) : null), setItem() {} };
 await (await import(lib + "/i18n.js")).setLang("en");
-const { limitsCard, limitSheet } = await import(lib + "/limits.js");
+const { limitsCard, limitSheet, limitsShort } = await import(lib + "/limits.js");
 const HOUR = 3600000, now = Date.now();
 const ctx = (used, left, minutes = 300, more = []) => ({ width: 900, d: { limits: [{ provider: "openai", name: "Codex", plan: "Pro", at: now, windows: [{ scope: "", minutes, used, resets: left && now + left * HOUR }, ...more] }] } });
 const card = (...x) => limitsCard(ctx(...x)), sheet = (...x) => limitSheet(ctx(...x), "openai0").html;
@@ -248,11 +277,67 @@ assert.match(sheet(50, 84, 10080, [opus(48)]), /Opus/); // in the sheet there is
 assert.doesNotMatch(card(100, 84, 10080, [opus(70)]), /Opus|Runs out/); // nothing is left for them either
 assert.match(card(50, 84, 10080, [opus(70)]), /Opus/); // these models run out first
 
+// In a few words: what has run out or will first, or else the one with the least left.
+const short = (...plans) => limitsShort({ d: { limits: plans.map(([name, used, left]) => ({ provider: "openai", name, plan: "Pro", at: now, windows: [{ scope: "", minutes: 300, used, resets: now + left * HOUR }] })) } });
+assert.deepEqual(short(["Codex", 90, 2], ["Claude", 95, 0.1]), { text: "Codex runs out in 20min", warn: true });
+assert.deepEqual(short(["Codex", 40, 2], ["Claude", 55, 2]), { text: "Claude: 45% left", warn: false });
+assert.deepEqual(short(["Codex", 90, 2], ["Claude", 100, 1]), { text: "Claude: 0% left", warn: true });
+assert.equal(short(), null);
+assert.equal(short(["Codex", 90, 2], ["Codex", 20, 2]).text, "Codex 1 runs out in 20min");
+
+// What was read more than an hour ago says when that was, and nothing of what is to come. The first page does not tell of it.
+const week = (used, left, ago) => ({ provider: "openai", name: "Codex", plan: "", at: now - ago * HOUR, windows: [{ scope: "", minutes: 10080, used, resets: now + left * HOUR }] });
+const read = (...plans) => ({ width: 900, d: { limits: plans } }), ghost = week(45, 128.3, 14.3);
+assert.doesNotMatch(limitsCard(read(ghost)), /Runs out/);
+assert.match(limitsCard(read(ghost)), /14\\sh ago/);
+assert.doesNotMatch(limitSheet(read(ghost), "openai0").html, /Runs out/);
+assert.match(limitsCard(read(week(45, 128.3, 0.9))), /Runs out/);
+assert.deepEqual(limitsShort(read(ghost, week(22, 158, 0))), { text: "Codex 2 runs out in 35h", warn: true });
+assert.deepEqual(limitsShort(read(week(100, 90, 2), week(5, 90, 0))), { text: "Codex 2: 95% left", warn: false });
+assert.deepEqual(limitsShort(read(ghost)), { text: "", warn: false }); // the way to the page stays
+// One window was read just now, the week long before: that says nothing of what is to come either.
+const mixed = { ...week(10, 4, 0), windows: [{ scope: "", minutes: 300, used: 10, resets: now + 4 * HOUR }, { scope: "", minutes: 10080, used: 50, resets: now + 150 * HOUR, at: now - 3 * HOUR }] };
+assert.doesNotMatch(limitsCard(read(mixed)), /Runs out/);
+assert.match(limitsCard(read(mixed)), /3\\sh ago/);
+assert.match(limitSheet(read(mixed), "openai0").html, /^<h3>5h<\\/h3>((?!As of).)*<h3>7d<\\/h3>.*As of.*As of/);
+assert.deepEqual(limitsShort(read(mixed)), { text: "", warn: false });
+
+// Accounts that look the same are counted, as in the apps, and the plan is said where it tells them apart.
+const many = (...plans) => ({ width: 900, d: { limits: plans.map(([name, plan]) => ({ provider: "openai", name, plan, at: now, windows: [{ scope: "", minutes: 300, used: 5, resets: null }] })) } });
+const named = (...plans) => [...limitsCard(many(...plans)).matchAll(/"name"><span><b>(.*?)<\\/b>/g)].map((x) => x[1].replace(/<.*?>/g, ""));
+assert.deepEqual(named(["Codex", "Pro"], ["Codex", "Pro"], ["Other", "Pro"]), ["Codex 1", "Codex 2", "Other"]);
+assert.deepEqual(named(["Codex", "Plus"], ["Codex", "Pro"], ["Codex", "Pro"]), ["Codex Plus", "Codex Pro 1", "Codex Pro 2"]);
+assert.deepEqual(["openai0", "openai1", "openai2"].map((id) => limitSheet(many(["Codex", "Pro"], ["Codex", "Pro"], ["Other", ""]), id).title), ["Codex Pro 1", "Codex Pro 2", "Other"]);
+
 // A part that is new since somebody arranged the page comes in where it starts.
 const { prefs, shown } = await import(lib + "/prefs.js");
 assert.deepEqual(prefs.parts, ["chart", "limits", "tools", "models", "machines"]);
-assert.deepEqual(shown("parts"), ["limits", "tools", "models"]);
+assert.deepEqual(shown("parts"), ["tools", "models"]); // and is off, as it starts
 assert.deepEqual(prefs.colours, { openai: "#10a37f" }); // only a colour, and only of a company that has one
+console.log("true");
+"""
+
+
+# Whoever opened the page before starts from the quiet one, once, with the colours and the time picked then.
+BEFORE = """
+import assert from "node:assert/strict";
+const old = JSON.stringify({ range: "30d", grouped: false, colours: { openai: "#10a37f" }, figures: ["cost", "tokens"], figuresOn: ["cost"], parts: ["chart", "limits"], partsOn: ["limits"], by: { overview: "cost" }, sort: { overview: "cost" } });
+const kept = new Map([["tally.shown.v1", old]]);
+globalThis.localStorage = { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value) };
+const { forget, keep, prefs, reread, shown } = await import(process.argv[1] + "/prefs.js");
+const now = () => [shown("figures"), shown("parts"), prefs.by.overview, prefs.range, prefs.grouped, prefs.colours];
+assert.deepEqual(now(), [["tokens", "cost"], ["chart"], "tokens", "30d", false, { openai: "#10a37f" }]);
+assert.equal(reread(), false);
+keep({ partsOn: ["models"], figuresOn: ["speed"] });
+assert.equal(reread(), false);
+assert.deepEqual(now().slice(0, 2), [["speed"], ["models"]]); // what is picked from now on stays
+keep({ partsOn: [] });
+kept.set("tally.shown.v2", kept.get("tally.shown.v2").replace('"range":"30d"', '"range":"7d"')); // in another tab
+assert.equal(reread(), true);
+assert.deepEqual([prefs.range, shown("parts")], ["7d", []]); // no part at all is a choice too
+assert.equal(kept.get("tally.shown.v1"), old);
+forget();
+assert.deepEqual(now(), [["tokens", "cost"], ["chart"], "tokens", "7d", true, {}]);
 console.log("true");
 """
 
@@ -276,6 +361,9 @@ class WebTests(unittest.TestCase):
     def test_limits(self):
         self.assertTrue(self.node(LIMITS))
 
+    def test_choices_from_before_the_quiet_page(self):
+        self.assertTrue(self.node(BEFORE))
+
     def test_the_language_that_was_picked(self):
         self.assertTrue(self.node(PICKED))
 
@@ -293,6 +381,13 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(holes(text), holes(words["en"][key]), (lang, key))
         code = "".join(p.read_text() for p in WEB.rglob("*.js") if p.parent.name != "lang")
         self.assertEqual(set(re.findall(r'\bt\("([^"]+[^".])"[,)]', code)) - set(words["en"]), set())
+
+    def test_what_cannot_be_read_has_words(self):
+        from tally.ingest import PARTLY, SOURCE_INFO, UNREADABLE
+        words = self.node(WORDS)["en"]
+        self.assertEqual({k for k in words if k.startswith("partly.")}, {"partly." + why for why in PARTLY.values()})
+        self.assertEqual({k for k in words if k.startswith("unread.")}, {"unread." + why for why in UNREADABLE})
+        self.assertEqual(set(PARTLY) - {s["id"] for s in SOURCE_INFO if s.get("partly")}, set())
 
     def test_all_scripts_are_fetched_at_once(self):
         scripts = {"/js/%s" % p.relative_to(WEB).as_posix() for p in WEB.rglob("*.js") if p.parent.name != "lang"}
@@ -319,7 +414,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(re.findall(r"#selector\(NS\w+\.\w+\)", file.read_text()), [], file.name)
 
     def test_the_app_has_every_word(self):
-        source = lambda folder: "".join(p.read_text() for p in (ROOT / folder).glob("*.swift"))
+        source = lambda folder: "".join(p.read_text() for p in sorted((ROOT / folder).glob("*.swift")))
         used = set(re.findall(r'\bt\("([^"]+)"[),]', "".join(map(source, ("mac", "ios", "app", "widgets", "shared")))))
         used |= set(re.findall(r'"([A-Z][^"\\]*)"', source("widgets").partition("// MARK: the two")[0].rpartition("// MARK: what can be chosen")[2]))
         used |= set(re.findall(r'(?:text: |\? |: |Name\(|description\()"([A-Z][^"]*)"', source("widgets").partition("// MARK: the two")[2]))
@@ -331,9 +426,18 @@ class WebTests(unittest.TestCase):
             for english, text in words.items():
                 self.assertEqual(english.count("%@"), text.count("%@"), (file.parent.name, english))
 
+    def test_a_name_that_ends_in_a_number_is_told_from_the_next_one(self):
+        said = [(lang, key, words[key].replace("{name}", "Codex 1").replace("{in}", "24 h").replace("{left}", "40%")) for lang, words in self.node(WORDS).items() for key in ("limits.out", "limits.left")]
+        for file in sorted((ROOT / "shared/words").glob("*.lproj/Localizable.strings")):
+            words = dict(re.findall(r'^"(%@.*?)" = "(.*)";$', file.read_text(), re.M))
+            said += [(file.parent.name, key, words[key].replace("%@", "Codex 1", 1).replace("%@", "24 h", 1)) for key in ("%@ runs out in %@", "%@: %@ left", "%@: %@")]
+        self.assertEqual(len(said), 2 * 10 + 3 * 9)
+        for x in said:
+            self.assertNotRegex(x[2], r"1\s*\d", x)
+
     def test_the_app_has_the_words_of_the_page(self):
         subprocess.run(["node", ROOT / "contrib/words.mjs", "--check"], check=True, capture_output=True)
-        code = "".join(p.read_text() for folder in ("app", "mac", "ios") for p in (ROOT / folder).glob("*.swift"))
+        code = "".join(p.read_text() for folder in ("app", "mac", "ios") for p in sorted((ROOT / folder).glob("*.swift")))
         keys, used = set(self.node(WORDS)["en"]), {key for said in re.findall(r"\b(?:say|Fact)\(([^()]+)", code) for key in re.findall(r'(?<!== )"([a-z][\w.]*)"(?!:)', said)}
         self.assertGreater(len(used), 50)
         self.assertEqual({key for key in used if key not in keys and not (key.endswith(".") and any(k.startswith(key) for k in keys))}, set())
@@ -360,6 +464,9 @@ class WebTests(unittest.TestCase):
             plan(window("", 300, 100, 2), window("Opus", 10080, 100, 84), window("", 10080, 80, 160)),
             plan(window("", 300, 60, 1), window("", 10080, 61, 100), ago=3), # that time has come
             plan(window("", 300, 0, None), window("", 10080, 3, 100)),
+            plan(window("", 10080, 45, 128), window("Opus", 10080, 50, 80), ago=2), # too old to say when it runs out
+            plan(window("", 10080, 45, 128), window("Opus", 10080, 50, 80), ago=.9),
+            plan(window("", 300, 10, 4), {**window("", 10080, 50, 150), "at": now - 3 * hour}, window("Opus", 10080, 52, 80)), # only the week is old
         ]})
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "main.swift").write_text(ALIKE_APP)
@@ -367,7 +474,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(made.returncode, 0, made.stderr)
             app = json.loads(subprocess.run([folder + "/say", asked, "-AppleLanguages", "(nl)"], capture_output=True, text=True, check=True).stdout)
         page = self.node(ALIKE_PAGE, asked)
-        self.assertEqual(app["twins"][:4], ["Codex Pro", "Codex Pro 2", "openai Codex Pro", "openai Codex Pro 2"])  # both can be chosen
+        self.assertEqual(app["twins"][:4], ["Codex 1", "Codex 2", "openai Codex Pro", "openai Codex Pro 2"])  # both can be chosen
         self.assertRegex(" ".join(app["twins"][4:]), "Mar.* März$")
         self.assertEqual(app["shares"], ["", "a 99.2, other 0.8", "a 99.7", "a 50, b 30, c 20", "a 50, b 30, other 20", "a 40, d 30, other 30", "other 5"])
         bare = lambda text: re.sub(r"\s", "", text)

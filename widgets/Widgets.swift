@@ -64,13 +64,12 @@ struct Choice: AppEntity {
 
 struct Choices: EntityQuery {
     private var known: [Snapshot.Plan] { Store.read()?.plans(at: 0) ?? [] }
-    private func name(_ plan: Snapshot.Plan) -> String { plan.number == nil && !plan.name.hasSuffix(plan.plan) ? plan.whole : plan.name }
     func entities(for ids: [String]) async throws -> [Choice] {
         // One that is not heard of just now is still the one that was chosen.
         let known = known
-        return ids.map { Choice(id: $0, name: Snapshot.chosen($0, of: known).map(name)) }
+        return ids.map { Choice(id: $0, name: Snapshot.chosen($0, of: known)?.whole) }
     }
-    func suggestedEntities() async throws -> [Choice] { [.all, .first] + known.map { Choice(id: $0.id, name: name($0)) } }
+    func suggestedEntities() async throws -> [Choice] { [.all, .first] + known.map { Choice(id: $0.id, name: $0.whole) } }
     func defaultResult() async -> Choice? { .all }
 }
 
@@ -125,7 +124,7 @@ struct LimitWidget: Widget {
     #endif
 
     var body: some WidgetConfiguration {
-        AppIntentConfiguration(kind: "limits", intent: LimitOptions.self, provider: Provider()) { LimitFace(entry: $0) }
+        AppIntentConfiguration(kind: "limits", intent: LimitOptions.self, provider: Provider()) { LimitFace(entry: $0).widgetURL(URL(string: "tally://limits")) }
             .configurationDisplayName("Limits")
             .description("What is left of each plan, and when it resets.")
             .supportedFamilies(families)
@@ -135,7 +134,7 @@ struct LimitWidget: Widget {
 
 struct UsageWidget: Widget {
     var body: some WidgetConfiguration {
-        AppIntentConfiguration(kind: "usage", intent: UsageOptions.self, provider: Provider()) { UsageFace(entry: $0) }
+        AppIntentConfiguration(kind: "usage", intent: UsageOptions.self, provider: Provider()) { UsageFace(entry: $0).widgetURL(URL(string: "tally://overview")) }
             .configurationDisplayName("Usage")
             .description("What your coding tools have used.")
             .supportedFamilies([.systemSmall, .systemMedium])
@@ -177,7 +176,7 @@ struct LimitFace: View {
                 case .accessoryCircular: LockGauge(plan: one ?? chosen.min(by: Snapshot.Plan.sooner)!)
                 case .accessoryInline:
                     let plan = one ?? chosen.min(by: Snapshot.Plan.sooner)!
-                    Text(verbatim: "\(plan.name) \(numbers.percent(plan.first.shown))")
+                    Text(t("%@: %@", plan.name, numbers.percent(plan.first.shown)))
                 case .accessoryRectangular: LockBars(plans: chosen)
                 #endif
                 default: EmptyView()

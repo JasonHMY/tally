@@ -1,5 +1,6 @@
 /* Tally: the pieces the views share. */
 
+import { UNNAMED } from "./api.js";
 import { esc, fmtCost, fmtInt, fmtPct, fmtSince, tokenParts } from "./format.js";
 import { getLang, listed, t } from "./i18n.js";
 import { isUsed } from "./figures.js";
@@ -41,6 +42,8 @@ export function money(x) {
 
 /** Some calls of a model can come with their cost while the others wait for a price. */
 export const lacksPrice = (m) => !m.priced || m.unpriced > 0;
+/** And somebody can set one. */
+export const wantsPrice = (m) => m.id !== UNNAMED && lacksPrice(m);
 
 export const usage = (n, more) => {
   const [text, unit] = tokenParts(n);
@@ -53,10 +56,10 @@ export const share = (part, whole) => (whole ? fmtPct(part / whole) : "");
 export const num = (text, { name = "", unit = "", under = "", cls = "" } = {}) =>
   `<span class="num ${cls}${text ? "" : " none"}">${name && `<span class="sr">${esc(name)} </span>`}<b>${text ? esc(text) + (unit ? `<small>${esc(unit)}</small>` : "") : "–"}</b>${under ? `<em>${esc(under)}</em>` : ""}</span>`;
 
-/** A row of a table. cells: what num() gives, in the columns of the table's head. */
-export function row({ key, act, val, title, mark = "", sub = "", warn, dot, cells, pressed, cls = "" }) {
+/** A row of a table. cells: what num() gives, in the columns of the table's head. open: whether what is in it is shown. */
+export function row({ key, act, val, title, mark = "", sub = "", warn, dot, cells, pressed, open, cls = "" }) {
   const tag = act ? "button" : "div";
-  const attrs = act ? ` type="button" data-act="${act}" data-val="${esc(val)}"${pressed === undefined ? "" : ` aria-pressed="${pressed}"`}` : "";
+  const attrs = act ? ` type="button" data-act="${act}" data-val="${esc(val)}"${pressed === undefined ? "" : ` aria-pressed="${pressed}"`}${open === undefined ? "" : ` aria-expanded="${open}"`}` : "";
   return `<li data-key="${esc(key ?? val)}"><${tag} class="row ${cls}"${attrs}>
     <span class="name">${dot ? `<i class="dot" style="--c:${dot}"></i>` : ""}<span><b>${esc(title)}${mark ? ` <small class="tag">${esc(mark)}</small>` : ""}</b>${sub ? `<em${warn ? ' class="warn"' : ""}>${sub}</em>` : ""}</span></span>${cells.join("")}
   </${tag}></li>`;
@@ -75,6 +78,9 @@ export function card({ id, title, heads = [], cls = "", rows, body, after = "", 
     ${body ?? `<ul class="rows">${rows.join("")}</ul>`}${after}
   </section>`;
 }
+
+/** Only rows, without a head: what they are is clear to the eye. */
+export const plain = ({ id, title, rows }) => `<section class="card plain" data-key="${id}" aria-label="${esc(title)}"><ul class="rows">${rows.join("")}</ul></section>`;
 
 /** The first n rows, and a button for the next lot. */
 export function paged(ctx, id, rows, first, step = first) {

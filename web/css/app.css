@@ -31,7 +31,7 @@ body {
   isolation: isolate;
   margin: 0;
   min-height: 100dvh;
-  padding: env(safe-area-inset-top) var(--side) calc(84px + env(safe-area-inset-bottom));
+  padding: env(safe-area-inset-top) var(--side) calc(var(--space-32) + env(safe-area-inset-bottom));
   color: var(--color-text);
   font: var(--typography-body-font);
   -webkit-font-smoothing: antialiased;
@@ -64,13 +64,18 @@ button { padding: 0; border: 0; background: none; text-align: inherit; cursor: p
 :focus-visible { outline: 2px solid var(--color-accent-text); outline-offset: 2px; }
 h2:focus { outline: none; }
 
-/* ---------- top: machine, what is shown, time ---------- */
+/* ---------- top: the way back, the machine, the time ---------- */
 
-.top { display: grid; gap: var(--space-8); padding: var(--space-8) 0 var(--space-12); }
-.brand { display: none; width: 32px; height: 32px; border-radius: 7px; }
+.top { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: var(--space-8); padding: var(--space-8) 0 var(--space-12); }
+.brand { display: block; width: 32px; height: 32px; margin: calc((var(--hit) - 32px) / 2) 0; border-radius: 7px; }
 .brand svg { display: block; width: 100%; height: 100%; stroke: none; }
 .brand .mark { transform-box: fill-box; transform-origin: 50% 100%; }
 .brand #light { transform-origin: 0 100%; }
+#back:empty { display: none; }
+/* On a phone the way back stands where the icon was: both lead to the overview. */
+.top:has(#back > button) .brand { display: none; }
+.pill { display: flex; align-items: center; min-height: var(--hit); padding: 0 var(--space-16) 0 var(--space-8); border-radius: var(--radius-full); background: var(--glass); font: var(--typography-subhead-font); font-size: 16px; white-space: nowrap; }
+.pill svg { width: 20px; height: 20px; }
 
 .switch {
   position: relative;
@@ -80,9 +85,8 @@ h2:focus { outline: none; }
   border-radius: var(--radius-full);
   background: var(--glass);
 }
-.switch > :is(button, select) { position: relative; min-width: 0; min-height: var(--hit); padding: 0 var(--space-4); border: 0; border-radius: var(--radius-full); background: none; text-align: center; text-align-last: center; font: var(--typography-subhead-font); color: var(--color-text-aurora); white-space: nowrap; cursor: pointer; transition: color var(--fade); }
-.switch > select { appearance: none; }
-.switch > :is([aria-checked="true"], [aria-pressed="true"], .on) { color: var(--color-text); }
+.switch > button { position: relative; min-width: 0; min-height: var(--hit); padding: 0 var(--space-4); border: 0; border-radius: var(--radius-full); background: none; text-align: center; text-align-last: center; font: var(--typography-subhead-font); color: var(--color-text-aurora); white-space: nowrap; cursor: pointer; transition: color var(--fade); }
+.switch > [aria-checked="true"] { color: var(--color-text); }
 .thumb {
   position: absolute;
   inset: 2px auto 2px 2px;
@@ -94,9 +98,15 @@ h2:focus { outline: none; }
   transition: transform var(--slide);
 }
 
-.filters { display: flex; justify-content: space-between; gap: var(--space-8); }
-.filters > span { position: relative; min-width: 0; margin-right: auto; }
-.filters .alert::after { content: ""; position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border-radius: 50%; background: var(--color-warning-text); }
+/* Without room beside them the machine goes under the time. */
+.filters { grid-column-end: -1; display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; min-width: 0; }
+.filters, .filters > span { gap: var(--space-8); }
+.filters > span { display: flex; }
+.filters .pick { flex: none; field-sizing: content; }
+.filters .chip { min-width: 0; padding-block: 0; border-radius: var(--radius-full); background: var(--glass); }
+.filters .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alert { position: relative; }
+.alert::after { content: ""; position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border-radius: 50%; background: var(--color-warning-text); }
 .pick {
   appearance: none;
   min-width: 0;
@@ -114,35 +124,15 @@ h2:focus { outline: none; }
 }
 .gear { flex: none; display: grid; place-items: center; width: var(--hit); height: var(--hit); border-radius: 50%; color: var(--color-text-aurora); }
 .filters .gear { background: var(--glass); }
-.dates { display: grid; gap: var(--space-8); }
+.dates { grid-column: 1 / -1; display: grid; gap: var(--space-8); }
 .dates:empty { display: none; }
 .dates label { display: flex; align-items: center; gap: var(--space-8); min-width: 0; min-height: var(--hit); padding-left: var(--space-16); border-radius: var(--radius-full); background: var(--glass); font: var(--typography-subhead-font); color: var(--color-text-aurora); white-space: nowrap; }
 .dates input { flex: 1; min-width: 0; height: var(--hit); padding: 0 var(--space-12) 0 0; border: 0; background: none; font-size: 16px; color: var(--color-text); }
 
 /* In the Mac app's window the page starts under the three buttons of the window. */
 .app-window body { padding-top: 26px; }
-/* The iPhone app has a bar of its own for the pages. */
-@media (max-width: 719px) { .app-phone #nav { display: none; } }
-
-/* ---------- pages, at the thumb ---------- */
-
-#nav {
-  position: fixed;
-  inset: auto 0 0;
-  z-index: 3;
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  padding: var(--space-4) max(var(--space-8), env(safe-area-inset-right)) max(var(--space-4), env(safe-area-inset-bottom)) max(var(--space-8), env(safe-area-inset-left));
-  background: color-mix(in srgb, var(--color-surface) 82%, transparent);
-  -webkit-backdrop-filter: blur(var(--material-glass-blur)) saturate(var(--material-glass-saturate));
-  backdrop-filter: blur(var(--material-glass-blur)) saturate(var(--material-glass-saturate));
-  box-shadow: 0 -0.5px 0 var(--color-hairline);
-}
-#nav button { display: grid; justify-items: center; align-content: center; gap: 1px; min-height: 50px; border-radius: var(--radius-md); font: var(--typography-caption-font); color: var(--color-text-aurora); }
-#nav [aria-current] { color: var(--color-accent-text); }
-/* The strokes of the one that is picked are counted. */
-@keyframes count { from { stroke-dasharray: 1 1.2; stroke-dashoffset: 1.1; } to { stroke-dasharray: 1 1.2; stroke-dashoffset: 0; } }
-@media (prefers-reduced-motion: no-preference) { #nav [aria-current] path { animation: count var(--motion-duration-fade) calc(var(--i) * 50ms) ease-out backwards; } }
+/* The first iPhone app has a bar of its own for the pages, over the end of this one. */
+@media (max-width: 719px) { .app-phone body { padding-bottom: calc(84px + env(safe-area-inset-bottom)); } }
 
 /* ---------- content ---------- */
 
@@ -167,6 +157,16 @@ h2:focus { outline: none; }
 .figures .long { font-size: clamp(12px, 3.9vw, 15px); }
 .figures small { margin-left: 2px; font: var(--typography-caption-font); line-height: 1; letter-spacing: 0; color: var(--color-text-2); }
 .figures small i { display: none; font-style: normal; }
+/* The two of the overview are large, and the one that is not picked only steps back. They have one size, --fit, so that both
+   stand on one line. With the reader's own larger letters they can stand under each other. */
+.two { --most: min(34px, 8.8vw); display: flex; flex-wrap: wrap; align-items: baseline; }
+.two.flat { flex-wrap: nowrap; }
+.two > :is(button, div) { flex: 1 1 0; min-width: max-content; }
+.two .mark { display: none; }
+.two b { font: var(--typography-display-font); font-family: var(--font-family-figure); font-size: min(var(--most), var(--fit)); line-height: 1.2; }
+.two small { font: var(--typography-subhead-font); line-height: 1; }
+.two b, .two small { transition: color var(--fade); }
+.two [aria-checked="false"] :is(b, small) { color: var(--color-text-2); }
 
 .plot { position: relative; margin: var(--space-8) var(--space-6) 0; touch-action: pan-y; border-radius: var(--radius-xs); }
 .plot svg { display: block; width: 100%; height: auto; }
@@ -199,6 +199,7 @@ h2:focus { outline: none; }
 
 .rows + .rows { margin-top: var(--space-4); padding-top: var(--space-4); border-top: 1px solid var(--color-hairline); }
 .row { position: relative; width: 100%; min-height: var(--hit); padding: var(--space-6) 0; align-items: center; font: var(--typography-subhead-font); }
+button.row { border-radius: var(--radius-md); }
 .row > * { position: relative; }
 .row b { display: block; }
 .row em { display: block; font: var(--typography-footnote-font); color: var(--color-text-2); }
@@ -210,7 +211,7 @@ h2:focus { outline: none; }
 .num { min-width: 0; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .num small { margin-left: 1px; font: var(--typography-caption-font); color: var(--color-text-2); }
 .num.none { color: var(--color-text-3); }
-.num.waits { color: var(--color-text-2); }
+.num.waits, .num.quiet { color: var(--color-text-2); }
 .company b { font-weight: 600; }
 .under-company .name { padding-left: 17px; }
 .fewer { display: block; color: var(--color-accent-text); }
@@ -218,6 +219,28 @@ h2:focus { outline: none; }
 .wide, .wider { display: none; }
 button.row::before { content: ""; position: absolute; inset: 0 calc(var(--space-8) * -1); border-radius: var(--radius-md); background: var(--color-surface-2); opacity: 0; transition: opacity var(--fade); }
 button.row:active::before, button.row[aria-pressed="true"]::before { opacity: 1; }
+
+/* Rows with one number at most, larger, and an arrow at their end: down for what opens in its place, right for what leads to a page. */
+.plain .row { grid-template-columns: minmax(0, auto) minmax(0, 1fr) 14px; min-height: 48px; font: var(--typography-body-font); }
+.plain .row::after { content: ""; grid-column: 3; position: relative; width: 14px; height: 14px; background: var(--color-text-3); mask: url("/chevron.svg") center / 100%; transition: transform var(--slide); }
+.plain .leads::after { transform: rotate(-90deg); }
+.plain [aria-expanded="true"]::after { transform: scaleY(-1); }
+.plain .num { white-space: normal; }
+.plain .num small { font: var(--typography-footnote-font); }
+.plain .leads .num { color: var(--color-text-2); }
+.plain .leads .num.warn { color: var(--color-warning-text); }
+.plain .under-company { min-height: 40px; font: var(--typography-subhead-font); }
+.plain .under-company::after { visibility: hidden; }
+.plain .fewer { display: grid; }
+
+/* The tools that can be read: names side by side, with what is missing under them. */
+.known h2 { font: var(--typography-headline-font); line-height: var(--hit); }
+.known ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--least, 140px)), 1fr)); gap: var(--space-12) var(--space-16); padding-block: var(--space-4) var(--space-8); }
+.known li { font: var(--typography-subhead-font); overflow-wrap: anywhere; }
+.known em { display: block; font: var(--typography-footnote-font); color: var(--color-text-2); }
+.known ul + p { margin-top: var(--space-4); padding-top: var(--space-12); border-top: 1px solid var(--color-hairline); }
+.known p { font: var(--typography-footnote-font); color: var(--color-text-2); }
+.known p + ul { padding-top: var(--space-8); }
 
 /* No room beside the names: the numbers go under them. */
 .tall :is(.head, .row) { grid-template-columns: repeat(var(--n), minmax(0, 1fr)); }
@@ -288,8 +311,9 @@ button.row:active::before, button.row[aria-pressed="true"]::before { opacity: 1;
 
 .skeleton { display: grid; gap: var(--space-12); }
 .skeleton i { border-radius: var(--component-card-radius); background: color-mix(in srgb, var(--color-surface) 60%, transparent); }
-.skeleton i:nth-child(1) { height: 260px; }
-.skeleton i:nth-child(2) { height: 420px; }
+.skeleton i:nth-child(1) { height: 271px; }
+.skeleton i:nth-child(2) { height: 254px; }
+.skeleton i:nth-child(3) { height: 350px; }
 @keyframes breathe { 50% { opacity: 0.55; } }
 @media (prefers-reduced-motion: no-preference) { .skeleton { animation: breathe var(--motion-duration-pulse) var(--motion-easing-fade) infinite; } }
 
@@ -328,6 +352,7 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 .actions { display: grid; gap: var(--space-8); margin-top: var(--space-20); }
 .fields, .price form { display: grid; gap: var(--space-8); }
 .fields { margin-top: var(--space-20); }
+.fields.first { margin-top: var(--space-12); }
 .fields label, .price label { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); align-items: center; gap: var(--space-12); color: var(--color-text-2); }
 .fields .pick, .price input { width: 100%; min-height: var(--hit); border: 0; border-radius: var(--component-field-radius); background-color: var(--color-surface-2); color: var(--color-text); font-size: 16px; }
 .price input { padding: 0 var(--space-12); text-align: right; appearance: textfield; }
@@ -362,19 +387,19 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 /* ---------- pressed, and the pointer ---------- */
 
 /* A veil in the colour of the text, over whatever the control stands on. There at once, and gone a little slower. */
-:is(.btn, .chip, .gear, .pick, .more, .figures > button, #nav button) { transition: color var(--fade), box-shadow 150ms ease-out, scale 150ms ease-out; }
-.switch > :is(button, select) { transition: color var(--fade), box-shadow 150ms ease-out; }
+:is(.btn, .chip, .gear, .pick, .pill, .more, .figures > button) { transition: color var(--fade), box-shadow 150ms ease-out, scale 150ms ease-out; }
+.switch > button { transition: color var(--fade), box-shadow 150ms ease-out; }
 :is(.link, .head button, .tabs button, .price summary) { transition: color var(--fade), opacity 150ms ease-out; }
 
 @media (hover: hover) and (pointer: fine) {
-  :is(.btn, .chip, .gear, .pick, .more, .figures > button, #nav button, .switch > button, .switch > select):not(:disabled):hover { box-shadow: inset 0 0 0 99vw color-mix(in srgb, currentColor 4%, transparent); }
+  :is(.btn, .chip, .gear, .pick, .pill, .more, .figures > button, .switch > button):not(:disabled):hover { box-shadow: inset 0 0 0 99vw color-mix(in srgb, currentColor 4%, transparent); }
   .link:hover { text-decoration: underline; text-underline-offset: 3px; }
   button.row:hover::before { opacity: 0.6; }
   button.row[aria-pressed="true"]:hover::before { opacity: 1; }
-  .head button:hover, .switch > :hover, .tabs button:hover, #nav button:not([aria-current]):hover, .gear:hover { color: var(--color-text); }
+  .head button:hover, .switch > :hover, .tabs button:hover, .gear:hover { color: var(--color-text); }
 }
 
-.switch > :is(button, select):active, :is(.btn, .chip, .gear, .pick, .more, .figures > button, #nav button):not(:disabled):active { box-shadow: inset 0 0 0 99vw color-mix(in srgb, currentColor 9%, transparent); transition-duration: 80ms; }
+.switch > button:active, :is(.btn, .chip, .gear, .pick, .pill, .more, .figures > button):not(:disabled):active { box-shadow: inset 0 0 0 99vw color-mix(in srgb, currentColor 9%, transparent); transition-duration: 80ms; }
 :is(.link, .head button, .tabs button, .price summary):active { opacity: 0.55; transition-duration: 80ms; }
 [role="switch"]:not(:disabled):active { background: color-mix(in srgb, var(--color-text) 10%, var(--color-surface-2)); transition-duration: 80ms; }
 [role="switch"]:checked:not(:disabled):active { background: color-mix(in srgb, var(--color-text) 14%, var(--color-accent)); }
@@ -384,17 +409,10 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 
 @media (min-width: 720px) {
   body { padding-bottom: var(--space-40); }
-  .switch > select { padding-right: var(--space-16); background: no-repeat right var(--space-8) center / 14px url("/chevron.svg"); }
   .top, main { width: 100%; max-width: 1080px; margin-inline: auto; }
-  .top { grid-template-columns: 32px max-content minmax(0, 1fr); align-items: center; gap: var(--space-12) var(--space-16); padding: var(--space-16) 0; }
-  .brand { display: block; }
-  .filters { justify-self: end; max-width: 100%; }
-  #nav { position: static; display: flex; gap: var(--space-4); padding: 0; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; }
-  #nav button { min-height: var(--hit); padding: 0 var(--space-12); border-radius: var(--radius-full); font: var(--typography-subhead-font); white-space: nowrap; }
-  #nav svg { display: none; }
-  #nav [aria-current] { background: var(--glass); color: var(--color-text); }
-  #range { grid-column: 1 / -1; justify-self: start; width: 440px; }
-  .dates { grid-column: 1 / -1; grid-template-columns: 1fr 1fr; justify-self: start; width: 440px; }
+  .top { grid-template-columns: 32px auto minmax(0, 1fr); gap: var(--space-12); padding: var(--space-16) 0; }
+  .top:has(#back > button) .brand { display: block; }
+  .dates { grid-template-columns: 1fr 1fr; justify-self: end; width: 440px; }
   .view { gap: var(--space-16); }
   .card { padding: var(--space-8) var(--space-20) var(--space-12); }
   .top-card { padding: var(--space-8) var(--space-8) var(--space-16); }
@@ -403,6 +421,11 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
   .figures b, .figures .long { font: var(--typography-figure-font); font-size: 30px; line-height: 36px; }
   .figures small { font: var(--typography-subhead-font); line-height: 1; }
   .figures small i { display: inline; margin-left: 4px; }
+  .two { --most: 40px; max-width: 480px; }
+  .skeleton { gap: var(--space-16); }
+  .skeleton i:nth-child(1) { height: 336px; }
+  .two b { font: var(--typography-display-font); font-family: var(--font-family-figure); font-size: min(var(--most), var(--fit)); line-height: 48px; }
+  .two small { font: var(--typography-body-font); line-height: 1; }
   .plot { margin: var(--space-12) var(--space-8) 0; }
   .key, .top-card .note { padding-inline: var(--space-12); }
   .wide { display: block; }
@@ -419,10 +442,13 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
   .sheet.beside::backdrop { background: transparent; }
 }
 
+/* The companies and the way to the full pages side by side: a number stays near its name. */
+@media (min-width: 900px) {
+  .view:has(> [data-key="companies"] + [data-key="more"]), .skeleton:has(i:nth-child(3)) { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .view:has(> [data-key="companies"] + [data-key="more"]) > :not([data-key="companies"], [data-key="more"]), .view > .skeleton, .skeleton:has(i:nth-child(3)) i:first-child { grid-column: 1 / -1; }
+}
+
 @media (min-width: 1080px) {
-  .top { grid-template-columns: 32px max-content minmax(0, 1fr) auto; }
-  #range { grid-area: 1 / 3; justify-self: center; width: 100%; max-width: 420px; }
-  .filters .pick { max-width: 168px; }
   .head, .row { column-gap: var(--space-16); }
   .wider { display: block; }
   .calls :is(.head, .row) { grid-template-columns: minmax(0, 1fr) 90px 110px 110px 80px; }
@@ -446,22 +472,18 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 /* Only what is under the controls scrolls. */
 .app-panel body { display: flex; flex-direction: column; height: 100dvh; min-height: 0; padding: 0; }
 .app-panel main { flex: 1; min-height: 0; padding: var(--space-8) var(--side) var(--side); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; mask-image: linear-gradient(transparent, #000 var(--space-8)); }
-.app-panel .top { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: var(--space-8); padding: var(--space-8) var(--side) 0; }
-.app-panel .filters { display: contents; }
-.app-panel .filters > span { grid-area: 2 / 1; }
-.app-panel .filters .gear { grid-row: 1; background: none; }
-.app-panel .filters .gear:last-child { margin: 0 var(--space-4) 0 calc(var(--space-4) * -1); }
+/* The app puts the five strokes at the left end of the bar. */
+.app-panel .top { gap: var(--space-8); padding: var(--space-8) var(--side) 0 46px; }
+.app-panel .brand.brand { display: none; }
+.app-panel :is(.filters, .filters > span) { gap: var(--space-4); }
+.app-panel .filters .gear { background: none; }
+.app-panel .pill { font-size: 13px; padding: 0 var(--space-12) 0 var(--space-4); }
+.app-panel .pill svg { width: 16px; height: 16px; }
+.app-panel .alert::after { top: 0; right: 0; }
 .app-panel .gear svg { width: 18px; height: 18px; }
-/* The app puts the five strokes at the left end of this row. */
-.app-panel #nav { box-shadow: none; position: static; grid-area: 1 / 1 / 2 / 3; display: flex; gap: var(--space-16); padding: 0 0 0 46px; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
-.app-panel:is(:lang(es), :lang(de), :lang(pt)) #nav { gap: 10px; }
-.app-panel #nav button { min-height: var(--hit); border-radius: var(--radius-xs); font: var(--typography-subhead-font); white-space: nowrap; }
-.app-panel #nav svg { display: none; }
-.app-panel #nav [aria-current] { color: var(--color-text); }
-.app-panel #range { grid-area: 2 / 2 / 3 / 5; }
-.app-panel .top:has(.filters > span:empty) #range { grid-column-start: 1; }
-.app-panel .switch > :is(button, select) { min-height: calc(var(--hit) - 4px); }
-.app-panel .dates { grid-column: 1 / -1; grid-template-columns: 1fr 1fr; }
+.app-panel .switch > button { min-height: calc(var(--hit) - 4px); }
+.app-panel .dates { margin-left: -34px; }
+.app-panel .dates { grid-template-columns: 1fr 1fr; }
 .app-panel .pick { padding: 0 28px 0 var(--space-12); background-position: right 9px center; background-size: 14px; }
 .app-panel :is(.pick, .dates input, .search input, .price input) { font-size: 13px; }
 
@@ -471,6 +493,8 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 .app-panel .figures > :is(button, div) { min-height: 0; padding: var(--space-6) 0 var(--space-6) var(--space-8); }
 .app-panel .mark { border-radius: var(--radius-sm); }
 .app-panel .figures b { font-size: 20px; }
+.app-panel .two { --most: 26px; }
+.app-panel .two b { font-size: min(var(--most), var(--fit)); line-height: 32px; }
 .app-panel .figures .long { font-size: 16px; }
 .app-panel .plot { margin: var(--space-8) var(--space-8) 0; }
 .app-panel :is(.head, .row) { grid-template-columns: minmax(0, 1fr) repeat(var(--n, 2), var(--col, 56px)); column-gap: var(--space-6); }
@@ -481,6 +505,8 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 .app-panel .efforts { --n: 3; }
 .app-panel .limits { --cols: 46px 70px; }
 .app-panel .row { min-height: 26px; padding-block: var(--space-4); }
+.app-panel .plain .row { grid-template-columns: minmax(0, auto) minmax(0, 1fr) 11px; min-height: 30px; }
+.app-panel .plain .row::after { width: 11px; height: 11px; }
 .app-panel .tall :is(.head, .row) { grid-template-columns: repeat(var(--n), minmax(0, 1fr)); }
 .app-panel .titles :is(.head, .row) { grid-template-columns: minmax(0, 1fr) max-content; column-gap: var(--space-16); }
 .app-panel [data-key="rare"] { --col: 66px; }

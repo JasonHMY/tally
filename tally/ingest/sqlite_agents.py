@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..config import HOME
 from ..db import (
+    COPY_PREFIX,
     copy_sqlite_safe,
     insert_events,
     make_event,
@@ -85,6 +86,13 @@ def _pick_col(cols, *names, default_sql="0"):
     return default_sql
 
 
+def _take_back(conn, source, void, excluded):
+    """Only what the database still holds can take something back: a session that says it counted nothing, or one that
+    turns out to be a test run. A session that is gone was cleaned up, and what it spent stays counted."""
+    conn.executemany("DELETE FROM events WHERE id=?", (("%s:%s" % (source, sid),) for sid in void + excluded))
+    conn.executemany("DELETE FROM sessions WHERE source=? AND id=?", ((source, sid) for sid in excluded))
+
+
 def _parse_goose_model(raw_cfg):
     if not raw_cfg:
         return "unknown"
@@ -114,8 +122,8 @@ def ingest_goose(conn, db_path=None):
         return {"files": 1, "events": 0, "sessions": 0, "excluded": 0}
 
     try:
-        with tempfile.TemporaryDirectory(prefix="tv_goose_") as td:
-            snap = Path(td) / "goose_sessions.db"
+        with tempfile.TemporaryDirectory(prefix=COPY_PREFIX % os.getpid()) as td:
+            snap = Path(td) / "copy.db"
             copy_sqlite_safe(target, snap, timeout=5)
             src = readonly_sqlite(snap, timeout=5)
             try:
@@ -170,12 +178,14 @@ def ingest_goose(conn, db_path=None):
 
     events = []
     sess_rows = []
+    void, excluded = [], []
     for r in rows:
         sid = str(r["id"] or "").strip()
         if not sid:
             continue
         wd = str(r["s_wd"] or "").strip()
         if is_dsbot_temp_dir(wd):
+            excluded.append(sid)
             continue
         inp = max(0, int(r["s_in"] or 0))
         out = max(0, int(r["s_out"] or 0))
@@ -190,6 +200,7 @@ def ingest_goose(conn, db_path=None):
             except (TypeError, ValueError):
                 pass
         if not (inp or out or cr or cw or cost is not None):
+            void.append(sid)
             continue
         raw_mcfg = r["s_mcfg"]
         model = _parse_goose_model(raw_mcfg) if (isinstance(raw_mcfg, str) and raw_mcfg.lstrip().startswith("{")) else (str(raw_mcfg or "").strip() or "unknown")
@@ -204,8 +215,7 @@ def ingest_goose(conn, db_path=None):
         )
         sess_rows.append(("goose", sid, title, wd))
 
-    conn.execute("DELETE FROM events WHERE source='goose'")
-    conn.execute("DELETE FROM sessions WHERE source='goose'")
+    _take_back(conn, "goose", void, excluded)
     insert_events(conn, events)
     upsert_sessions(conn, sess_rows)
     meta_set_json(conn, "goose_sig_v1", sig)
@@ -231,13 +241,14 @@ def ingest_hermes(conn, db_paths=None):
 
     events = []
     sess_rows = []
-    for idx, target in enumerate(targets):
+    void, excluded = [], []
+    for target in targets:
         prof_prefix = ""
         if target.parent.parent.name == "profiles":
             prof_prefix = target.parent.name + ":"
         try:
-            with tempfile.TemporaryDirectory(prefix="tv_hermes_") as td:
-                snap = Path(td) / ("hermes_%d.db" % idx)
+            with tempfile.TemporaryDirectory(prefix=COPY_PREFIX % os.getpid()) as td:
+                snap = Path(td) / "copy.db"
                 copy_sqlite_safe(target, snap, timeout=5)
                 src = readonly_sqlite(snap, timeout=5)
                 try:
@@ -280,6 +291,7 @@ def ingest_hermes(conn, db_paths=None):
                 continue
             cwd = str(r["s_cwd"] or "").strip()
             if is_dsbot_temp_dir(cwd):
+                excluded.append(prof_prefix + raw_sid)
                 continue
             inp = max(0, int(r["s_in"] or 0))
             out = max(0, int(r["s_out"] or 0)) + max(0, int(r["s_reas"] or 0))
@@ -294,6 +306,7 @@ def ingest_hermes(conn, db_paths=None):
                 except (TypeError, ValueError):
                     pass
             if not (inp or out or cr or cw or cost is not None):
+                void.append(prof_prefix + raw_sid)
                 continue
             sid = prof_prefix + raw_sid
             title = str(r["s_title"] or "").strip()
@@ -307,8 +320,7 @@ def ingest_hermes(conn, db_paths=None):
             )
             sess_rows.append(("hermes", sid, title, cwd))
 
-    conn.execute("DELETE FROM events WHERE source='hermes'")
-    conn.execute("DELETE FROM sessions WHERE source='hermes'")
+    _take_back(conn, "hermes", void, excluded)
     insert_events(conn, events)
     upsert_sessions(conn, sess_rows)
     meta_set_json(conn, "hermes_sig_v1", combined_sig)

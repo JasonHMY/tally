@@ -2,7 +2,7 @@
 
 Tally collects nothing. There is no account, no analytics, no advertising and no server of ours.
 
-**What it reads.** The logs that your coding tools (Claude Code, Codex and others) keep in your home folder. It never changes them. It does not open sign-in files. Of one tool, Kimi, it also opens the settings (`config.toml`, `kimi.json`), and takes only the name of the model and the project folders from them.
+**What it reads.** The logs that your coding tools (Claude Code, Codex and others) keep in your home folder. It never changes them. If a script keeps a ledger of its headless runs (`~/.agents/ledger/dispatch-*.jsonl`), Tally reads it too and takes only the time, the tool, the model, the tokens and the cost. A database that its tool is not using at that moment is read from a copy in the temporary folder, which is deleted right after. It does not open sign-in files. Of one tool, Kimi, it also opens the settings (`config.toml`, `kimi.json`), and takes only the name of the model and the project folders from them. Of Mux it also opens `config.json`, and takes only the project folders and the names of its workspaces. Some tools keep their usage in a database that also holds other things (Cherry Studio: your keys as well; Open WebUI: the chats of everybody who uses that server); of these Tally reads only the columns with the usage, the names and the project folders.
 
 How full your plans are is not asked for over the network either. It comes from what the tools have noted themselves: the logs of Codex, one entry (`cachedUsageUtilization`) in the settings of Claude Code (`~/.claude.json`), and, if you use them, the usage cache of T3 Code (`~/.t3/caches`) and the history of CodexBar. Only the percentages, the times and the names of the plan and of a model with a limit of its own are taken, never the account.
 
@@ -14,4 +14,4 @@ How full your plans are is not asked for over the network either. It comes from 
 
 Questions: [open an issue](https://github.com/JasonHMY/tally/issues).
 
-Last changed: 28 December 2026
+Last changed: 29 December 2026

@@ -14,11 +14,13 @@ const [W, H, FPS] = [540, 720, 60];
 const WORDS = {
   en: {
     ask: ["Coding agents", "on three machines.", "How much today?"], sum: "Three machines, one count",
+    every: "All machines", open: "Open Tally", settings: "Settings…",
     all: "Every machine on one page", one: "Or just one of them", time: "Any stretch of time",
     end: "Free and open source", more: "Mac menu bar, browser and phone, in ten languages",
   },
   zh: {
     ask: ["三台电脑都在跑 AI，", "今天一共用了多少？"], sum: "三台电脑，一个总数",
+    every: "全部机器", open: "打开 Tally", settings: "设置…",
     all: "所有电脑，一页看完", one: "也能只看一台", time: "哪段时间都行",
     end: "免费开源", more: "Mac 菜单栏、浏览器、手机，十种语言",
   },
@@ -28,15 +30,17 @@ const WORDS = {
 const T = {
   strokes: [2.75, 2.87, 3.2, 3.32, 3.7], // two from the first machine, two from the second, the last one closes the five
   home: 5.5, // mark and sum go into the menu bar
-  open: 6.35, server: 8.7, back: 10.5, week: 11.6, close: 13.5,
+  open: 6.35, machines: 8, server: 8.7, back: 10.5, times: 11.35, week: 11.95, close: 13.5,
   icon: 13.9, again: 17.5, length: 18.75,
 };
 const HOME = [400, 640];
 const PLAN = [ // what the hand goes to and presses
   { press: T.open, to: "item", way: 0.8 },
-  { press: T.server, to: "[data-key=machines] [data-val=server]", way: 0.75 },
-  { press: T.back, to: "[data-key=machines] [data-val=server]", way: 0.3 },
-  { press: T.week, to: '[data-act=range][data-val="7d"]', way: 0.75 },
+  { press: T.machines, to: "[data-act=settings]", way: 0.75 },
+  { press: T.server, to: "#menu [data-val=server]", way: 0.45 },
+  { press: T.back, to: ".chip", way: 0.75 },
+  { press: T.times, to: "[data-change=range]", way: 0.4 },
+  { press: T.week, to: "#menu [data-val='7d']", way: 0.4 },
   { press: T.close, to: "item", way: 0.75 },
 ];
 
@@ -55,6 +59,9 @@ const STAGE = `
   #panel { overflow: hidden; background: #f5f3fb; }
   #shadow { box-shadow: 0 0 0 .5px rgb(52 32 130 / .16), 0 3px 6px -1px rgb(52 32 130 / .08), 0 12px 24px -4px rgb(52 32 130 / .14), 0 32px 56px -10px rgb(52 32 130 / .3); }
   iframe { border: 0; width: 440px; height: 640px; display: block; }
+  #menu { position: absolute; top: 75px; padding: 5px; border-radius: 12px; background: rgb(250 247 253 / .97); box-shadow: 0 0 0 .5px rgb(28 22 51 / .18), 0 10px 28px -4px rgb(28 22 51 / .3); font: 400 13px/24px system-ui, "PingFang SC"; white-space: nowrap; }
+  #menu div { padding: 0 16px 0 26px; border-radius: 7px; } #menu .on { background: #6a48f0; color: #fff; } #menu hr { margin: 5px 10px; border: 0; border-top: 1px solid rgb(28 22 51 / .12); }
+  #menu .set::before { content: "✓"; position: absolute; left: 14px; font-weight: 600; }
   #veil { position: absolute; inset: auto 0 0; height: 168px; background: linear-gradient(rgb(220 213 248 / 0), #dcd5f8 50%); }
   .line { position: absolute; left: 0; right: 0; text-align: center; white-space: nowrap; font-weight: 700; letter-spacing: -.02em; }
   .line span { display: inline-block; white-space: pre; }
@@ -75,6 +82,28 @@ const STAGE = `
   .machine .share { position: absolute; left: 34px; right: 34px; top: 66px; height: 5px; display: flex; gap: 1.5px; } .machine .share i { border-radius: 2px; }
   .machine em { position: absolute; left: 0; right: 0; top: 131px; font: 500 16px/22px system-ui, "PingFang SC"; color: #5b5478; }`;
 
+/* The page as the panel of the Mac app shows it, see mac/Views.swift and app/Board.swift. */
+const PANEL = `
+  .app-panel { --side: 20px; }
+  .app-panel .top { gap: 0; min-height: 40px; padding: 8px 20px 4px 58px; }
+  .app-panel .filters { flex: 1; flex-wrap: nowrap; justify-content: flex-start; gap: 12px; grid-column: 1 / -1; }
+  .app-panel .filters > span { display: contents; }
+  .app-panel .filters .pick { order: 1; padding: 0 17px 0 3px; background-color: transparent; background-position: right 0 center; font: 500 13px var(--font-family-rounded); color: var(--color-text); }
+  .app-panel .filters .chip { order: 2; padding: 0; background: none; font: 400 13px var(--font-family-sans); } .app-panel .filters .chip svg { width: 13px; height: 13px; }
+  .app-panel .filters .gear { order: 3; margin-left: auto; min-width: 0; width: 20px; padding: 0; color: var(--color-text); } .app-panel [data-act="app"] { display: none; }
+  .app-panel main { padding-top: 4px; } .app-panel .view { gap: 10px; }
+  .app-panel .card { padding: 0 9px; background: rgb(28 22 51 / .045); border-radius: 12px; }
+  .app-panel .top-card { padding: 14px 13px 12px; }
+  .app-panel .two { gap: 20px; } .app-panel .two > button { flex: none; padding: 0; } .app-panel .two span { display: none; }
+  .app-panel .two :is(b, .long) { font: 600 27px/32px var(--font-family-rounded); letter-spacing: 0; } .app-panel .two small { font: 500 15px var(--font-family-rounded); }
+  .app-panel .plot { margin: 6px 0 0; } .app-panel .plot text:not(:first-of-type, :last-of-type) { display: none; }
+  .app-panel .plain .row { min-height: 37px; padding-block: 0; } .app-panel .plain li + li { border-top: 1px solid rgb(28 22 51 / .08); }
+  .app-panel .plain .name { gap: 14px; } .app-panel .plain .dot { border-radius: 50%; }
+  .app-panel .plain .num { font-family: var(--font-family-rounded); } .app-panel .plain [data-act="fold"] .num b { font-weight: 600; }
+  .app-panel .plain .row:not([data-val="others"])::after { transform: rotate(-90deg); }
+  .app-panel [data-val="others"] .dot { visibility: hidden; } .app-panel [data-val="others"] .name { color: var(--color-text-2); }
+  .app-panel .gear svg { width: 20px; height: 20px; }`;
+
 /* 150 by 120. The screen is the same in all of them, so that the numbers stand in one row. */
 const SHAPES = {
   laptop: '<rect class="face" x="14" y="8" width="122" height="84" rx="11"/><path class="face" d="M3 101.5h144c0 6-4 9.5-10 9.5H13c-6 0-10-3.5-10-9.5z"/>',
@@ -83,13 +112,12 @@ const SHAPES = {
 };
 
 /* Runs in the page. */
-function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
+function build({ STAGE, PANEL, SHAPES, WORDS, T, W, lang }) {
   document.head.innerHTML = `<style>${STAGE}</style>`;
-  localStorage.setItem("tally.shown.v1", JSON.stringify({ parts: ["chart", "machines", "models", "tools"], partsOn: ["chart", "models", "machines"] }));
   const split = (text) => (lang === "zh" ? [...text] : text.split(/(?<= )/)).map((x) => `<span>${x}</span>`).join("");
   document.body.innerHTML = `<div id="ground"></div>
     <div id="world"><div id="bar"><div id="item"><svg id="slot" viewBox="0 0 24 24"></svg><span id="sum"></span></div><div id="clock"></div></div>
-      <div id="shadow"></div><div id="panel"><iframe src="/#range=today"></iframe></div></div>
+      <div id="shadow"></div><div id="panel"><iframe src="/#range=today"></iframe></div><div id="menu"></div></div>
     <div id="veil"></div>
     ${["all", "one", "time"].map((x) => `<div class="line caption" id="${x}">${split(WORDS[x])}</div>`).join("")}
     <div id="machines" class="layer"></div>
@@ -138,6 +166,32 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
   const [card, strokes, near] = [spring(), spring(), spring()];
   near.value = near.target = 1;
 
+  /* ---------- the two menus of the panel, which are the system's: this one only looks like them */
+  const names = []; // of the machines
+  let menu = { shut: -9 };
+  const openMenu = (kind) => {
+    const range = inside().querySelector("[data-change=range]");
+    const rows = kind === "range" ? [...range.options].map((o) => [o.value, o.text, o.selected])
+      : [["", WORDS.every, true], ...names, null, ["open", WORDS.open], ["settings", WORDS.settings]];
+    $("menu").innerHTML = rows.map((row) => (row ? `<div data-val="${row[0]}" class="${row[2] ? "set" : ""}">${row[1]}</div>` : "<hr>")).join("");
+    Object.assign($("menu").style, kind === "range" ? { left: "96px", right: "" } : { left: "", right: "54px" });
+    menu = { kind, shut: Infinity };
+  };
+  const pick = (val) => {
+    menu.shut = now;
+    if (menu.kind === "range") {
+      const range = inside().querySelector("[data-change=range]");
+      range.value = val;
+      range.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    const button = inside().createElement("button");
+    Object.assign(button.dataset, { act: "device", val });
+    inside().body.append(button);
+    button.click();
+    button.remove();
+  };
+
   /* ---------- the five strokes: middle, angle, length and width, wherever they are */
   const POSTS = [[4.5, 12.5, 9.8, 2.2], [8.1, 12.45, 13.1, 2.6], [12.15, 12.35, 16.5, 3.1], [16.9, 12, 20, 3.8]]; // as in small.svg
   const inMark = (x, y, size) => {
@@ -167,6 +221,7 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
   window.film = {
     ready: async () => {
       await loaded;
+      inside().head.insertAdjacentHTML("beforeend", `<style>${PANEL}</style>`);
       const ask = async (more = "") => (await fetch("/api/overview?range=today" + more)).json();
       const all = await ask();
       money = (n) => n.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
@@ -176,13 +231,16 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
         const it = all.by_device.find((d) => d.id === id);
         costs.push(it.cost);
         const shares = ["anthropic", "openai", "google"].map((p) => [p, models.filter((m) => m.provider === p).reduce((n, m) => n + m.cost, 0)]).filter(([, n]) => n);
-        const colour = { anthropic: "#ff8d28", openai: "#00c8b3", google: "#6155f5" };
-        $("machines").insertAdjacentHTML("beforeend", `<div class="machine" style="left:${x}px"><svg viewBox="0 0 150 120">${SHAPES[id]}</svg><b></b><div class="share">${shares.map(([p, n]) => `<i style="flex:${n};background:${colour[p]}"></i>`).join("")}</div><em>${lang === "zh" ? it.label : it.label_en}</em></div>`);
+        const colour = (p) => getComputedStyle(inside().documentElement).getPropertyValue("--company-" + p);
+        const name = lang === "zh" ? it.label : it.label_en;
+        names.push([id, name]);
+        $("machines").insertAdjacentHTML("beforeend", `<div class="machine" style="left:${x}px"><svg viewBox="0 0 150 120">${SHAPES[id]}</svg><b></b><div class="share">${shares.map(([p, n]) => `<i style="flex:${n};background:${colour(p)}"></i>`).join("")}</div><em>${name}</em></div>`);
       }
       $("icon").innerHTML = await (await fetch("/icon.svg")).text();
-      while (!inside().querySelector(".figures b")) await new Promise((ok) => setTimeout(ok, 50));
+      const cost = () => inside().querySelector(".figures [data-val=cost] b");
+      while (!cost()) await new Promise((ok) => setTimeout(ok, 50));
       await document.fonts.ready;
-      $("sum").textContent = inside().querySelector(".figures b").textContent;
+      $("sum").textContent = cost().textContent;
       if ($("sum").textContent !== money(costs.reduce((a, b) => a + b))) throw new Error("the machines do not add up to " + $("sum").textContent);
       $("clock").textContent = window.clock;
       await settle();
@@ -193,12 +251,16 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
       const on = (x, y) => [W / 2 + (x - W / 2) * zoom, y * zoom];
       if (what === "item") return on(W / 2 - 14, 21);
       if (Array.isArray(what)) return what;
+      if (what.startsWith("#")) { const el = document.querySelector(what), box = el.offsetParent; return on(box.offsetLeft + Math.min(el.offsetWidth * 0.6, 80), box.offsetTop + el.offsetTop + 13); }
       const { left, top, width, height } = inside().querySelector(what).getBoundingClientRect();
       return on(50 + left + Math.min(width / 2, 120), 39 + top + height * 0.6);
     },
     press: async (what) => {
       if (what === "item") { card.target = strokes.target = 1 - card.target; near.target = 1 - card.target; return; }
-      inside().querySelector(what).click();
+      if (what === "[data-act=settings]") return openMenu("machine");
+      if (what === "[data-change=range]") return openMenu("range");
+      if (what.startsWith("#")) pick(document.querySelector(what).dataset.val);
+      else inside().querySelector(what).click();
       await settle();
     },
     draw: (time, step, [x, y], pressed, seen) => {
@@ -238,6 +300,10 @@ function build({ STAGE, SHAPES, WORDS, T, W, lang }) {
         $(id).style.opacity = Math.min(1, card.value * 2.5);
         $(id).style.visibility = card.value < 0.001 || off === 1 || !bar ? "hidden" : "";
       }
+      $("menu").style.opacity = menu.shut === Infinity ? 1 : 1 - leave(menu.shut + 0.06, 0.16);
+      $("menu").style.visibility = now > menu.shut + 0.22 ? "hidden" : "";
+      const under = y / zoom - $("menu").offsetTop, beside = (x - W / 2) / zoom + W / 2 - $("menu").offsetLeft;
+      if (menu.shut === Infinity) for (const el of $("menu").querySelectorAll("div")) el.classList.toggle("on", beside > 0 && beside < $("menu").offsetWidth && under >= el.offsetTop && under < el.offsetTop + el.offsetHeight);
       $("veil").style.opacity = Math.min(1, Math.max(0, card.value * 1.6 - 0.6));
       words("all", T.open + 0.35, T.server - 0.06);
       words("one", T.server + 0.2, T.back - 0.06);
@@ -298,7 +364,7 @@ const chrome = await startChrome();
 const page = await chrome.open(PAGE + "manifest.webmanifest", { w: W, h: H, scale: 2, lang, panel: true, still: false });
 await page.until("body");
 const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: process.env.CLOCK || "America/Los_Angeles" }).format(new Date());
-await page.run(`window.clock = ${JSON.stringify(clock)}; (${build})(${JSON.stringify({ STAGE, SHAPES, WORDS, T, W, lang })}); film.ready()`);
+await page.run(`window.clock = ${JSON.stringify(clock)}; (${build})(${JSON.stringify({ STAGE, PANEL, SHAPES, WORDS, T, W, lang })}); film.ready()`);
 
 const film = stills ? null : spawn("ffmpeg", ["-y", "-loglevel", "error", "-f", "image2pipe", "-framerate", String(FPS), "-c:v", "mjpeg", "-i", "-",
   "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int+full_chroma_inp,format=yuv420p,gradfun=1.2:24,setparams=color_primaries=bt709:color_trc=bt709", "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-colorspace", "bt709", "-movflags", "+faststart", out], { stdio: ["pipe", "inherit", "inherit"] });

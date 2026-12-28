@@ -21,7 +21,11 @@ from .ingest import plans
 BATCH = 5000
 PACKED = 4 * 1024**2
 UNPACKED = 32 * 1024**2
-SESSION_COLUMNS = "source, id, title, project"
+AGAIN_SECONDS = 180
+DAY_MS = 86_400_000  # the hub takes calls up to a day ahead
+TIME = 1 + db.EVENT_COLUMNS.split(", ").index("time")  # after the rowid
+SESSION_COLUMNS = db.SENT_SESSION
+DUE = {"events": "dirty=1", "sessions": "dirty IN (1,4,5)"}  # see db.TAKEN_BACK
 HEADERS = {"Content-Type": "application/json", "Content-Encoding": "gzip", "X-Tally-Push": "1"}
 
 
@@ -65,12 +69,43 @@ def _pack(device, events, sessions, **more):
     return None
 
 
-def _post(opener, url, data, events, sessions, stats):
-    request = Request(url, data=data, headers=HEADERS)
+def _said(exc):
+    """What the hub says with a refusal."""
+    try:
+        said = json.loads(exc.read(4097))
+    except (OSError, http.client.HTTPException, ValueError):
+        said = None
+    exc.close()
+    return said if isinstance(said, dict) else {}
+
+
+def _heard(conn, number, ack):
+    """After a request that was taken. The hub names the copies it keeps of every machine's calls. When that name is a new
+    one, or the hub has forgotten requests it took (a backup was put back), it is sent everything once more."""
+    copies, after = ack.get("copies"), ack.get("after")
+    with conn:
+        if isinstance(copies, str) and type(after) is int:
+            if copies != (db.meta_json(conn, "again") or [None])[0] or after < int(db.meta_get(conn, "sent", 0)):
+                sent = conn.execute("SELECT 1 FROM events WHERE dirty=0 LIMIT 1").fetchone()  # nothing yet on a new machine
+                db.meta_set_json(conn, "again", [copies, 0 if sent else None])
+                conn.execute("UPDATE events SET dirty=1 WHERE dirty=2")  # refused by an older hub, maybe for its time alone
+                conn.execute("UPDATE sessions SET dirty=1 WHERE dirty=0")
+        db.meta_set(conn, "sent", number)
+        early = db.meta_get(conn, "early")
+        if early and type(ack.get("now")) is int and int(early) <= ack["now"] + DAY_MS:
+            conn.execute("UPDATE events SET dirty=1 WHERE dirty=3")
+            db.meta_set(conn, "early", "")
+
+
+def _post(conn, opener, url, data, events, sessions, stats):
+    """The status, and what the hub says if it refuses. Each request has the number after the last that was taken, so
+    that one which arrives late does not undo what came after it. A retry keeps its number."""
+    number = int(db.meta_get(conn, "sent", 0)) + 1
     for attempt in range(3):
         if attempt:
             time.sleep(attempt)
         stats.sent += len(data)
+        request = Request(url, data=data, headers={**HEADERS, "X-Tally-Sent": str(number)})
         try:
             with opener.open(request, timeout=30) as response:
                 if response.status != 200:
@@ -85,29 +120,33 @@ def _post(opener, url, data, events, sessions, stats):
                         or type(ack.get("events")) is not int or ack["events"] != events
                         or type(ack.get("sessions")) is not int or ack["sessions"] != sessions):
                     raise TransferError("bad-ack")
-                return 200
+                _heard(conn, number, ack)
+                return 200, ack
         except HTTPError as exc:
-            exc.close()
-            if 400 <= exc.code < 500:
-                return exc.code
-            if not 500 <= exc.code < 600 or attempt == 2:
+            said = _said(exc)
+            if exc.code == 409 and type(said.get("after")) is int and said["after"] >= number:
+                number = said["after"] + 1  # this machine was put back, or an answer was lost. What is sent is of now
+            elif 400 <= exc.code < 500:
+                return exc.code, said
+            elif not 500 <= exc.code < 600 or attempt == 2:
                 raise TransferError("HTTP-%d" % exc.code)
         except (OSError, http.client.HTTPException):
             if attempt == 2:
                 raise TransferError("network")
         except ValueError:
             raise TransferError("bad-ack")
+    return 409, {}
 
 
 def _pending(conn, table, columns, after):
-    sql = "SELECT rowid, %s FROM %s WHERE dirty=1 AND rowid>? ORDER BY rowid LIMIT ?" % (columns, table)
+    sql = "SELECT rowid, %s FROM %s WHERE %s AND rowid>? ORDER BY rowid LIMIT ?" % (columns, table, DUE[table])
     return [tuple(r) for r in conn.execute(sql, (after, BATCH))]
 
 
 def _mark(conn, table, columns, rows, dirty):
     if rows:
         args = ",".join("?" * (len(rows[0]) - 1))
-        sql = "UPDATE %s SET dirty=%d WHERE dirty=1 AND rowid=? AND (%s) IS (%s)" % (table, dirty, columns, args)
+        sql = "UPDATE %s SET dirty=%d WHERE %s AND rowid=? AND (%s) IS (%s)" % (table, dirty, DUE[table], columns, args)
         conn.executemany(sql, rows)
 
 
@@ -119,7 +158,13 @@ def push(conn, url, device, stats):
             data = _pack(device, events, sessions)
         except (TypeError, ValueError):
             data = None
-        status = _post(opener, url, data, len(events), len(sessions), stats) if data else None
+        status, said = _post(conn, opener, url, data, len(events), len(sessions), stats) if data else (None, {})
+        now = said.get("now")
+        if len(events) == 1 and not sessions and status == 400 and type(now) is int and events[0][TIME] > now + DAY_MS:
+            with conn:  # nothing is wrong but this machine's clock: see _heard
+                conn.execute("UPDATE events SET dirty=3 WHERE rowid=?", (events[0][0],))
+                db.meta_set(conn, "early", min(events[0][TIME], int(db.meta_get(conn, "early") or events[0][TIME])))
+            return
         if status not in (200, None):
             stats.refused = status
             if status not in (400, 413, 422) or not (events or sessions):
@@ -158,11 +203,21 @@ def push(conn, url, device, stats):
     found, unread = plans.look(conn)
     # None any more is worth saying as well, once, and only if every file could be read.
     if found or (not unread and db.meta_get(conn, "limits_sent") == "1"):
-        status = _post(opener, url, _pack(device, [], [], limits=found[:40]), 0, 0, stats)
+        status, _ = _post(conn, opener, url, _pack(device, [], [], limits=found[:40]), 0, 0, stats)
         if status != 200:
             raise TransferError("limits-HTTP-%d" % status)
         with conn:
             db.meta_set(conn, "limits_sent", int(bool(found)))
+    # Last what the hub has had already, when it asks for it: for a while in each run, from where the last one stopped.
+    until = time.monotonic() + AGAIN_SECONDS
+    while (again := db.meta_json(conn, "again")) and again[1] is not None and time.monotonic() < until:
+        rows = [tuple(r) for r in conn.execute(
+            "SELECT rowid, %s FROM events WHERE rowid>? AND dirty<2 ORDER BY rowid LIMIT ?" % db.EVENT_COLUMNS, (again[1], BATCH))]
+        if rows:
+            send(rows, [])
+        if db.meta_json(conn, "again") == again:  # it may have asked anew
+            with conn:
+                db.meta_set_json(conn, "again", [again[0], rows[-1][0] if rows else None])
 
 
 @contextmanager

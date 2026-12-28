@@ -36,9 +36,9 @@ const overviews = [
 await Promise.all(overviews.concat([["en", ""], ["zh", "-zh"]].map(async ([lang, end]) => {
   const wide = { w: 1200, h: 675, scale: 8 / 3, lang };
   await picture(`share-overview${end}`, { ...wide, hash: "#range=7d", then: onStage(`
-    #stage .top-card { left: 56px; top: 52px; width: 760px; zoom: 1.5; }
-    #stage .behind { left: 84px; top: 520px; width: 1140px; }`, `
-    take("[data-key=models]", "behind"); take(".top-card");`) });
+    #stage .top-card { left: 56px; top: 44px; width: 688px; zoom: 1.5; }
+    #stage .behind { left: 84px; top: 505px; width: 1032px; }`, `
+    take("#view .card:not(.top-card)", "behind"); take(".top-card");`) });
   await picture(`share-models${end}`, { ...wide, hash: "#view=names&range=30d", until: "[data-key=rare]", then: onStage(`
     #stage .used { left: 70px; top: 46px; width: 1000px; opacity: .62; }
     #stage .rare { left: 60px; top: 110px; width: 590px; zoom: 1.75; }`, `

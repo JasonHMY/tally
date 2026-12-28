@@ -29,9 +29,13 @@ extension EnvironmentValues {
 #if os(macOS)
 let arrowWidth = 17.0 // of a row that leads somewhere, with the room before it
 let canGrow = false // the type, by the settings of the system
+let iconSize = 18.0
+let edge = 2.0 // from the figures to where the names of the other rows begin
 #else
 let arrowWidth = 21.0
 let canGrow = true
+let iconSize = 24.0
+let edge = 8.0
 #endif
 
 extension Color {
@@ -100,6 +104,35 @@ extension View {
     }
 }
 
+#if os(iOS)
+/// What has gone under the bar cannot be read through it. At rest there is no line across the colours.
+struct Edge: ViewModifier {
+    @State private var isOver = false
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content.scrollEdgeEffectStyle(isOver ? .hard : .soft, for: .top)
+                .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top > 8 } action: { isOver = $1 }
+        } else { content }
+    }
+}
+#endif
+
+/// A row that opens in place, with its arrow where the others have theirs. By itself a Mac would put it before the name, and a phone would draw it black.
+struct Fold: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button { withAnimation(Motion.standard) { configuration.isExpanded.toggle() } } label: {
+            HStack(spacing: 10) {
+                configuration.label.frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.down").imageScale(.small).fontWeight(.semibold).foregroundStyle(.tertiary).rotationEffect(.degrees(configuration.isExpanded ? 180 : 0)).frame(width: arrowWidth - 10)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(.isToggle)
+        if configuration.isExpanded { configuration.content }
+    }
+}
+
 #if os(macOS)
 private struct Back: ViewModifier {
     @Environment(\.isInPanel) private var isInPanel
@@ -120,7 +153,7 @@ private struct Finder: ViewModifier {
 
     func body(content: Content) -> some View {
         if isInPanel {
-            content.safeAreaInset(edge: .top, spacing: 0) { SearchField(text: $text).padding(.horizontal, 20).padding(.vertical, 6) }
+            VStack(spacing: 0) { SearchField(text: $text).padding(.horizontal, 20).padding(.vertical, 6); content } // not over the rows, which would be read through it
         } else { content.searchable(text: $text, prompt: say("search.sessions")) }
     }
 }

@@ -1,0 +1,3 @@
+{"sessionId":"00000001-0000-4000-8000-000000000001","projectHash":"project","startTime":"2026-12-01T00:00:00.000Z","lastUpdated":"2026-12-01T00:00:03.000Z"}
+{"type":"gemini","id":"00000002-0000-4000-8000-000000000001","timestamp":"2026-12-01T00:00:01.000Z","model":"gemini-2.5-pro","content":"Example","tokens":{"input":10,"cached":0,"output":2,"thoughts":0,"tool":0,"total":12}}
+{"type":"gemini","id":"00000002-0000-4000-8000-000000000001","timestamp":"2026-12-01T00:00:01.000Z","model":"gemini-2.5-pro","content":"Example","tokens":{"input":10,"cached":0,"output":2,"thoughts":0,"tool":0,"total":12},"toolCalls":[{"id":"call1","name":"example","args":{},"status":"success"}]}

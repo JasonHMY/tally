@@ -112,6 +112,36 @@
       "monthly": null
     },
     {
+      "id": "iflow",
+      "label": "iFlow CLI",
+      "vendor": "iFlow",
+      "plan": "iFlow CLI",
+      "sources": [
+        "iflow"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "micode",
+      "label": "MiCode",
+      "vendor": "Xiaomi",
+      "plan": "MiCode",
+      "sources": [
+        "micode"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "step-code",
+      "label": "Step Code",
+      "vendor": "StepFun",
+      "plan": "Step Code",
+      "sources": [
+        "step_code"
+      ],
+      "monthly": null
+    },
+    {
       "id": "cline",
       "label": "Cline",
       "vendor": "Cline",
@@ -138,6 +168,26 @@
       "plan": "BYOK / API",
       "sources": [
         "kilo_code"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "zoo-code",
+      "label": "Zoo Code",
+      "vendor": "Zoo Code",
+      "plan": "BYOK / API",
+      "sources": [
+        "zoo_code"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "kilo-cli",
+      "label": "Kilo CLI",
+      "vendor": "Kilo Code",
+      "plan": "BYOK / API",
+      "sources": [
+        "kilo_cli"
       ],
       "monthly": null
     },
@@ -197,7 +247,68 @@
       "vendor": "GitHub",
       "plan": "GitHub Copilot",
       "sources": [
-        "copilot"
+        "copilot",
+        "copilot_vscode"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "zed",
+      "label": "Zed",
+      "vendor": "Zed",
+      "plan": "Zed",
+      "sources": [
+        "zed"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "junie",
+      "label": "Junie",
+      "vendor": "JetBrains",
+      "plan": "JetBrains AI",
+      "sources": [
+        "junie"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "auggie",
+      "label": "Auggie",
+      "vendor": "Augment",
+      "plan": "Augment",
+      "sources": [
+        "auggie"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "commandcode",
+      "label": "Command Code",
+      "vendor": "Command Code",
+      "plan": "Command Code",
+      "sources": [
+        "commandcode"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "mux",
+      "label": "Mux",
+      "vendor": "Coder",
+      "plan": "API",
+      "sources": [
+        "mux"
+      ],
+      "monthly": null
+    },
+    {
+      "id": "openwebui",
+      "label": "Open WebUI",
+      "vendor": "Open WebUI",
+      "plan": "API",
+      "sources": [
+        "openwebui"
       ],
       "monthly": null
     },

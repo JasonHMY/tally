@@ -44,8 +44,10 @@ _TITLES = (
     "Polish empty state copy",
 )
 
-# With TALLY_DEMO_EDGE=1: what a page breaks on. A model without a price, names without end, a machine that never reported.
+# With TALLY_DEMO_EDGE=1: what a page breaks on. A model without a price, names without end, a machine that never reported,
+# calls that name no model, and sums so large that they hardly fit.
 _EDGE_PROFILE = ("opencode", "OpenCode", "unknown", "experimental-router-preview-with-a-very-long-name-20261224-instruct", "x", None, 0.88, False, None, 60.0, None, 9, 1.00)
+_EDGE_NAMELESS = ("iflow", "iFlow CLI", "unknown", "unknown", "unknown", None, 0.88, False, None, 60.0, None, 9, 1.00)
 _EDGE_PROJECT = "/workspace/clients/2026/an-extremely-long-project-directory-name-that-nobody-shortened-in-time"
 _EDGE_TITLE = "把三台机器的用量合成一页并且核对每一条 https://example.com/a/very/long/path?with=query"
 
@@ -56,6 +58,7 @@ _DAY_RHYTHM = (0.64, 1.12, 0.78, 0.46, 1.22, 1.44, 1.56)
 def populate_demo_db(db_path, days=14, seed=42, now_ms=None):
     """Initialize `db_path` and insert deterministic synthetic usage events."""
     edge = os.environ.get("TALLY_DEMO_EDGE") == "1"
+    size = 50 if edge else 1
     rng = random.Random(seed)
     end_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     day_ms = 86_400_000
@@ -87,7 +90,7 @@ def populate_demo_db(db_path, days=14, seed=42, now_ms=None):
             comp_profiles, weights=comp_weights, k=max(1, total_sessions - primary_sessions)
         )
         if edge:
-            session_plan += [_EDGE_PROFILE] * 12
+            session_plan += [_EDGE_PROFILE] * 12 + [_EDGE_NAMELESS] * 4
         rng.shuffle(session_plan)
 
         for s_idx, profile in enumerate(session_plan):
@@ -155,11 +158,11 @@ def populate_demo_db(db_path, days=14, seed=42, now_ms=None):
                         model,
                         kind,
                         cur_ms,
-                        fresh_in,
-                        cache_read,
-                        cache_write,
+                        fresh_in * size,
+                        cache_read * size,
+                        cache_write * size,
                         out_tok,
-                        cache_write_1h=cw_1h,
+                        cache_write_1h=cw_1h * size,
                         reported_cost=reported,
                         raw_model=raw_model,
                         fingerprint=fp,

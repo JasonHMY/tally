@@ -18,7 +18,7 @@ struct NamesPage: View {
     }
 
     var body: some View {
-        Screen(query: desk.names(scope), title: Tab.names.name) { (data: Names) in
+        Screen(query: desk.names(scope), title: Page.names.name) { (data: Names) in
             let word = { (tag: String) in tag.isEmpty ? "" : say("names." + tag) }
             let rare = data.seen.filter { !Self.tag(data, $0).isEmpty && (scope.model.isEmpty || $0.model == scope.model) }
             if data.names.isEmpty { Empty() }
@@ -58,7 +58,7 @@ struct NamePage: View {
                 let tag = NamesPage.tag(data, seen)
                 Section {
                     Fact("names.public", words: seen.label)
-                    Fact("names.company", words: seen.company)
+                    Fact("names.company", words: seen.company == ModelName.none ? say("company.other") : seen.company)
                     Fact("names.asked", words: listed(seen.asked))
                     Fact("names.first", numbers.day(seen.first))
                     Fact("names.last", numbers.day(seen.last))
@@ -118,7 +118,10 @@ private struct ListHead<Name: View>: View {
             if isWide, !type.isAccessibilitySize {
                 Table(columns: words.count) { HStack { name } } cell: { Text(words[$0]).font(.footnote).foregroundStyle(Color.secondary).lineLimit(1).minimumScaleFactor(0.8) }
                     .padding(.trailing, arrowWidth)
-            } else { HStack { name } }
+            } else {
+                let row = type.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+                row { name }
+            }
         }
         .textCase(nil)
     }
@@ -172,7 +175,7 @@ struct SessionsPage: View {
     }
 
     var body: some View {
-        Screen(query: desk.overview(lists: true), title: Tab.sessions.name) { (data: Overview) in
+        Screen(query: desk.overview(lists: true), title: Page.sessions.name) { (data: Overview) in
             Section {
                 if isProjects { ProjectRows(rows: data.by_project, all: data.totals.tokens, sort: sort, search: search) } else { SessionRows(rows: data.by_session, sort: sort, search: search) }
             } header: {
@@ -219,7 +222,7 @@ struct SessionRows: View {
     @State private var limit = 50
 
     var body: some View {
-        let found = rows.filter { finds(search, [$0.label, $0.project, $0.agent] + $0.models) }
+        let found = rows.filter { finds(search, [$0.label, $0.project, $0.agent] + $0.models.map(\.wrappedValue)) }
             .sorted { sort == "cost" ? $0.sum.cost > $1.sum.cost : sort == "last" ? ($0.last ?? 0) > ($1.last ?? 0) : $0.sum.tokens > $1.sum.tokens }
         if found.isEmpty { Empty(searching: !search.isEmpty) }
         ForEach(found.prefix(limit), id: \.key) { x in
@@ -260,7 +263,7 @@ struct ProjectPage: View {
 
     var body: some View {
         Screen(query: desk.overview(Scope(project: id), lists: true), title: name) { (data: Overview) in
-            let figures = desk.shown.figures.filter(\.on).compactMap { Figure(rawValue: $0.id) }
+            let figures = desk.shown.details.figures
             if data.totals.isEmpty { Empty() } else {
                 FiguresView(data: data, figures: figures, legend: true)
                 Section { SessionRows(rows: data.by_session) } header: { if isWide { ListHead(words: SessionsPage.words("tokens")) { } } } footer: { Capped(data: data) }
@@ -282,13 +285,13 @@ struct SessionPage: View {
         let found = [own, lists].lazy.compactMap { $0?.by_session.first { $0.id == id && $0.source == source } }.first
         Screen(query: desk.overview(scope, lists: true), title: [found?.label, found?.agent].compactMap(\.self).first { !$0.isEmpty } ?? say("d.session")) { (data: Overview) in
             if let x = found {
-                FiguresView(data: data, figures: desk.shown.figures.filter(\.on).compactMap { Figure(rawValue: $0.id) }, own: x.id.isEmpty ? x.sum : nil, chart: !x.id.isEmpty, legend: !x.id.isEmpty)
+                FiguresView(data: data, figures: desk.shown.details.figures, own: x.id.isEmpty ? x.sum : nil, chart: !x.id.isEmpty, legend: !x.id.isEmpty)
                 if !x.id.isEmpty { Section { NavigationLink(say("act.calls"), value: Place.calls(scope)).font(.subheadline) } }
                 Section {
                     Fact("d.time", x.id.isEmpty ? nil : numbers.clock(x.first))
                     Fact("d.span", (x.duration_ms ?? 0) > 60_000 ? numbers.length(x.duration_ms)?.whole : nil)
                     Fact("d.calls", numbers.whole(x.sum.calls))
-                    Fact("d.model", words: listed(x.models))
+                    Fact("d.model", words: listed(x.models.map(\.wrappedValue)))
                     Fact("tool", words: x.agent)
                     Fact("machine", words: desk.names(x.devices))
                     Fact("d.project", words: x.project_path.flatMap { $0.isEmpty ? nil : $0 } ?? projectName(x.project_raw, x.project))
@@ -322,7 +325,7 @@ struct CallsPage: View {
     var body: some View {
         // As on the page in the browser, the speed is shown according to what else the model did there.
         let models: Overview? = isWide ? desk.kept(desk.overview(scope)) : nil
-        Screen(query: desk.calls(scope, search: search, sort: sort, limit: limit), title: Tab.calls.name) { (data: Calls) in
+        Screen(query: desk.calls(scope, search: search, sort: sort, limit: limit), title: Page.calls.name) { (data: Calls) in
             if data.rows.isEmpty { Empty(searching: !search.isEmpty) } else {
                 Section {
                     ForEach(data.rows) { call in

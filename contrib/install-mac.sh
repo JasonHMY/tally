@@ -45,7 +45,7 @@ if [ "$1" = --rollback ]; then
     cp "$base/previous.plist" "$stage/job.plist"
 else
     if [ ! -d "$release" ]; then
-        git archive --format=tar --output="$stage/release.tar" "$commit"
+        git archive --format=tar --output="$stage/release.tar" "$commit" -- . ':(exclude)contrib/compare'
         mkdir "$stage/release"
         tar -xf "$stage/release.tar" -C "$stage/release"
         test -f "$stage/release/collect.py"

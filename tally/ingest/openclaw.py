@@ -1,11 +1,27 @@
-"""OpenClaw (incl. legacy Clawdbot / Moltbot) ingestor: ~/.openclaw/agents/*/sessions/*.jsonl."""
+"""OpenClaw (incl. legacy Clawdbot / Moltbot) ingestor: ~/.openclaw/agents/*/sessions/*.jsonl.
+
+A forked session starts with copies of its parent's entries, so a call is known by its entry and time, not by its
+session. Limit: an entry without an id or a time of its own keeps the session in its id, and counts again in a fork;
+one with neither is known by its line, and a rewrite can put another call in its place. Until every machine runs this,
+one that does not still sends the old `source:session:entry` ids.
+"""
 
 import json
 from pathlib import Path
 
 from ..config import HOME
-from ..db import insert_events, make_event, meta_json, meta_set_json, upsert_sessions
-from .utils import dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms
+from ..db import make_event, meta_json, meta_set_json, upsert_sessions
+from .utils import (
+    call_key,
+    dedupe_paths,
+    env_paths,
+    file_signature,
+    insert_unless_elsewhere,
+    is_dsbot_temp_dir,
+    iso_ms,
+    one_call,
+    take_back_renamed,
+)
 
 
 def discover_roots(custom_roots=None):
@@ -138,7 +154,7 @@ def ingest(conn, roots=None):
             sig = file_signature(path)
         except OSError:
             continue
-        meta_key = "openclaw_file_v1:" + str(path)
+        meta_key = "openclaw_file_v2:" + str(path)  # v2: every file of a session, a forked call once
         if meta_json(conn, meta_key) == sig:
             continue
 
@@ -161,6 +177,16 @@ def ingest(conn, roots=None):
             lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
         except OSError:
             continue
+
+        unnamed = {}
+
+        def call_id(session, logged_id, ms, parsed, idx):
+            if logged_id:
+                return (one_call(conn, "openclaw", session, logged_id, ms) if ms
+                        else "openclaw:%s:%s" % (session, logged_id))
+            if ms:  # not by its line: a rewrite moves lines
+                return call_key("openclaw:" + session, ms, (*parsed[:3], parsed[4]), unnamed)
+            return "openclaw:%s:line%d" % (session, idx)
 
         events = {}
         for idx, line in enumerate(lines):
@@ -208,9 +234,9 @@ def ingest(conn, roots=None):
                 if parsed is None:
                     continue
                 inp, cr, cw, cw1, out, rc = parsed
-                eid = str(obj.get("id") or msg.get("id") or ("line%d" % idx))
-                ts_ms = iso_ms(obj.get("timestamp")) or iso_ms(msg.get("timestamp")) or fallback_ms
-                ev_id = "openclaw:%s:%s" % (sid, eid)
+                ts_ms = iso_ms(obj.get("timestamp")) or iso_ms(msg.get("timestamp"))
+                ev_id = call_id(sid, obj.get("id") or msg.get("id"), ts_ms, parsed, idx)
+                ts_ms = ts_ms or fallback_ms
                 events[ev_id] = make_event(
                     ev_id, "openclaw", sid, "OpenClaw", cur_prov, cur_model or "unknown",
                     "turn", ts_ms, inp, cr, cw, out, cache_write_1h=cw1, reported_cost=rc,
@@ -220,10 +246,10 @@ def ingest(conn, roots=None):
                 if parsed is None:
                     continue
                 inp, cr, cw, cw1, out, rc = parsed
-                eid = str(obj.get("id") or ("line%d" % idx))
-                ts_ms = iso_ms(obj.get("timestamp")) or fallback_ms
+                ts_ms = iso_ms(obj.get("timestamp"))
                 kind = "compaction" if typ == "compaction" else "summary"
-                ev_id = "openclaw:%s:%s" % (sid, eid)
+                ev_id = call_id(sid, obj.get("id"), ts_ms, parsed, idx)
+                ts_ms = ts_ms or fallback_ms
                 events[ev_id] = make_event(
                     ev_id, "openclaw", sid, "OpenClaw", cur_prov,
                     str(obj.get("model") or cur_model or "unknown").strip(),
@@ -235,8 +261,9 @@ def ingest(conn, roots=None):
             continue
 
         if events:
-            conn.execute("DELETE FROM events WHERE source='openclaw' AND session=?", (sid,))
-            insert_events(conn, events.values())
+            # one session may be spread over several files, and what a rewrite drops was still spent
+            take_back_renamed(conn, list(events.values()))
+            insert_unless_elsewhere(conn, events.values())
             upsert_sessions(conn, [("openclaw", sid, title, cwd)])
             total_events += len(events)
             seen_sessions.add(sid)

@@ -1,6 +1,7 @@
 """What the apps make of the server's answers: their own Swift files, compiled into a small program."""
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -27,6 +28,14 @@ ANSWERS = {
     "calls": [{"total": 60, "limit": 50, "totals": SUM, "rows": CALLS}, {"total": 900, "limit": 500, "totals": SUM, "rows": [BAD, CALL]}, {"total": 2, "limit": 50, "totals": SUM, "rows": [BAD, CALL]}],
     "glance": {"generated_at": 1, "midnight": 2, "limits": [PLAN, None], "days": [{"key": "2026-12-28", "cost": {}, "tokens": {}}, None]},
 }
+NONE = {**SUM, "id": "unknown", "label": "unknown", "provider": "unknown", "providers": ["unknown"], "agents": [], "priced": False, "reported_cost": False, "sessions": 1, "cost": 0, "unpriced": 10}
+NAME = {**SUM, "model": "unknown", "id": "unknown", "label": "unknown", "provider": "unknown", "company": "unknown", "asked": [], "agents": [], "efforts": [], "kind": "", "first": 1, "last": 2}
+NAMELESS = [
+    {"generated_at": 1, "unit": "hour", "totals": SUM, "by_agent": [], "buckets": [], "by_model": [NONE, {**MODEL, "priced": False, "unpriced": 10}],
+     "by_session": [{**SUM, "id": "s", "source": "s", "agent": "x", "label": "", "project": "", "project_raw": "", "models": ["unknown"], "devices": []}]},
+    {"total": 1, "limit": 50, "totals": SUM, "rows": [{**CALL, "model": "unknown", "model_label": "unknown", "exact": "unknown"}]},
+    {"generated_at": 1, "names": [NAME], "seen": [NAME]},
+]
 # Compiled like the widgets, which have only shared/.
 WIDGET = """
 import Foundation
@@ -102,7 +111,27 @@ bar.by_model[1].who.provider = "google"
 bar.by_model[1].who.providers = ["Google"]
 (bar.buckets[0].by_model["c"], bar.buckets[0].cost_by_model["c"], bar.buckets[0].parts_by_model["c"]) = (5, 0, [1, 5, 0, 0, 0, 1])
 
+// What the first page showed before 2.5, and what is kept since.
+let domain = "tally-test-\\(UUID().uuidString)", store = UserDefaults(suiteName: domain)!
+var old = Shown()
+old.grouped = false
+for i in old.parts.indices { old.parts[i].on = true }
+for i in old.figures.indices { old.figures[i].on = true }
+let on = { (shown: Shown) in [shown.figures, shown.parts, shown.details].map { $0.filter(\\.on).map(\\.id) } + [[shown.by["overview"]!, shown.grouped ? "grouped" : "flat"]] }
+var firsts = [on(Desk.read(store))]
+for key in ["shown", "shown.2"] {
+    store.set(try JSONEncoder().encode(old), forKey: key)
+    firsts.append(on(Desk.read(store)))
+}
+store.removePersistentDomain(forName: domain)
+
+// Calls that name no model: words for them, and no price to set.
+let none = read(Overview.self, asked[5])!, call = read(Calls.self, asked[6])!.rows[0], names = read(Names.self, asked[7])!
+let nameless: [String] = [none.by_model[0].id, none.by_model[0].label, none.by_model[0].who.company, none.by_session[0].models[0].wrappedValue, call.model, call.model_label, call.exact, names.names[0].id, names.seen[0].id,
+    "\\(none.by_model.map(\\.lacksPrice)) \\(none.by_model.map(\\.wantsPrice))", "\\(none.by_model.map { $0.sum.nameless })", ModelName.asked(ModelName.shown("unknown")), ModelName.asked("gpt")]
+
 let said: [String: Any] = [
+    "firsts": firsts, "details": Shown().details.map(\\.id),
     "refused": isRefused, "taken": taken, "bar": Plot(bar, .cost, of: bar.by_model).said(0),
     "signs": prices(["+1,234", "+1.234", "1e3", "1.2.3", ".5", "12."]),
     "groups": prices(["1,234", "1.234", "12,5", "12.5", "0.075", "0,075", "0.125", "1234.567", "1.234,5", "1,234.5", "1.234.567"]),
@@ -113,6 +142,7 @@ let said: [String: Any] = [
     "pages": calls.map { [$0.next ?? 0, $0.isCapped ? 1 : 0] },
     "speeds": calls[0].rows.map { $0.speed(in: overview) ?? 0 }, "unknown": calls[0].rows.map { $0.speed(in: nil) ?? 0 },
     "limits": overview?.limits?.count ?? -1, "glance": glance.map { "\\($0.limits?.count ?? -1) \\($0.limits?.first?.windows.count ?? -1) \\($0.days.count)" } ?? "none",
+    "nameless": nameless,
     "nothing": read(Snapshot.self, "{}") == nil,
     "day": [day?.day, day?.time], "days": ["zh-Hans", "zh-Hant", "ja", "ko"].map { Numbers(language: $0).days("2026-12-05", "2026-12-28") },
     "clocks": [fixed] + seasons, "units": units, "paid": [Figure.cost.show(paid)?.whole ?? "", Figure.cost.show(Sum())?.whole ?? ""], "mixed": mixed ?? [],
@@ -173,6 +203,14 @@ class AppTests(unittest.TestCase):
         for path in (ROOT / "app").glob("*.swift"):
             self.assertNotIn("ViewThatFits", path.read_text(), path.name)
 
+    def test_the_widgets_lead_to_pages(self):
+        pages = re.search(r"enum Page: .*?\n    case (.*?)\n", (ROOT / "app/Screen.swift").read_text(), re.S)[1].split(", ")
+        links = re.findall(r'"tally://(\w+)"', (ROOT / "widgets/Widgets.swift").read_text())
+        self.assertEqual(links, ["limits", "overview"])
+        self.assertLessEqual(set(links), set(pages))
+        for file in ("mac/Info.plist", "ios/project.yml"):  # who has the address opens the app
+            self.assertRegex((ROOT / file).read_text(), r"CFBundleURLSchemes\W[^\n]*\btally\b", file)
+
     def test_answers(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
         server.held, server.lock, server.asked = {}, threading.Lock(), []
@@ -193,7 +231,7 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(made.returncode, 0, errors)
             run = lambda name, *args: subprocess.run([f"{folder}/{name}/say", *args], capture_output=True, text=True, check=True).stdout
             answers = [json.dumps(x) for x in ANSWERS.values()]
-            said = json.loads(run("app", *answers, f"http://127.0.0.1:{server.server_port}/", "-AppleLanguages", "(zh-Hans-AU)"))
+            said = json.loads(run("app", *answers, f"http://127.0.0.1:{server.server_port}/", *(json.dumps(x) for x in NAMELESS), "-AppleLanguages", "(zh-Hans-AU)"))
             widget = run("widget", answers[-1]).strip()
         with self.subTest("one that cannot be read does not take the others with it"):
             self.assertEqual(said["models"], ["a", "c"])
@@ -201,6 +239,10 @@ class AppTests(unittest.TestCase):
             self.assertEqual(said["sessions"], 0)
         with self.subTest("pages follow what the server sent, not what could be read"):
             self.assertEqual(said["pages"], [[100, 0], [0, 1], [0, 0]])
+        with self.subTest("words for what has no name, by the same key as the page has"):
+            words = "model.unnamed"  # this program has no words with it, so it says the key
+            self.assertEqual(said["nameless"], ["unknown", words, "company.other", words, "unknown", words, words, words, words,
+                                                "[true, true] [false, true]", "[10.0, 0.0]", "unknown", "gpt"])
         with self.subTest("nor does one in a list that may be missing"):
             self.assertEqual(said["limits"], 1)
         with self.subTest("the app and the widgets read the same"):
@@ -210,6 +252,10 @@ class AppTests(unittest.TestCase):
             self.assertEqual(said["races"], [[2, False], [2, False], [0, True], [2, False]])
         with self.subTest("only the answer that is kept says so"):
             self.assertEqual(said["taken"], [["not", "taken"], ["not", "taken"], ["not", "not"]])
+        with self.subTest("the first page starts with little, also where everything was on it before"):
+            figures, parts = ["tokens", "cost", "speed", "first", "calls", "hit", "output"], ["chart", "limits", "models", "machines", "tools"]
+            self.assertEqual(said["firsts"], [[figures[:2], ["chart"], figures[:2], ["tokens", "grouped"]], [figures[:2], ["chart"], figures[:2], ["tokens", "flat"]], [figures, parts, figures, ["tokens", "flat"]]])
+            self.assertEqual(said["details"], figures[:4])  # the pages behind it leave nothing out
         with self.subTest("a question is not sent to an address it was not put to"):
             self.assertEqual([path for path in server.asked if path.startswith("/other/") and "secret" in path], [])
             self.assertEqual((said["refused"], [path for path in server.asked if "api/prices" in path]), (True, []))

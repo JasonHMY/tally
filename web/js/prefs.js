@@ -1,17 +1,20 @@
 /* Tally: what this device shows and in what order. Kept in this browser only: a phone and a desktop want different things. */
 
-const KEY = "tally.shown.v1";
+const KEY = "tally.shown.v2";
+/* Nearly everybody had what the page came with then. Of that only what is a matter of taste is taken over. */
+const BEFORE = "tally.shown.v1";
+const TASTE = ["range", "grouped", "colours"];
 
 const START = {
   range: "24h",
-  figures: ["cost", "tokens", "speed", "first", "calls", "hit", "output"],
-  figuresOn: ["cost", "tokens", "speed", "first"],
+  figures: ["tokens", "cost", "speed", "first", "calls", "hit", "output"],
+  figuresOn: ["tokens", "cost"],
   parts: ["chart", "limits", "models", "machines", "tools"],
-  partsOn: ["chart", "limits", "models"],
+  partsOn: ["chart"], // the others each have a page of their own
   grouped: true,
-  by: { overview: "cost", cache: "hit" }, // the figure the chart draws
-  sort: { overview: "cost", cache: "read" },
-  flipped: { overview: false, cache: false }, // worst first instead of best first
+  by: { overview: "tokens", models: "tokens", cache: "hit" }, // the figure the chart draws
+  sort: { overview: "tokens", models: "tokens", cache: "read" },
+  flipped: { overview: false, models: false, cache: false }, // worst first instead of best first
   colours: {}, // of the companies that are not to have their own
 };
 
@@ -23,7 +26,11 @@ const known = (list, all) => (Array.isArray(list) ? all.filter((x) => list.inclu
 function read() {
   let kept = {};
   try {
-    kept = JSON.parse(localStorage.getItem(KEY)) || {};
+    kept = JSON.parse(localStorage.getItem(KEY));
+    if (!kept) {
+      const old = JSON.parse(localStorage.getItem(BEFORE)) || {};
+      kept = Object.fromEntries(TASTE.map((name) => [name, old[name]]));
+    }
   } catch { /* first visit, or private mode */ }
   const prefs = structuredClone(START);
   for (const name of ["figures", "parts"]) {
@@ -37,7 +44,7 @@ function read() {
     // The chart hangs under the figures, so it has no place of its own in the order.
     prefs[name] = [...new Set([...(name === "parts" ? ["chart"] : []), ...order])];
     const on = known(kept[name + "On"], all);
-    if (on?.length) prefs[name + "On"] = [...on, ...fresh.filter((x) => START[name + "On"].includes(x))];
+    if (on && (on.length || name === "parts")) prefs[name + "On"] = [...on, ...fresh.filter((x) => START[name + "On"].includes(x))];
   }
   if (typeof kept.range === "string") prefs.range = kept.range;
   if (typeof kept.grouped === "boolean") prefs.grouped = kept.grouped;

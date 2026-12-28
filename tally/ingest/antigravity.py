@@ -1,22 +1,31 @@
-"""Antigravity ingestor: IDE + CLI + T3 ACP multi-root, obj['model'], protobuf fallback, CHECKPOINT, workspace_uris."""
+"""Antigravity's transcript, planner generations and recorded steps describe overlapping calls."""
 
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import tempfile
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import HOME
 from ..db import (
+    COPY_PREFIX,
     copy_sqlite_safe,
     insert_events,
+    insert_new_events,
     make_event,
     meta_json,
     meta_set_json,
     readonly_sqlite,
     upsert_sessions,
 )
-from .utils import dedupe_paths, env_paths, file_signature, iso_ms, parse_file_uri, t3_userdata_dirs
+from .utils import (
+    dedupe_paths, env_paths, file_signature, iso_ms, openbot_account_paths, parse_file_uri,
+    t3_userdata_dirs, xdg_config_home,
+)
 
 # What the app itself says when the model is switched. This leaves the machine as the name of a model, so nothing a
 # person typed may pass for it.
@@ -31,20 +40,28 @@ MODEL_BLOB_RE = re.compile(
 _IGNORE_BLOB_MODELS = {"gemini-code-assist", "gemini-api", "claude-code"}
 
 
+def _roots():
+    for p in env_paths("TALLY_ANTIGRAVITY_DIRS") + env_paths("ANTIGRAVITY_DATA_DIR"):
+        yield p.parent if p.name in ("brain", "conversations") else p
+    for name in ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp",
+                 "openbot-acp", "antigravity-backup"):
+        yield HOME / ".gemini" / name
+    yield HOME / ".config/antigravity"
+    yield xdg_config_home(HOME) / "antigravity"
+    dirs = t3_userdata_dirs(HOME) + [HOME / ".t3/dev"]
+    for base in env_paths("T3CODE_HOME"):
+        dirs.extend([base / "userdata", base / "dev"])
+    for t3 in dirs:
+        yield from sorted(t3.glob("providers/antigravity/*/antigravity-acp"))
+    for name in ("antigravity-acp", "openbot-acp", ".gemini/antigravity*", ".gemini/openbot-acp"):
+        yield from openbot_account_paths(HOME, name)
+    for sub in ("conversations", "brain"):
+        for directory in openbot_account_paths(HOME, sub):
+            yield directory.parent
+
+
 def _candidate_paths():
-    out = []
-    for p in env_paths("TALLY_ANTIGRAVITY_DIRS"):
-        out.append(p if p.name == "brain" else (p / "brain"))
-    out.extend([
-        HOME / ".gemini/antigravity/brain",
-        HOME / ".gemini/antigravity-cli/brain",
-        HOME / ".gemini/antigravity-ide/brain",
-        HOME / ".gemini/antigravity-acp/brain",
-        HOME / ".gemini/openbot-acp/brain",
-    ])
-    for t3 in t3_userdata_dirs(HOME):
-        out.append(t3 / "providers/antigravity")
-    return dedupe_paths(out)
+    return dedupe_paths(p / sub for p in _roots() for sub in ("brain", "conversations"))
 
 
 SOURCE_META = [
@@ -59,51 +76,27 @@ SOURCE_META = [
 
 
 def discover_roots(extra_roots=None):
-    """Discover all Antigravity data roots on disk, deduplicated by resolved realpath.
-
-    Returns list of (tag, root_path) tuples where each root contains `brain/`.
-    """
-    candidates = []
-    if extra_roots is not None:
-        candidates.extend(extra_roots)
-    else:
-        for idx, p in enumerate(env_paths("TALLY_ANTIGRAVITY_DIRS")):
-            root_p = p.parent if p.name == "brain" else p
-            candidates.append(("env_%d" % idx, root_p))
-        candidates.append(("ide", HOME / ".gemini/antigravity"))
-        candidates.append(("cli", HOME / ".gemini/antigravity-cli"))
-        for name in ("antigravity-ide", "antigravity-acp", "openbot-acp"):
-            candidates.append((name, HOME / ".gemini" / name))
-        for t3 in t3_userdata_dirs(HOME):
-            t3_base = t3 / "providers/antigravity"
-            if t3_base.exists():
-                try:
-                    for inst in sorted(t3_base.iterdir()):
-                        acp = inst / "antigravity-acp"
-                        if acp.is_dir():
-                            candidates.append(("t3_" + inst.name[:8], acp))
-                except OSError:
-                    pass
-
+    if extra_roots is None:
+        extra_roots = [(hashlib.sha256(str(p).encode()).hexdigest()[:16], p) for p in _roots()]
     roots = []
     seen = set()
-    for tag, root in candidates:
-        root_path = Path(root)
-        brain = root_path / "brain"
-        if not brain.is_dir():
+    for tag, root in extra_roots:
+        root = Path(root)
+        if not (root / "brain").is_dir() and not (root / "conversations").is_dir():
             continue
         try:
-            real = str(brain.resolve())
-        except OSError:
-            real = str(brain)
-        if real in seen:
+            real = root.resolve()
+        except (OSError, RuntimeError):
             continue
-        seen.add(real)
-        roots.append((tag, root_path))
+        if real not in seen:
+            roots.append((tag, root))
+            seen.add(real)
     return roots
 
 
 def _read_varint(buf, pos):
+    if pos < len(buf) and buf[pos] < 128:
+        return buf[pos], pos + 1
     res = 0
     shift = 0
     n = len(buf)
@@ -119,259 +112,188 @@ def _read_varint(buf, pos):
     return None, n
 
 
-def _parse_pb_duration_ms(chunk):
-    """Parse google.protobuf.Duration (field 1=seconds, field 2=nanos) into integer milliseconds."""
-    p, n = 0, len(chunk)
-    seconds = 0
-    nanos = 0
-    while p < n:
-        tag, p = _read_varint(chunk, p)
-        if tag is None:
-            break
-        field, wire = tag >> 3, tag & 7
-        if wire == 0:
-            val, p = _read_varint(chunk, p)
-            if val is None:
-                break
-            if field == 1:
-                seconds = val
-            elif field == 2:
-                nanos = val
-        elif wire == 2:
-            ln, p = _read_varint(chunk, p)
-            if ln is None or p + ln > n:
-                break
-            p += ln
-        elif wire == 1:
-            p += 8
-        elif wire == 5:
-            p += 4
-        else:
-            break
-    total_ms = int(round(seconds * 1000 + nanos / 1_000_000.0))
-    return total_ms if total_ms > 0 else None
-
-
-def _parse_gen_metadata_blob(blob):
-    """Fast, bounded protobuf wire parser extracting server model fingerprint and timing from gen_metadata.data.
-
-    Top-level field 1 holds the compact generation metadata message (~1 KB) even when
-    other top-level fields embed multi-megabyte request payloads.
-    Returns dict with keys: actual_model, display_name, model_enum, last_step_index,
-    in_tokens, out_tokens, ttft_ms, stream_ms, duration_ms.
-    """
-    info = {}
+def _fields(blob, numbers, strings, repeated=()):
+    """Decode selected varints/bytes only. Skip prompts, response headers and step payloads."""
+    if not blob:
+        return {}
+    data = {}
     pos = 0
-    n = len(blob)
-    f1_chunk = None
-    while pos < n:
+    while pos < len(blob):
         tag, pos = _read_varint(blob, pos)
-        if tag is None:
+        if not tag:
             break
-        field, wire = tag >> 3, tag & 7
+        key, wire = tag >> 3, tag & 7
         if wire == 0:
-            _, pos = _read_varint(blob, pos)
-        elif wire == 1:
-            pos += 8
+            value, pos = _read_varint(blob, pos)
+            if key in numbers and value is not None:
+                data.setdefault(key, value)
         elif wire == 2:
-            ln, pos = _read_varint(blob, pos)
-            if ln is None or pos + ln > n:
+            size, pos = _read_varint(blob, pos)
+            if size is None or pos + size > len(blob):
                 break
-            if field == 1:
-                f1_chunk = blob[pos : pos + ln]
-                break
-            pos += ln
-        elif wire == 5:
-            pos += 4
+            if key in repeated:
+                data.setdefault(key, []).append(blob[pos:pos + size])
+            elif key in strings:
+                data[key] = blob[pos:pos + size]
+            pos += size
+        elif wire in (1, 5):
+            pos += 8 if wire == 1 else 4
         else:
             break
-
-    if f1_chunk:
-        p = 0
-        fn = len(f1_chunk)
-        while p < fn:
-            tag, p = _read_varint(f1_chunk, p)
-            if tag is None:
-                break
-            field, wire = tag >> 3, tag & 7
-            if wire == 0:
-                _, p = _read_varint(f1_chunk, p)
-            elif wire == 1:
-                p += 8
-            elif wire == 2:
-                ln, p = _read_varint(f1_chunk, p)
-                if ln is None or p + ln > fn:
-                    break
-                chunk = f1_chunk[p : p + ln]
-                p += ln
-                if field == 11:
-                    ttft_ms = _parse_pb_duration_ms(chunk)
-                    if ttft_ms is not None:
-                        info["ttft_ms"] = ttft_ms
-                elif field == 12:
-                    stream_ms = _parse_pb_duration_ms(chunk)
-                    if stream_ms is not None:
-                        info["stream_ms"] = stream_ms
-                elif field == 17:
-                    ep, en = 0, len(chunk)
-                    while ep < en:
-                        etag, ep = _read_varint(chunk, ep)
-                        if etag is None:
-                            break
-                        ef, ew = etag >> 3, etag & 7
-                        if ew == 2:
-                            eln, ep = _read_varint(chunk, ep)
-                            if eln is None or ep + eln > en:
-                                break
-                            echunk = chunk[ep : ep + eln]
-                            ep += eln
-                            if ef == 3 and echunk.strip():
-                                info["has_error"] = True
-                        elif ew == 0:
-                            _, ep = _read_varint(chunk, ep)
-                        elif ew == 1:
-                            ep += 8
-                        elif ew == 5:
-                            ep += 4
-                        else:
-                            break
-                elif field == 19:
-                    try:
-                        s = chunk.decode("utf-8").strip()
-                        if s and all(32 <= ord(c) < 127 for c in s):
-                            info["actual_model"] = s
-                    except UnicodeDecodeError:
-                        pass
-                elif field == 21:
-                    try:
-                        s = chunk.decode("utf-8").strip()
-                        if s and all(32 <= ord(c) < 127 for c in s):
-                            info["display_name"] = s
-                    except UnicodeDecodeError:
-                        pass
-                elif field == 20:
-                    mp, mn = 0, len(chunk)
-                    mk = mv = None
-                    while mp < mn:
-                        mtag, mp = _read_varint(chunk, mp)
-                        if mtag is None:
-                            break
-                        mf, mw = mtag >> 3, mtag & 7
-                        if mw == 2:
-                            mln, mp = _read_varint(chunk, mp)
-                            if mln is None or mp + mln > mn:
-                                break
-                            mchunk = chunk[mp : mp + mln]
-                            mp += mln
-                            if mf == 1:
-                                mk = mchunk.decode("utf-8", "ignore")
-                            elif mf == 2:
-                                mv = mchunk.decode("utf-8", "ignore")
-                        elif mw == 0:
-                            _, mp = _read_varint(chunk, mp)
-                        elif mw == 1:
-                            mp += 8
-                        elif mw == 5:
-                            mp += 4
-                        else:
-                            break
-                    if mk == "last_step_index" and mv is not None:
-                        try:
-                            info["last_step_index"] = int(mv)
-                        except ValueError:
-                            pass
-                    elif mk == "model_enum" and mv:
-                        info["model_enum"] = mv
-                elif field == 4:
-                    info["has_usage"] = True
-                    up, un = 0, len(chunk)
-                    while up < un:
-                        utag, up = _read_varint(chunk, up)
-                        if utag is None:
-                            break
-                        uf, uw = utag >> 3, utag & 7
-                        if uw == 0:
-                            uval, up = _read_varint(chunk, up)
-                            if uf == 2:
-                                info["in_tokens"] = uval
-                            elif uf == 3:
-                                info["out_tokens"] = uval
-                        elif uw == 2:
-                            uln, up = _read_varint(chunk, up)
-                            if uln is None:
-                                break
-                            up += uln
-                        elif uw == 1:
-                            up += 8
-                        elif uw == 5:
-                            up += 4
-                        else:
-                            break
-            elif wire == 5:
-                p += 4
-            else:
-                break
-
-    ttft_ms = info.get("ttft_ms")
-    stream_ms = info.get("stream_ms")
-    if ttft_ms or stream_ms:
-        info["duration_ms"] = (ttft_ms or 0) + (stream_ms or 0)
-
-    if not info.get("actual_model"):
-        # Legacy/fallback regex extraction for older or simplified gen_metadata blobs
-        sample = f1_chunk if f1_chunk is not None else blob[:4096]
-        for match in MODEL_BLOB_RE.findall(sample):
-            cand = match.decode("ascii", "ignore").strip()
-            if len(cand) > 7 and cand.lower() not in _IGNORE_BLOB_MODELS:
-                info["actual_model"] = cand
-                break
-    return info
+    return data
 
 
-def _load_conv_gen_metadata(conv_db_path):
-    """Load per-step server model fingerprints from Antigravity's conversations/<cid>.db."""
-    if not conv_db_path or not Path(conv_db_path).is_file():
-        return {"by_next_step": {}, "by_exact_step": {}, "by_tokens": {}, "fallback_model": None}
-    try:
-        src = readonly_sqlite(conv_db_path, timeout=2)
-        try:
-            rows = src.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").fetchall()
-        finally:
-            src.close()
-    except sqlite3.Error:
-        return {"by_next_step": {}, "by_exact_step": {}, "by_tokens": {}, "fallback_model": None}
+def _ms(blob):
+    t = _fields(blob, (1, 2), ())
+    return 1000 * t.get(1, 0) + round(t.get(2, 0) / 1_000_000)
 
-    by_next_step = {}
-    by_exact_step = {}
-    by_tokens = {}
-    fallback_model = None
-    for row in rows:
-        raw = row[1]
-        if not raw:
+
+def _model(raw):
+    text = raw.decode("ascii", "ignore") if isinstance(raw, bytes) else raw
+    return text.strip() if isinstance(text, str) and re.fullmatch(r"[\w .()/-]{1,128}", text, re.ASCII) else ""
+
+
+@dataclass
+class Call:
+    counts: tuple = (0, 0, 0, 0)
+    ids: tuple = ()
+    model: str = ""
+    backend: str = ""
+    time: int = 0
+    failed: bool = False
+    checkpoint: bool = False
+    ttft: int = 0
+    duration: int = 0
+    origin: tuple = ()
+    retries: list = field(default_factory=list)
+
+
+def _usage(blob):
+    # exa.codeium_common_pb.ModelUsageStats. Thinking and response are components of output.
+    u = _fields(blob, (1, 2, 3, 4, 5, 9, 10), (7, 11, 12))
+    output = u.get(3) or u.get(9, 0) + u.get(10, 0)
+    ids = tuple((k, u[k]) for k in (11, 12, 7) if u.get(k))
+    model = "gemini-4-neon-xhigh" if u.get(1) == 1535 else ""
+    return Call((u.get(2, 0), u.get(5, 0), u.get(4, 0), output), ids, model)
+
+
+def _attempts(call, primary, retries):
+    # RetryInfo often repeats the primary, even on a successful first attempt.
+    mirrored = False
+    for blob in retries:
+        info = _fields(blob, (), (2, 3))
+        if primary and not mirrored and info.get(2) == primary:
+            mirrored = True
+            call.failed |= bool(info.get(3))
             continue
-        blob = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
-        info = _parse_gen_metadata_blob(blob)
-        if not info:
+        attempt = _usage(info.get(2, b""))
+        if not any(attempt.counts):
+            call.failed |= bool(info.get(3))
             continue
-        if not fallback_model and info.get("actual_model"):
-            fallback_model = info["actual_model"]
-        lsi = info.get("last_step_index")
-        if lsi is not None:
-            by_next_step[lsi + 1] = info
-            by_exact_step[lsi] = info
-        if "in_tokens" in info and "out_tokens" in info:
-            by_tokens.setdefault((info["in_tokens"], info["out_tokens"]), []).append(info)
-    return {
-        "by_next_step": by_next_step,
-        "by_exact_step": by_exact_step,
-        "by_tokens": by_tokens,
-        "fallback_model": fallback_model,
-    }
+        if (any(key in call.ids for key in attempt.ids) or
+                (not mirrored and not attempt.ids and not call.ids and call.counts == attempt.counts)):
+            mirrored = True
+            call.failed |= bool(info.get(3))
+            continue
+        call.retries.append(attempt)
 
 
-def _extract_model_from_conv_db(conv_db_path):
-    """Extract fallback model name from Antigravity's conversations/<cid>.db gen_metadata protobuf."""
-    return _load_conv_gen_metadata(conv_db_path).get("fallback_model")
+def _generation(blob):
+    # CortexStepGeneratorMetadata.step_indices is packed. The first index owns the usage.
+    root = _fields(blob, (2,), (1, 2, 5))
+    chat = root.get(1, b"")
+    m = _fields(chat, (), (4, 9, 11, 12, 19, 21), (17, 20))
+    call = _usage(m.get(4, b""))
+    call.model = _model(m.get(21)) or call.model
+    call.backend = _model(m.get(19))
+    if not m and MODEL_BLOB_RE.fullmatch(chat) and chat.decode() not in _IGNORE_BLOB_MODELS:
+        call.backend = chat.decode()  # Early simple model-only records.
+    start = _fields(m.get(9, b""), (), (4,))
+    call.time = _ms(start.get(4, b""))
+    call.ttft = _ms(m.get(11, b""))
+    call.duration = call.ttft + _ms(m.get(12, b""))
+    call.failed = bool(root.get(5))
+    _attempts(call, m.get(4), m.get(17, ()))
+    index = root.get(2)
+    if isinstance(index, bytes):
+        index, _ = _read_varint(index, 0)
+    if index is None:
+        for pair in m.get(20, ()):
+            kv = _fields(pair, (), (1, 2))
+            if kv.get(1) == b"last_step_index" and kv.get(2, b"").isdigit() and len(kv[2]) <= 10:
+                index = int(kv[2]) + 1
+    return index, call
+
+
+def _step(blob, kind, status):
+    m = _fields(blob, (), (1, 8, 9, 20, 24), (28,))
+    if not m.get(9) and not m.get(28):
+        return None
+    call = _usage(m.get(9, b""))
+    call.time = _ms(m.get(1, b"")) or _ms(m.get(8, b""))
+    call.checkpoint = kind == 23
+    call.failed = status in (6, 7)
+    model = _fields(m.get(24, b""), (), (8, 12))
+    call.model = _model(model.get(8)) or call.model
+    call.backend = _model(model.get(12))
+    origin = _fields(m.get(20, b""), (2,), (4,))
+    if re.fullmatch(rb"[A-Za-z0-9_-]{1,128}", origin.get(4, b"")):
+        call.origin = (origin[4].decode(), origin.get(2, 0))
+    _attempts(call, m.get(9), m.get(28, ()))
+    return call
+
+
+def _merge(target, other):
+    target.counts = tuple(a or b for a, b in zip(target.counts, other.counts))
+    target.ids += tuple(key for key in other.ids if key not in target.ids)
+    target.model = target.model or other.model
+    target.backend = target.backend or other.backend
+    target.time = target.time or other.time
+    target.failed |= other.failed
+    target.ttft = other.ttft or target.ttft
+    target.duration = other.duration or target.duration
+    # The same RetryInfo list can accompany both the step and its generation. Without
+    # an id, pair only matching positions here, never two attempts in the same list.
+    for n, retry in enumerate(other.retries):
+        if n < len(target.retries) and not retry.ids and not target.retries[n].ids:
+            if retry.counts == target.retries[n].counts:
+                continue
+        target.retries.append(retry)
+
+
+def _database(path):
+    calls, requests = {}, {}
+    fallback = ""
+    with closing(readonly_sqlite(path, timeout=2)) as src:
+        src.execute("PRAGMA mmap_size=8388608")
+        src.execute("BEGIN")  # The step and generation must come from the same WAL snapshot.
+        cols = {row[1] for row in src.execute("PRAGMA table_info(steps)")}
+        if {"idx", "metadata"} <= cols:
+            names = [k if k in cols else "NULL" for k in ("step_type", "status")]
+            for i, blob, kind, status in src.execute("SELECT idx,metadata,%s,%s FROM steps" % tuple(names)):
+                if not isinstance(blob, bytes):
+                    continue
+                step = _step(blob, kind, status)
+                if step:
+                    calls[i] = step
+                    for key in step.ids:
+                        requests[key] = i
+        if src.execute("PRAGMA table_info(gen_metadata)").fetchone():
+            for idx, blob in src.execute("SELECT idx,data FROM gen_metadata ORDER BY idx"):
+                if not isinstance(blob, bytes):
+                    continue
+                i, gen = _generation(blob)
+                fallback = fallback or gen.backend
+                i = next((requests[key] for key in gen.ids if key in requests), i)
+                if i is None:
+                    i = "gen%d" % idx
+                if i not in calls:
+                    calls[i] = gen
+                elif gen.ids and calls[i].ids and not any(k in calls[i].ids for k in gen.ids):
+                    calls[i].retries.append(gen)
+                else:
+                    _merge(calls[i], gen)
+    return calls, fallback
 
 
 def _extract_project_from_uris(raw_uris):
@@ -392,138 +314,127 @@ def _extract_project_from_uris(raw_uris):
     return ""
 
 
-def _gm_matches_tokens(entry, inp, out, require_usage=False):
-    """Verify gen_metadata usage tokens against transcript tokens to prevent cross-step mismatches."""
-    if not entry:
-        return False
-    if not entry.get("has_usage"):
-        return not require_usage
-    return entry.get("in_tokens", 0) == inp and entry.get("out_tokens", 0) == out
-
-
-def parse_antigravity(path, conversation, conv_db_path=None, event_prefix="antigravity"):
-    """Parse one Antigravity transcript.jsonl into event rows, enriched with gen_metadata fingerprints."""
-    events = []
-    current_model = None
-    gm_data = _load_conv_gen_metadata(conv_db_path) if conv_db_path else None
-    used_gm = set()
-    fallback_ms = int(Path(path).stat().st_mtime * 1000)
-
-    with open(path, "r", encoding="utf-8", errors="ignore") as handle:
-        for idx, line in enumerate(handle):
-            if not line.strip():
-                continue
+def _transcript(path, calls, retired):
+    current = ""
+    unindexed = {key: i for i, call in calls.items() if isinstance(i, str) for key in call.ids}
+    with path.open(encoding="utf-8", errors="ignore") as handle:
+        for line_no, line in enumerate(handle):
             try:
                 obj = json.loads(line)
             except ValueError:
                 continue
-
-            src = obj.get("source")
-            typ = obj.get("type")
-
-            # Only trust Model Selection text from genuine user/settings injection frames,
-            # NEVER from MODEL responses or tool outputs (prevents regex matching code!).
-            if src == "USER_EXPLICIT":
+            if not isinstance(obj, dict):
+                continue
+            source = obj.get("source")
+            if source == "USER_EXPLICIT":
                 content = obj.get("content")
                 if isinstance(content, str) and "Model Selection" in content:
                     match = MODEL_SWITCH_RE.search(USER_REQUEST_RE.sub("", content))
                     if match:
-                        current_model = match.group(1).strip() or current_model
-
-            is_model_turn = src == "MODEL"
-            is_checkpoint = typ == "CHECKPOINT"
-            if not is_model_turn and not is_checkpoint:
+                        current = match.group(1).strip() or current
+            checkpoint = obj.get("type") == "CHECKPOINT"
+            if source != "MODEL" and not checkpoint:
                 continue
-            if "input_tokens" not in obj and "output_tokens" not in obj:
+            try:
+                counts = tuple(max(0, int(obj.get(key) or 0)) for key in (
+                    "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"))
+            except (ValueError, TypeError, OverflowError):
                 continue
-
-            inp = int(obj.get("input_tokens") or 0)
-            cr = int(obj.get("cache_read_tokens") or 0)
-            out = int(obj.get("output_tokens") or 0)
-            if not (inp or cr or out):
+            if not any(counts):
                 continue
+            i = obj.get("step_index")
+            if not isinstance(i, int):
+                i = int(i) if isinstance(i, str) and i.isdigit() and len(i) <= 10 else "line%d" % line_no
+            response = obj.get("response_id")
+            key = (11, response.encode()) if isinstance(response, str) and response else None
+            if key in unindexed:
+                old = unindexed.pop(key)
+                _merge(calls.setdefault(i, Call()), calls.pop(old))
+                retired.append(old)
+            call = calls.setdefault(i, Call())
+            if key and key not in call.ids:
+                if any(k == 11 for k, _ in call.ids):
+                    # A retry can replace a response at the same step. The last snapshot
+                    # retains the historical step id, earlier responses get request ids.
+                    previous = call
+                    attempts, previous.retries = previous.retries, []
+                    call = next((r for r in attempts if key in r.ids), Call(ids=(key,)))
+                    call.origin = previous.origin
+                    call.retries = [r for r in attempts if r is not call] + [previous]
+                    calls[i] = call
+                else:
+                    call.ids += (key,)
+            explicit = _model(obj.get("model"))
+            current = explicit or current
+            call.model = explicit or call.model or current
+            call.time = iso_ms(obj.get("created_at")) or call.time
+            call.checkpoint |= checkpoint
+            call.failed |= bool(obj.get("error") or obj.get("error_code") or obj.get("status") in ("ERROR", "CANCELED"))
+            call.counts = tuple(a or b for a, b in zip(counts, call.counts))
 
-            step = obj.get("step_index")
-            gm_entry = None
-            if gm_data:
-                if step is not None:
-                    cand = gm_data["by_next_step"].get(step)
-                    if cand is not None and id(cand) not in used_gm and _gm_matches_tokens(cand, inp, out):
-                        gm_entry = cand
-                    if gm_entry is None:
-                        cand = gm_data["by_exact_step"].get(step)
-                        if (
-                            cand is not None
-                            and id(cand) not in used_gm
-                            and _gm_matches_tokens(cand, inp, out, require_usage=True)
-                        ):
-                            gm_entry = cand
-                if gm_entry is None:
-                    tok_bucket = gm_data["by_tokens"].get((inp, out))
-                    if tok_bucket:
-                        for idx_cand, cand in enumerate(tok_bucket):
-                            if id(cand) not in used_gm:
-                                gm_entry = tok_bucket.pop(idx_cand)
-                                break
-                if gm_entry is not None:
-                    used_gm.add(id(gm_entry))
 
-            # Model resolution priority:
-            # 1. Explicit per-step obj["model"] (2026-11-19+ IDE, 100% of CLI and T3 ACP)
-            # 2. Active current_model (from prior step's obj["model"] or USER_EXPLICIT switch)
-            # 3. Pre-Nov-19 fallback from conversations/<cid>.db gen_metadata protobuf
-            # 4. "unknown" (never blindly misattribute to Gemini 4 Argon!)
-            step_model = (obj.get("model") or "").strip()
-            if step_model:
-                current_model = step_model
-                chosen_model = step_model
-            elif current_model:
-                chosen_model = current_model
-            elif gm_entry and (gm_entry.get("display_name") or gm_entry.get("actual_model")):
-                chosen_model = gm_entry.get("display_name") or gm_entry.get("actual_model")
-            elif gm_data and gm_data.get("fallback_model"):
-                chosen_model = gm_data["fallback_model"]
+def _event(event_id, session, call, fallback_model, fallback_ms):
+    raw = call.model or call.backend or fallback_model or "unknown"
+    model = call.backend if raw.startswith("MODEL_PLACEHOLDER_") and call.backend else raw
+    return make_event(event_id, "antigravity", session, "Antigravity", "google", model,
+                      "compaction" if call.checkpoint else "turn", call.time or fallback_ms, *call.counts,
+                      raw_model=raw, fingerprint=call.backend or raw,
+                      duration_ms=None if call.failed else call.duration or None,
+                      ttft_ms=None if call.failed else call.ttft or None)
+
+
+def _request_key(ids):
+    key, value = ids[0]
+    return "%d-%s" % (key, hashlib.sha256(value).hexdigest()[:32])
+
+
+def _read(path, conversation, conv_db_path, prefix, conn=None):
+    calls, fallback = _database(conv_db_path) if conv_db_path else ({}, "")
+    retired, rows, seen = [], [], set()
+    if path:
+        _transcript(Path(path), calls, retired)
+    fallback_ms = int(Path(path or conv_db_path).stat().st_mtime * 1000)
+    for i, call in calls.items():
+        if not any(call.counts):
+            continue
+        # Older stores and transcript-only resumes may omit source_trajectory_step_info.
+        # Keep the first observed step locally. Never send provider request ids to the hub.
+        if conn is not None and call.ids and not call.origin:
+            key = "antigravity_request:" + _request_key(call.ids)
+            owner = meta_json(conn, key)
+            if owner:
+                call.origin = tuple(owner)
             else:
-                chosen_model = "unknown"
-
-            # Server-returned backend model fingerprint (e.g. gemini-4-neon-s, gemini-4-neon-r)
-            actual_fp = (gm_entry.get("actual_model") if gm_entry else None) or ""
-            if not actual_fp and gm_data and gm_data.get("fallback_model") and chosen_model == gm_data["fallback_model"]:
-                actual_fp = gm_data["fallback_model"]
-
-            # If transcript logged a raw MODEL_PLACEHOLDER_* enum, normalize canonical model from backend fingerprint
-            canon_source = actual_fp if (chosen_model.startswith("MODEL_PLACEHOLDER_") and actual_fp) else chosen_model
-
-            kind = "compaction" if is_checkpoint else "turn"
-            # Keep token/cost accounting for failed turns, but exclude error/timeout waits (e.g. 5m stream idle timeout) from speed telemetry.
-            is_error_turn = bool(obj.get("error") or obj.get("error_code") or (gm_entry and gm_entry.get("has_error")))
-            if is_error_turn:
-                dur_ms = None
-                ttft_ms = None
+                meta_set_json(conn, key, [conversation, i])
+        session, step = call.origin or (conversation, i)
+        event_id = "%s:%s:%s" % (prefix, session, step)
+        duplicate = any(k in seen for k in call.ids)
+        if duplicate or session != conversation or step != i:
+            retired.append(i)
+        if not duplicate:
+            rows.append(_event(event_id, session, call, fallback, fallback_ms))
+        seen.update(call.ids)
+    for i, call in calls.items():
+        session, step = call.origin or (conversation, i)
+        for n, retry in enumerate(call.retries):
+            if any(k in seen for k in retry.ids):
+                continue
+            seen.update(retry.ids)
+            retry.checkpoint = call.checkpoint
+            if retry.ids:
+                event_id = "%s:request:%s" % (prefix, _request_key(retry.ids))
             else:
-                dur_ms = gm_entry.get("duration_ms") if gm_entry else None
-                ttft_ms = gm_entry.get("ttft_ms") if gm_entry else None
-            events.append(
-                make_event(
-                    "%s:%s:%s" % (event_prefix, conversation, step if step is not None else "line%d" % idx),
-                    "antigravity",
-                    conversation,
-                    "Antigravity",
-                    "google",
-                    canon_source,
-                    kind,
-                    iso_ms(obj.get("created_at")) or fallback_ms,
-                    inp,
-                    cr,
-                    0,
-                    out,
-                    raw_model=chosen_model,
-                    fingerprint=actual_fp or chosen_model,
-                    duration_ms=dur_ms,
-                    ttft_ms=ttft_ms,
-                )
-            )
-    return events
+                event_id = "%s:%s:%s:retry%d" % (prefix, session, step, n)
+            rows.append(_event(event_id, session, retry, call.model or call.backend, call.time or fallback_ms))
+    return rows, ["%s:%s:%s" % (prefix, conversation, i) for i in retired]
+
+
+def parse_antigravity(path, conversation, conv_db_path=None, event_prefix="antigravity"):
+    """Read a single conversation, including calls that never reached the transcript."""
+    try:
+        return _read(path, conversation, conv_db_path, event_prefix)[0]
+    except sqlite3.Error:
+        return _read(path, conversation, None, event_prefix)[0] if path else []
 
 
 def _sync_root_summaries(conn, root, tag):
@@ -542,8 +453,8 @@ def _sync_root_summaries(conn, root, tag):
         return 0
 
     try:
-        with tempfile.TemporaryDirectory(prefix="tv_ag_") as td:
-            tmp = Path(td) / ("ag_summaries_%s.db" % tag)
+        with tempfile.TemporaryDirectory(prefix=COPY_PREFIX % os.getpid()) as td:
+            tmp = Path(td) / "copy.db"
             copy_sqlite_safe(summaries_db, tmp, timeout=5)
             src = readonly_sqlite(tmp, timeout=5)
             try:
@@ -567,64 +478,60 @@ def _sync_root_summaries(conn, root, tag):
 
 
 def ingest(conn, roots=None):
-    """Ingest all Antigravity roots (IDE, CLI, T3 ACP) incrementally."""
     discovered = discover_roots(roots)
-    if not discovered:
-        return {"files": 0, "events": 0, "sessions": 0, "excluded": 0, "roots": 0}
-
-    # Re-ingest Antigravity once after excluding failed/timeout turns from speed telemetry (v5) and Helium/step fixes (v4).
-    if conn.execute(
-        "SELECT 1 FROM meta WHERE k LIKE 'antigravity_file_v3:%' OR k LIKE 'antigravity_file_v4:%' LIMIT 1"
-    ).fetchone():
-        conn.execute("DELETE FROM meta WHERE k LIKE 'antigravity_file_v3:%' OR k LIKE 'antigravity_file_v4:%'")
-
-    total_files = 0
-    total_events = 0
-    total_sessions = 0
-
+    total_files = total_events = total_sessions = 0
+    # A copied transcript may survive in a different home from its database.
+    sources, transcripts, stores = [], {}, {}
     for tag, root in discovered:
-        brain_dir = root / "brain"
-        convs_dir = root / "conversations"
-
-        files = sorted(brain_dir.glob("*/.system_generated/logs/transcript.jsonl"))
-        total_files += len(files)
-
-        for path in files:
-            conversation = path.parts[-4]
+        paths = {p.parts[-4]: p for p in (root / "brain").glob("*/.system_generated/logs/transcript.jsonl")}
+        databases = {p.stem: p for p in (root / "conversations").rglob("*.db")}
+        transcripts.update(paths)
+        stores.update(databases)
+        sources.append((tag, root, paths, databases))
+    for tag, root, paths, databases in sources:
+        for conversation in sorted(paths.keys() | databases.keys()):
+            path = paths.get(conversation) or transcripts.get(conversation)
+            database = databases.get(conversation) or stores.get(conversation)
+            total_files += 1
+            key = "antigravity_file_v7:%s:%s" % (tag, conversation)
             try:
-                stat = path.stat()
+                sig = [file_signature(p) if p else None for p in (path, database)]
+                # Opening a read-only WAL database can create an empty sidecar.
+                if database and len(sig[1]) == 4 and not sig[1][-1]:
+                    sig[1] = sig[1][:2]
+                if meta_json(conn, key) == sig:
+                    continue
+                try:
+                    events, retired = _read(path, conversation, database, "antigravity", conn)
+                except sqlite3.Error:
+                    if not path:
+                        continue
+                    events, retired = _read(path, conversation, None, "antigravity")
+                    sig = None  # Try the database again, even if the lock leaves its timestamp unchanged.
             except OSError:
                 continue
-            conv_db = convs_dir / (conversation + ".db")
-            db_sig = file_signature(conv_db) if conv_db.is_file() else None
-            key = "antigravity_file_v5:%s:%s" % (tag, conversation)
-            sig = [int(stat.st_mtime_ns), int(stat.st_size), db_sig]
-            if meta_json(conn, key) == sig:
-                continue
 
-            try:
-                events = parse_antigravity(
-                    path,
-                    conversation,
-                    conv_db_path=conv_db if conv_db.is_file() else None,
-                )
-            except OSError:
-                continue
-
-            # The same conversation may be copied into several homes; ids are per conversation step, so copies merge.
-            insert_events(conn, events)
+            # A fork preserves SourceTrajectoryStepInfo. Keep the original's id, time and model even
+            # when the copy is found later. Only retract positively identified copies, never missing files.
+            if retired:
+                conn.executemany("DELETE FROM events WHERE id=?", ((k,) for k in retired))
+                insert_new_events(conn, (e for e in events if e[2] != conversation))
+                events_here = [e for e in events if e[2] == conversation]
+            else:
+                events_here = events
+            if sig is None:
+                insert_new_events(conn, events_here)
+            else:
+                insert_events(conn, events_here)
             upsert_sessions(conn, [("antigravity", conversation, "", "")])
-            meta_set_json(conn, key, sig)
+            if sig is not None:
+                meta_set_json(conn, key, sig)
             total_events += len(events)
             total_sessions += 1
-
         _sync_root_summaries(conn, root, tag)
 
-    meta_set_json(conn, "antigravity_roots", [tag for tag, _ in discovered])
-    return {
-        "files": total_files,
-        "events": total_events,
-        "sessions": total_sessions,
-        "excluded": 0,
-        "roots": len(discovered),
-    }
+    if discovered:
+        conn.execute("DELETE FROM meta WHERE k GLOB 'antigravity_file_v[3456]:*'")
+        meta_set_json(conn, "antigravity_roots", [tag for tag, _ in discovered])
+    return {"files": total_files, "events": total_events, "sessions": total_sessions,
+            "excluded": 0, "roots": len(discovered)}

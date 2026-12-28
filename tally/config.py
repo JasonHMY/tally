@@ -1,11 +1,13 @@
 """Configuration, timezone handling, model normalization, and hot-reloadable pricing."""
 
 import datetime as dt
+import functools
 import json
 import math
 import os
 import re
 import threading
+import time
 from pathlib import Path
 
 try:
@@ -13,7 +15,7 @@ try:
 except ImportError:  # Python < 3.9
     zoneinfo = None
 
-VERSION = "2.4"
+VERSION = "2.5.3"
 
 _PKG_DIR = Path(__file__).resolve().parent
 _ASSETS = _PKG_DIR / "_assets"
@@ -189,7 +191,8 @@ PRICES_LOCK = threading.RLock()
 SUBS_LOCK = threading.Lock()
 
 _PRICES_SIG = None
-_PRICES_DATA = {"providers": {}, "models": {}, "aliases": {}}
+_PRICE_SECTIONS = ("providers", "models", "aliases", "fx", "peak")
+_PRICES_DATA = {key: {} for key in _PRICE_SECTIONS}
 _HUB_PRICES = None
 _PRICE_CACHE = {}
 
@@ -443,13 +446,9 @@ def _file_sig(path):
 
 
 def _merge_prices(base, override):
-    merged = {
-        "providers": dict(base.get("providers") or {}),
-        "models": dict(base.get("models") or {}),
-        "aliases": dict(base.get("aliases") or {}),
-    }
+    merged = {section: dict(base.get(section) or {}) for section in _PRICE_SECTIONS}
     if isinstance(override, dict):
-        for section in ("providers", "models", "aliases"):
+        for section in _PRICE_SECTIONS:
             extra = override.get(section)
             if isinstance(extra, dict):
                 merged[section].update(extra)
@@ -557,113 +556,117 @@ def subscription_by_id(sub_id):
 # Model normalization, provider inference & pricing
 # --------------------------------------------------------------------------
 
-_CLAUDE_RE = re.compile(r"(opus|sonnet|haiku|fable)[ -](\d+)(?:[.-](\d{1,2})(?!\d))?")
+_CLAUDE_RE = re.compile(r"(?:claude[- ])?(opus|sonnet|haiku|fable|mythos)[ -](\d{1,2})(?!\d)(?:[.-](\d{1,2})(?!\d))?")
 _GPT_RE = re.compile(r"gpt[ -](\d+)(?:[.-](\d+))?[ -](sol|astra|terra|luna)")
+_GROK_RE = re.compile(r"(?:cursor[- ])?grok[- ]4[.-]([567])(?:[- ](?:build|fast|latest|thinking|low|medium|high|xhigh|max|\d{6,}))*(?: ?\([a-z]+\))?")
+# A version is the whole number: 3.1 is not 3.10.
+_GEMINI_RE = re.compile(r"gemini[- ](\d)[.-](\d)(?!\d)[- ](flash[- ]lite|flash|pro)")
+_GEMINI_CODE_RE = re.compile(r"gemini[- ](?:4[- ])?(neon|helium|hydrogen|argon|carbon)(?![a-z0-9])")
+# Names that are one model each. Only a date, an effort or a mode may follow: a longer name is another model.
+_OWN_NAMES = {name: name for name in ("composer-2.5-fast", "composer-2.5", "deepseek-v4.1-flash", "deepseek-v4-pro",
+                                      "k3.1-pro", "glm-5.3", "minimax-m3.1-flash", "big-pickle", "beam-free")}
+_OWN_NAMES.update({"kimi-k3.1-pro": "k3.1-pro", "deepseek-flash": "deepseek-v4.1-flash"})
+
+
+def _only_mode(tail):
+    """True when what follows a model's name says only how or when it ran: "-mini" or "-pro" is another model."""
+    tail = re.sub(r"-v\d+(:\d+)?|20\d\d-\d\d-\d\d|\d\d-20\d\d|(?<=preview)-\d\d-\d\d|(?<=exp)-\d\d-\d\d", "", tail)
+    words = _WORDS | EFFORTS | {"1m", "exp", "agy"}  # "agy": run by the Antigravity CLI
+    return all(t in words or re.fullmatch(r"\d{3,}|\d{1,3}k", t) for t in re.split(r"[-_ ()\[\]@:]+", tail) if t)
+
+
+# What may stand before a model's name: who serves it, and from which region. Anything else is another model.
+_SERVED_BY = re.compile(r"^(?:(?:us|eu|apac|au|jp|global)\.)?(?:(?:anthropic|amazon|meta|mistral|deepseek|qwen|google|openai)\.)?")
+
+
+def _own_names():
+    """The names the user set a price of their own for: they stay as written."""
+    return _listed(("own",), lambda _: frozenset((price_overrides() or {}).get("models") or ()))
 
 
 def canonical_model(raw):
-    """Map raw model display names and versioned/effort-suffixed IDs to canonical IDs."""
-    s = (raw or "").strip()
+    """Map raw model display names and versioned/effort-suffixed IDs to canonical IDs. Only the decorations tools put
+    around a name are taken off: a name that says anything else stays as it is, and so finds no price."""
+    s = _SPEED_MARK.sub("", (raw or "").strip()).strip()  # "[fast]" is how it ran, speed_of reads it from raw_model
     if not s:
         return "unknown"
+    if s in _own_names():
+        return s
     low = s.lower()
+    bare = _SERVED_BY.sub("", low.rsplit("/", 1)[-1])
 
-    # Anthropic Claude family: "claude-opus-5-6", "Claude Opus 5.6 (High)", "claude-opus-5-20260801"
-    m = _CLAUDE_RE.search(low)
-    if m:
+    found = _tier_ending(bare)  # "gpt-5.4-fast" is gpt-5.4; speed_of reads the tier from raw_model
+    if found:
+        return found[0]
+
+    # Anthropic Claude family: "claude-opus-5-6", "Claude Opus 5.6 (High)", "us.anthropic.claude-opus-5-20260801-v1:0"
+    m = _CLAUDE_RE.match(bare)
+    if m and _only_mode(bare[m.end():]):
         return "-".join(["claude"] + [part for part in m.groups() if part])
-    if "sonnet" in low:
-        if "3.7" in low or "3-7" in low:
-            return "claude-3-7-sonnet"
-        if "3.5" in low or "3-5" in low:
-            return "claude-3-5-sonnet"
+    m = re.match(r"(?:claude[- ])?(?:3[.-]([57])[- ]sonnet|sonnet[- ]3[.-]([57])(?!\d))", bare)
+    if m and _only_mode(bare[m.end():]):
+        return "claude-3-%s-sonnet" % (m[1] or m[2])
 
-    # Google Gemini / Antigravity family
-    if "orchestrator" in low:
-        if "neon" in low:
-            return "gemini-pro-orchestrator-neon"
-        if "argon" in low:
-            return "gemini-pro-orchestrator-argon"
-        return "gemini-pro-orchestrator"
-    if "flash-worker" in low:
+    # Google Gemini / Antigravity family, and Antigravity's own names
+    m = re.match(r"gemini[- ]pro[- ]orchestrator(?:[- ](neon|argon|carbon))?|orchestrator \((neon|argon|carbon)\)", bare)
+    if m and _only_mode(bare[m.end():]):
+        which = m[1] or m[2]
+        return "gemini-pro-orchestrator" + ("-" + which if which in ("neon", "argon") else "")
+    m = re.match(r"(?:gemini-)?flash-worker", bare)
+    if m and _only_mode(bare[m.end():]):
         return "gemini-flash-worker"
-    if "gemini" in low:
-        if "neon" in low:
-            return "gemini-4-neon"
-        if "helium" in low:
-            return "gemini-4-helium"
-        if "hydrogen" in low:
-            return "gemini-4-hydrogen"
-        if "argon" in low:
-            return "gemini-4-argon"
-        if "carbon" in low:
-            return "gemini-4-carbon"
-        if "3.8" in low or "3-8" in low:
-            return "gemini-3.8-flash"
-        if "2.5" in low and "flash-lite" in low:
-            return "gemini-2.5-flash-lite"
-        if "2.5" in low and "flash" in low:
-            return "gemini-2.5-flash"
-        if "2.5" in low and "pro" in low:
-            return "gemini-2.5-pro"
-        if "2.0" in low and "flash" in low:
-            return "gemini-2.0-flash"
-        if "3.1" in low and "pro" in low:
-            return "gemini-3.1-pro"
+    m = _GEMINI_CODE_RE.match(bare)
+    if m and _only_mode(bare[m.end():].replace("-trial", "")):
+        return "gemini-4-" + m[1]
+    m = _GEMINI_RE.match(bare)
+    if m and _only_mode(bare[m.end():]):
+        name = "gemini-%s.%s-%s" % (m[1], m[2], m[3].replace(" ", "-"))
+        if name in ("gemini-3.8-flash", "gemini-3.1-pro", "gemini-2.5-pro", "gemini-2.5-flash",
+                    "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+            return name
 
-    # Devin / Cognition models (preserve SWE-2.1, SWE-2.1 Ultrafast, and SWE-2 Flash separately from SWE-2!)
-    if "swe-2.1" in low or "swe-2-1" in low or "swe 2.1" in low:
-        if "lightning" in low or "ultrafast" in low:
-            return "swe-2.1-ultrafast"
-        return "swe-2.1"
-    if "swe-2" in low or "swe 2" in low:
-        if "flash" in low:
-            return "swe-2-flash-max" if "max" in low else "swe-2-flash-medium"
-        return "swe-2-max" if "max" in low else "swe-2-high"
-    if "compactor" in low or low == "compactor-luna" or ("luna" in low and "gpt-" not in low and "gpt " not in low):
+    # Devin / Cognition models (SWE-2.1, its Ultrafast and SWE-2 Flash are apart from SWE-2)
+    m = re.match(r"swe[- ]2([.-]1)?(?![a-z0-9]|[.-]\d)", bare)
+    if m:
+        tail = bare[m.end():]
+        flash = bool(re.match(r"[- ]flash\b", tail))
+        if _only_mode(re.sub(r"^[- ]flash\b", "", tail)):
+            if m[1]:
+                return "swe-2.1-ultrafast" if re.search("ultrafast|lightning", tail) else "swe-2.1"
+            if flash:
+                return "swe-2-flash-max" if "max" in tail else "swe-2-flash-medium"
+            return "swe-2-max" if "max" in tail else "swe-2-high"
+    m = re.match(r"compactor(?:-luna| \(luna\))?", bare)
+    if m and _only_mode(bare[m.end():]):
         return "compactor-luna"
-    if "summarizer" in low:
+    m = re.match(r"summarizer", bare)
+    if m and _only_mode(bare[m.end():]):
         return "summarizer"
 
     # OpenAI / Codex models (handles both 6.2 and 6-2 hyphenated IDs from Devin)
-    m = _GPT_RE.search(low)
+    m = _GPT_RE.match(bare)
     if m:
         major, minor, tier = m.groups()
         # Only an effort, a mode or a date may follow: "gpt-6-astra-mini" is another model.
         name = "gpt-%s%s-%s" % (major, "." + minor if minor else "", tier)
-        rest = re.sub(r" ?\((?:%s)\)" % "|".join(EFFORTS), "", low[m.end():])
-        if _same_model(name, low[:m.start()] + name + rest):
+        rest = re.sub(r" ?\((?:%s)\)" % "|".join(EFFORTS), "", bare[m.end():])
+        if _same_model(name, name + rest):
             return name
-    if "auto-review" in low:
+    m = re.match(r"(?:codex-)?auto-review", bare)
+    if m and _only_mode(bare[m.end():]):
         return "codex-auto-review"
 
     # xAI / GrokBot / Cursor Grok models
     if low.startswith("grok-bot-"):
         return low
-    if "grok-4.7" in low or "grok 4.7" in low:
-        return "grok-4.7"
-    if "grok-4.6" in low or "grok 4.6" in low:
-        return "grok-4.6"
-    if "grok-4.5" in low or "grok 4.5" in low:
-        return "grok-4.5"
+    m = _GROK_RE.fullmatch(bare)
+    if m:
+        return "grok-4." + m[1]
 
     # Cursor Composer / DeepSeek / Kimi / OpenCode / GLM / MiniMax
-    if low.startswith("composer-2.5"):
-        return "composer-2.5"
-    if "deepseek-v4.1-flash" in low or low == "deepseek-flash" or low.endswith("/deepseek-flash"):
-        return "deepseek-v4.1-flash"
-    if "deepseek-v4-pro" in low:
-        return "deepseek-v4-pro"
-    if "k3.1-pro" in low or "k3-1-pro" in low:
-        return "k3.1-pro"
-    if "glm-5.3" in low:
-        return "glm-5.3"
-    if "minimax-m3.1-flash" in low:
-        return "minimax-m3.1-flash"
-    if "big-pickle" in low:
-        return "big-pickle"
-    if "beam-free" in low:
-        return "beam-free"
+    for name, model in _OWN_NAMES.items():
+        if bare.startswith(name) and _same_model(name, bare, _GUESS_WORDS):
+            return model
 
     return s
 
@@ -732,73 +735,227 @@ def effort_of(model, raw):
     return word if word in EFFORTS else ""
 
 
+# Who made a model, by the start of its name. A tool that talks to many of them says its own maker for all.
+_MAKERS = tuple((maker, re.compile(start)) for maker, start in (
+    ("anthropic", "claude-"), ("google", "gemini-"), ("openai", r"gpt-|codex-|o[134](?:-|$)"), ("xai", ".*grok"),
+    ("deepseek", "deepseek"), ("moonshot", r"kimi|moonshot|k[23](?:[.-]|$)"), ("zhipu", "glm-"), ("minimax", "minimax"),
+    ("stepfun", "step-"), ("qwen", "qwen"), ("bytedance", "doubao|dola-|seed-|豆包"), ("tencent", r"hy\d|hy-|hunyuan|混元"),
+    ("xiaomi", "mimo"), ("meituan", "longcat"), ("baidu", "ernie"), ("01ai", "yi-"), ("iflytek", "spark-"),
+    ("sensetime", "sensenova"), ("mistral", "mistral|devstral|codestral|magistral|ministral|mixtral|pixtral"),
+    ("meta", "muse-|llama"), ("cohere", "command-"), ("amazon", r"(?:amazon\.)?nova-"), ("microsoft", "mai-|phi-"),
+    ("nvidia", "nemotron"), ("inception", "mercury"), ("sakana", "fugu"), ("reka", "reka-"),
+    ("devin", "swe-2|compactor-luna$|summarizer$"), ("opencode", "big-pickle$|beam-free$"),
+    ("cursor", "composer-|default$|github_bugbot$"),
+))
+
+
 def infer_provider(model, fallback="unknown"):
     """Deterministically infer the underlying model vendor from canonical model ID."""
-    low = (model or "").strip().lower()
+    low = (model or "").strip().lower().rsplit("/", 1)[-1]
     if not low or low == "unknown":
         return fallback or "unknown"
-    if low.startswith("claude-"):
-        return "anthropic"
-    if low.startswith("gemini-"):
-        return "google"
-    if low.startswith("gpt-") or low.startswith("codex-") or low.startswith("o1") or low.startswith("o3") or low.startswith("o4"):
-        return "openai"
-    if low.startswith("grok-") or "grok" in low:
-        return "xai"
-    if low.startswith("deepseek-"):
-        return "deepseek"
-    if low.startswith("k3.") or low.startswith("k3-") or low.startswith("kimi-"):
-        return "moonshot"
-    if low.startswith("glm-"):
-        return "zhipu"
-    if low.startswith("minimax-"):
-        return "minimax"
-    if low.startswith("step-"):
-        return "stepfun"
-    if low.startswith("qwen"):
-        return "qwen"
-    if low.startswith("mistral") or low.startswith("devstral") or low.startswith("codestral") or low.startswith("magistral"):
-        return "mistral"
-    if low.startswith("swe-2") or low in ("compactor-luna", "summarizer"):
-        return "devin"
-    if low in ("big-pickle", "beam-free"):
-        return "opencode"
-    if low.startswith("composer-") or low in ("default", "github_bugbot"):
-        return "cursor"
-    return fallback or "unknown"
+    return next((maker for maker, start in _MAKERS if start.match(low)), fallback or "unknown")
 
 
-def _same_model(known, name):
+# What may follow a name of the price list without making it another model's. The speed is not among them for a price:
+# "-fast" is often another price, and speed_of says when it is the same model's.
+_WORDS = _EFFORT_OR_MODE_TOKENS | {"preview", "latest"}
+_GUESS_WORDS = _WORDS - {"fast", "ultrafast", "lightning"} | {"1m"}
+
+
+def _same_model(known, name, words=_WORDS):
     """True when `name` is `known` plus only a date, an effort or a mode: never a different version."""
     head, found, tail = name.partition(known)
     if not found or (head and head[-1].isalnum()):
         return False
+    tail = re.sub(r"^-20\d\d-\d\d-\d\d(?!\d)", "", tail)
     tokens = [t for t in re.split(r"[-_ ()\[\]@:]+", tail) if t]
-    return (not tail or not tail[0].isalnum()) and all(
-        t in _EFFORT_OR_MODE_TOKENS or t in ("preview", "latest") or (t.isdigit() and len(t) >= 6) for t in tokens
-    )
+    return (not tail or not tail[0].isalnum()) and all(t in words or (t.isdigit() and len(t) >= 6) for t in tokens)
 
 
-# A request with a prompt over a model's limit costs more as a whole: `long` in prices.json.
-# Every limit in use must be listed here; rows are grouped by how many of them their prompt exceeds.
-LONG_STEPS = (100_000, 272_000)
+RATE_KEYS = ("input", "output", "cache_read", "cache_write", "cache_write_1h")
+_HOUR_MS, _DAY_MS = 3_600_000, 86_400_000
 
 
-def long_tier(prompt_tokens):
-    return sum(prompt_tokens > step for step in LONG_STEPS)
+@functools.lru_cache(maxsize=None)
+def moment(text):
+    """ "2027-01-01T00:00:00-08:00" in epoch milliseconds."""
+    return int(dt.datetime.fromisoformat(text).timestamp() * 1000)
+
+
+def long_steps_of(part):
+    """The higher prices of long prompts in a price or in a change of it, shortest first. One may stand alone."""
+    long = part.get("long")
+    return long if isinstance(long, list) else [long] if long else []
+
+
+def _listed(key, make):
+    """Something that is made of the whole price list, until the list changes."""
+    with PRICES_LOCK:
+        prices = get_prices()
+        found = _PRICE_CACHE.get(key)
+        if found is None:
+            found = _PRICE_CACHE[key] = make(prices)
+        return found
+
+
+def _parts(prices):
+    return [part for price in prices.get("models", {}).values() for part in (price, *price.get("changes", []))]
+
+
+def price_names():
+    """Every name the list has a price for, as it is written there, with that price."""
+    def make(prices):
+        models = prices.get("models", {})
+        found = {name: models[key] for name, key in prices.get("aliases", {}).items() if key in models}
+        return dict(found, **models)
+
+    return _listed(("exact",), make)
+
+
+def listed_price(model):
+    """The entry of the price list a model is charged by, or None."""
+    return _base_price(model)
+
+
+def steps_of(price):
+    """The prompt sizes over which this model ever costs more."""
+    return tuple(sorted({s["over"] for part in (price, *price.get("changes", [])) for s in long_steps_of(part)}))
+
+
+def two_caches(price):
+    """Whether a cached token of this model has one price or another by whether the cache was asked for by name."""
+    return any("explicit_read" in part for part in (price, *long_steps_of(price)))
+
+
+def long_steps():
+    """Every prompt size over which some model costs more: rows are grouped by the last of them that they pass."""
+    return _listed(("steps",), lambda prices: tuple(sorted({s["over"] for part in _parts(prices) for s in long_steps_of(part)})))
+
+
+def change_moments():
+    """Every moment from which some price differs."""
+    return _listed(("moments",), lambda prices: tuple(sorted({moment(p["from"]) for p in _parts(prices) if "from" in p})))
+
+
+def peak_times():
+    """(UTC hours, days since 1970 that are holidays) of the makers who charge less outside of them."""
+    def make(prices):
+        peak = prices.get("peak") or {}
+        hours = tuple(h for first, end in peak.get("hours_utc", []) for h in range(first, end))
+        days = set()
+        for first, last in peak.get("holidays", []):
+            start, stop = (dt.date.fromisoformat(d).toordinal() - 719163 for d in (first, last))  # 719163: 1970-01-01
+            days.update(range(start, stop + 1))
+        return hours, tuple(sorted(days))
+
+    return _listed(("peak",), make)
+
+
+def off_peak(ms):
+    """Not Monday to Friday in the peak hours of UTC, or a holiday."""
+    hours, holidays = peak_times()
+    day = ms // _DAY_MS
+    return bool(hours) and not (1 <= (day + 4) % 7 <= 5 and ms // _HOUR_MS % 24 in hours and day not in holidays)
+
+
+_SPEED_MARK = re.compile(r"\[(fast|ultrafast|flex)\]$", re.I)
+_SPEED_NAME = re.compile(r"[- ](fast|ultrafast|flex|priority)$", re.I)
+
+
+def _tier_ending(name):
+    """(model, price) when `name` is an OpenAI model on the list and, as a plain ending, a tier the list sells for it.
+    A name the list has itself is that model."""
+    m = _SPEED_NAME.search(name)
+    if not m or name.lower().replace(".", "-") in _listed(("names",), _names):
+        return None
+    price = _base_price(name[:m.start()])
+    tier = m[1].lower()
+    if not price or ("fast" if tier == "priority" else tier) not in price:
+        return None
+    key = next(k for k, v in get_prices()["models"].items() if v is price)
+    return (key, price) if key.startswith("gpt-") else None
+
+
+def speed_of(model, raw):
+    """"fast", "ultrafast" or "flex" when the call ran so: marked "[fast]" by the reader, or, for Claude and GPT, part
+    of the name asked for. SPEED_SQL in analytics says the same."""
+    found = _SPEED_MARK.search(raw or "")
+    if not found and model.startswith(("claude-", "gpt-")):
+        found = _SPEED_NAME.search(raw or "")
+    tier = found[1].lower() if found else ""
+    if tier in ("flex", "priority") and not found[0].startswith("["):  # only OpenAI sells these by that name
+        tier = ("fast" if tier == "priority" else tier) if model.startswith("gpt-") else ""
+    return tier
 
 
 def known_model(name):
     """The model on the price list with exactly this name, or None. price_for also takes what only looks like one."""
     prices = get_prices()
-    key = prices.get("aliases", {}).get(name, name)
-    return key if key in prices.get("models", {}) else None
+    models = prices.get("models", {})
+    key = name if name in models else prices.get("aliases", {}).get(name, name)
+    return key if key in models else None
 
 
-def price_for(model, tier=0):
+def _in_time(price, at):
+    """The price as it was at `at` (epoch milliseconds), or as it is now."""
+    changes = price.get("changes")
+    if changes:
+        at = time.time() * 1000 if at is None else at
+        price = dict(price)
+        for change in changes:  # in the order of their days
+            if at >= moment(change["from"]):
+                price.update(change)
+    return price
+
+
+def _rates(price, prompt, at, speed, off, wrote=False, read=True):
+    """What a million tokens of each kind cost, in dollars. `wrote` and `read`: the call wrote to the cache, read from
+    it. "assumed" says that what this call is charged rests on an assumption."""
+    held = _in_time(price, at)
+    step = held
+    for longer in long_steps_of(held):
+        if prompt > longer["over"]:
+            step = longer
+    factor = step.get(speed, held.get(speed, 1)) if speed else 1
+    if off:
+        factor *= held.get("offpeak", 1)
+    currency = held.get("currency", "USD")
+    if currency != "USD":
+        factor /= get_prices()["fx"][currency]["per_usd"]
+    # No price of its own for the cache: the makers bill those tokens as ordinary input.
+    inp = step.get("input", 0)
+    rates = {"input": inp, "output": step.get("output", 0)}
+    # A write says the cache was asked for by name. Without one nobody knows which cache was read: the one that needs
+    # nothing set is taken, and marked.
+    either = "explicit_read" in step
+    rates["cache_read"] = step["explicit_read"] if either and wrote else step.get("cache_read", inp)
+    rates["cache_write"] = step.get("cache_write", inp)
+    rates["cache_write_1h"] = step.get("cache_write_1h", rates["cache_write"])
+    if factor != 1:
+        rates = {key: value * factor for key, value in rates.items()}
+    doubt = read and ("cache_read" in held.get("doubt", ()) or (either and not wrote))
+    rates.update(label=price.get("label"), assumed=bool(held.get("assumed") or step.get("assumed") or doubt))
+    return rates
+
+
+def price_for(model, prompt=0, at=None, speed="", off=False, wrote=False, read=True):
+    """The rates of one call: its prompt size, its time (None: now), its speed, whether it was off the peak, and whether
+    it wrote to the cache and read from it."""
     price = _base_price(model)
-    long = price.get("long") if price and tier else None
-    return long if long and long["over"] <= LONG_STEPS[tier - 1] else price
+    return _rates(price, prompt, at, speed, off, wrote, read) if price else None
+
+
+def _names(prices):
+    """Every name of the price list, written one way."""
+    names = {}
+    for name, key in [*prices.get("aliases", {}).items(), *((key, key) for key in prices.get("models", {}))]:
+        if key in prices.get("models", {}):
+            names[name.lower().replace(".", "-")] = key
+    return names
+
+
+_MAKER_HEAD = re.compile(r"(?:(?:us|eu|apac|global|anthropic|amazon|meta|mistral|deepseek|qwen|google|openai)-)*")
 
 
 def _base_price(model):
@@ -808,23 +965,24 @@ def _base_price(model):
         if cached is not _PRICE_CACHE:
             return cached
         models = prices.get("models", {})
-        key = prices.get("aliases", {}).get(model, model)
+        name = _SPEED_MARK.sub("", model).strip()
+        key = name if name in models else prices.get("aliases", {}).get(name, name)
         if key not in models:
-            short = model.split("/")[-1]
-            if short in models:
-                key = short
-        if key not in models:
-            lowered = model.lower()
-            known = [candidate for candidate in models if _same_model(candidate.lower(), lowered)]
-            if known:
-                key = max(known, key=len)
+            names = _listed(("names",), _names)
+            short = name.rsplit("/", 1)[-1].lower().replace(".", "-")
+            key = names.get(name.lower().replace(".", "-")) or names.get(short)
+            if key is None:
+                near = [n for n in names if _same_model(n, short, _GUESS_WORDS) and _MAKER_HEAD.fullmatch(short.partition(n)[0])]
+                key = names[max(near, key=len)] if near else None
         price = models.get(key)
+        if price is None:
+            price = (_tier_ending(short) or (None, None))[1]
         _PRICE_CACHE[model] = price
         return price
 
 
 def model_label(model):
-    price = price_for(model)
+    price = _base_price(model)
     if price and price.get("label"):
         return price["label"]
     return MODEL_LABELS.get(model, model)
@@ -834,14 +992,11 @@ def model_rates(model_id):
     price = price_for(model_id)
     if not price:
         return None
-    return {
-        "input": price["input"],
-        "output": price["output"],
-        "cache_read": price["cache_read"],
-        "cache_write": price["cache_write"],
-        "cache_write_1h": price.get("cache_write_1h", price["cache_write"]),
-        "assumed": bool(price.get("assumed")),
-    }
+    price.pop("label")
+    currency = _base_price(model_id).get("currency", "USD")
+    if currency != "USD":
+        price["fx"] = dict(get_prices()["fx"][currency], currency=currency)
+    return price
 
 
 def _parse_rate(value, field, default=None):
@@ -861,7 +1016,44 @@ def _parse_rate(value, field, default=None):
 
 
 def _follow(old, new, key, value):
-    return round(value * new[key] / old[key], 6) if old.get(key) else value
+    """A rate the page does not ask for, after the one it belongs to changed from old to new."""
+    if new[key] == old[key]:
+        return value
+    return round(value * new[key] / old[key], 6) if old[key] else new[key]
+
+
+def _scaled(part, old, new, own):
+    """A long prompt's price or a later day's, after the price of now was changed: in the same proportion, and zero stays
+    zero. `own` are the rates the entry now says itself: one that `part` left to input has to be said there too."""
+    found = dict(part)
+    for key, value in part.items():
+        if key in RATE_KEYS:
+            found[key] = _follow(old, new, "cache_write" if key == "cache_write_1h" else key, value)
+    for key in ("cache_read", "cache_write"):
+        if key in own and key not in part and "input" in part and new[key] != old[key]:
+            found[key] = _follow(old, new, key, part["input"])
+    if part.get("long"):
+        steps = [_scaled(step, old, new, own) for step in long_steps_of(part)]
+        found["long"] = steps if isinstance(part["long"], list) else steps[0]
+    return found
+
+
+def _in_dollars(price):
+    """The entry with all its rates in dollars, as a price set on the page is."""
+    currency = price.get("currency", "USD")
+    if currency == "USD":
+        return dict(price)
+    per = get_prices()["fx"][currency]["per_usd"]
+
+    def convert(part):
+        found = {k: v / per if k in RATE_KEYS else v for k, v in part.items() if k != "currency"}
+        if part.get("long"):
+            found["long"] = [convert(step) for step in long_steps_of(part)]
+        if part.get("changes"):
+            found["changes"] = [convert(change) for change in part["changes"]]
+        return found
+
+    return convert(price)
 
 
 def save_model_price(body, persist=None):
@@ -873,6 +1065,8 @@ def save_model_price(body, persist=None):
     if not isinstance(raw_model, str) or not raw_model.strip():
         raise ValueError("model required")
     model_id = raw_model.strip()
+    if len(model_id) > 200 or not model_id.isprintable():  # it is written into queries, see analytics.by_model
+        raise ValueError("model name too long or not printable")
 
     inp = _parse_rate(body.get("input"), "input")
     out = _parse_rate(body.get("output"), "output")
@@ -884,30 +1078,50 @@ def save_model_price(body, persist=None):
 
     with PRICES_LOCK:
         merged_now = get_prices()
-        existing = (merged_now.get("models") or {}).get(model_id) or _base_price(model_id) or {}
+        existing = (merged_now.get("models") or {}).get(model_id) or _base_price(model_id)
         override = dict(price_overrides() or {})
         models = override["models"] = dict(override.get("models") or {})
+        new = {"input": inp, "output": out, "cache_read": cr, "cache_write": cw}
+        if existing:
+            # The page asks for the four prices of now. Everything else follows the one it belongs to, so that a price
+            # saved as it is changes no cost: long prompts, other days, the hour of writing.
+            existing = _in_dollars(existing)
+            old = _rates(existing, 0, None, "", False)
+            entry = dict(existing)
+            changes = existing.get("changes", [])
+            for key, value in new.items():
+                if value == old[key] or (key not in existing and value == new["input"]):
+                    continue  # as it was, or still no price of its own: the cache goes on following input
+                later = any(key in change for change in changes)
+                entry[key] = _follow(old, new, key, existing.get(key, old[key])) if later else value
+            if "cache_write_1h" in existing:
+                entry["cache_write_1h"] = _follow(old, new, "cache_write", existing["cache_write_1h"])
+            own = set(entry) & set(RATE_KEYS)
+            if existing.get("long"):
+                entry["long"] = _scaled({"long": existing["long"]}, old, new, own)["long"]
+            if changes:
+                entry["changes"] = [_scaled(change, old, new, own) for change in changes]
+            # One price of one's own for cached tokens is the price of both caches, and nothing about it is a guess.
+            if new["cache_read"] != old["cache_read"]:
+                for part in (entry, *long_steps_of(entry)):
+                    part.pop("explicit_read", None)
+                    part.pop("doubt", None)
+            for step in long_steps_of(entry):
+                step.pop("assumed", None)
+            if any(new[key] != old[key] for key in new):
+                entry.pop("source", None)  # it is the user's price now
+                entry.pop("read", None)
+        else:
+            entry = dict(new)
+        if has_cw1:
+            entry["cache_write_1h"] = cw1
         raw_label = body.get("label")
         if isinstance(raw_label, str) and raw_label.strip():
-            label = raw_label.strip()
-        else:
-            label = existing.get("label") or MODEL_LABELS.get(model_id, model_id)
-
-        entry = {
-            "label": label,
-            "input": inp,
-            "output": out,
-            "cache_read": cr,
-            "cache_write": cw,
-        }
-        if has_cw1 or "cache_write_1h" in existing:
-            # The page asks for four prices. The others follow the one they belong to: unchanged as long as it is.
-            entry["cache_write_1h"] = cw1 if has_cw1 else _follow(existing, entry, "cache_write", existing["cache_write_1h"])
-        if existing.get("long"):
-            entry["long"] = {
-                key: value if key == "over" else _follow(existing, entry, "cache_write" if key == "cache_write_1h" else key, value)
-                for key, value in existing["long"].items()
-            }
+            entry["label"] = raw_label.strip()
+        elif not entry.get("label"):
+            entry["label"] = MODEL_LABELS.get(model_id, model_id)
+        label = entry["label"]
+        entry.pop("assumed", None)
         if assumed:
             entry["assumed"] = True
 

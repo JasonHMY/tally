@@ -1,0 +1,8 @@
+{
+  "tool": "codex",
+  "tokens": 24,
+  "why": "Identical last usage is new work when the total advances from 12 to 24.",
+  "source": [
+    "https://github.com/openai/codex/blob/8eb11e410dab255ba2cb9ab4545b73e4805a3e1a/codex-rs/protocol/src/protocol.rs#L2662-L2734"
+  ]
+}

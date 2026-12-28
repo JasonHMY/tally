@@ -16,7 +16,7 @@ function patchNode(from, to) {
   for (const { name, value } of to.attributes) if (from.getAttribute(name) !== value) from.setAttribute(name, value);
   const { value } = to; // read first: patching moves the options out of it
   patchChildren(from, to);
-  if (from.matches("input, select") && from !== document.activeElement && from.dataset.own === undefined) {
+  if (from.matches("select") || (from.matches("input") && from !== document.activeElement && from.dataset.own === undefined)) {
     if (from.value !== value) from.value = value;
     if (from.type === "checkbox") from.checked = to.hasAttribute("checked");
   }

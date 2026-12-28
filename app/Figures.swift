@@ -71,11 +71,17 @@ extension Calls.Call {
 extension Of where Who == Overview.Model {
     /// Some of its calls can have come with a price and others not.
     var lacksPrice: Bool { !who.priced || sum.unpriced > 0 }
+    /// And somebody can set one.
+    var wantsPrice: Bool { who.id != ModelName.none && lacksPrice }
 }
 
 extension Sum {
     /// Speed without a known first output has the waiting in it.
     var waits: Bool { times[1] == 0 && times[5] > 0 }
+}
+
+extension [Shown.Item] {
+    var figures: [Figure] { compactMap { Figure(rawValue: $0.id) } }
 }
 
 /// A bar of the chart: an hour, a day, or as many days as it takes to tell them apart.

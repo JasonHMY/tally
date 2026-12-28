@@ -10,6 +10,7 @@ const mix = (a, b, k) => a + (b - a) * k;
 let target = null; // what was drawn last
 let from = null;
 let clock = null;
+let flat = false; // whether the two large figures stand beside each other. They stay so while they pass longer numbers
 
 /* A mark is [middle, width, lower edge, upper edge], and there are as many for each bar as there are colours. */
 function startOf(old, next) {
@@ -45,6 +46,7 @@ function current() {
 }
 
 function put(view, { plot, figures }) {
+  view.querySelectorAll(".two").forEach((x) => x.classList.toggle("flat", flat && progress() < 1));
   if (plot) view.querySelectorAll(".marks path").forEach((path, i) => path.setAttribute("d", plot.path(plot.marks, i)));
   if (plot) view.querySelectorAll(".plot circle").forEach((dot) => dot.setAttribute("cy", plot.marks[dot.dataset.mark][2]));
   view.querySelectorAll(".figures b").forEach((b, i) => {
@@ -77,6 +79,8 @@ export function flow(view, fresh = false) {
     clock?.cancel();
     // Only a clock. The browser keeps it, so it stands still with the page.
     clock = resized ? null : view.animate([], { duration: MOVE + LATE });
+    const two = [...view.querySelectorAll(".two > *")].filter((x) => x.matches("button, div"));
+    flat = two.every((x) => x.offsetTop === two[0].offsetTop);
     const mine = clock;
     if (mine) requestAnimationFrame(function step() {
       if (clock !== mine) return;

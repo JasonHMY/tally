@@ -9,7 +9,7 @@ Counted on your own machine, from the logs that are already there.</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/overview-dark.webp" />
-  <img alt="The overview: cost per day and model over a week (made-up data)" src="./docs/screenshots/overview-light.webp" />
+  <img alt="The overview: total tokens and API value, daily trend, a few companies, and the rest one click away (made-up data)" src="./docs/screenshots/overview-light.webp" />
 </picture>
 
 ## Start
@@ -46,11 +46,14 @@ A laptop, a desktop, a server: each has its own logs, and none knows what the ot
 
 ## What it shows
 
-- **Overview**: cost, tokens, speed and time to the first token, by hour or day, for each company and model.
+The Overview starts quiet: the total (tokens and API value), the trend over time, a few companies, and the rest one click away. Click a company to expand its models, or open any full page from the rows beside it (you can also pin any part onto the Overview in Settings):
+
+- **Overview**: tokens, API value, speed, and time to the first token, by hour or day, for each company and model.
 - **Limits**: what is left of each plan, when it starts again, and whether it will last until then at this pace. For Claude Code and Codex by itself; for others where [T3 Code](https://github.com/pingdotgg/t3code) or [CodexBar](https://github.com/steipete/CodexBar) runs on the same machine.
-- **Models**: the model ID each answer was signed with.
+- **Models**: each model's usage and the exact model ID each answer was signed with.
 - **Sessions** and **Calls**: which conversation and project used how much, down to the single request.
 - **Cache**: how much of the input came from the cache, and what the rest costs.
+- **Machines** and **Tools**: usage per machine and per tool, plus a live list of which tools can be read.
 
 ### The exact model
 
@@ -80,40 +83,65 @@ What is left of your plans and what you have used, as widgets on the home screen
 
 English, 简体中文, 繁體中文, 日本語, 한국어, Español, Français, Deutsch, Português (Brasil) and Русский, in the page and in the apps, with numbers and dates as each of them writes them. The page starts in the language of your browser. [Correcting or adding one](./CONTRIBUTING.md#languages).
 
+## How it counts
+
+Tokens are the sum of uncached input, cache read, cache write, and output (with reasoning counted inside output).
+Streaming copies, forks, resumed sessions, restarted counters, and duplicates across tools or machines are deduplicated so each call counts once.
+Cost uses official API list prices per call, except where a tool reports a provider-billed cost directly; see [How Tally Counts](./docs/counting.md) for every rule and a 30-case comparison with other trackers.
+
 ## Prices
 
-The cost is what the same tokens would cost at the providers' API prices, not what your subscription charges. Prices are in [`prices.json`](./prices.json), in dollars per million tokens, and can be changed on the page. A model without a price is shown as such and never counted as free.
+The cost is what the same tokens would cost at the providers' API prices, not what your subscription charges. [`prices.json`](./prices.json) covers 231 models across 30 providers, in dollars per million tokens, each with the page it was read on and the day, and can be changed on the page. Long prompts, fast and flex modes, prices that change on a date, and DeepSeek's cheaper hours are charged call by call as the makers list them; a price published only in yuan is converted at the one dated central parity rate kept in the file. A model without a price is shown as such and never counted as free.
 
 ## Supported tools
 
-Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Copilot CLI, Grok CLI, OpenCode, Cline, Roo Code, Kilo Code, Amp, Factory Droid, Devin, Goose, Kimi Code, Qwen Code, Mistral Vibe, OpenClaw, Hermes, Pi, OMP, DS Bot and GrokBot.
+Tally reads **44 tools** from local logs (27 exact and 17 partial; 20 more are listed as unreadable in the app and in [docs/counting.md](./docs/counting.md#5-tools)):
+
+Amp, Antigravity, Auggie, Cherry Studio, Claude Code, Cline, CodeBuddy, Codex, Command Code, Copilot (VS Code), Copilot CLI, Cursor, DeepSeek Harness, Devin, DS Bot, Factory Droid, Gemini CLI, Goose, Grok, GrokBot, Hermes, iFlow CLI, Junie, Kilo CLI, Kilo Code, Kimi Code, MiCode, MiniMax Code, Mistral Vibe, Mux, OMP, Open WebUI, OpenClaw, OpenCode, Pi, Qoder, Qoder CN, Qwen Code, Roo Code, Step Code, WorkBuddy, ZCode, Zed, and Zoo Code.
 
 <details>
 <summary>Where each one's log is, and how to point Tally somewhere else</summary>
 
 | Tool | Default paths | Environment variables |
 | --- | --- | --- |
-| Claude Code | `~/.claude/projects`, `$XDG_CONFIG_HOME/claude/projects`, OpenBot's account folders | `CLAUDE_CONFIG_DIR`, `TALLY_CLAUDE_DIR` |
-| Codex | `~/.codex/sessions`, `archived_sessions` (`.jsonl`, `.zst`), OpenBot's account folders, T3 Code's samples | `CODEX_HOME`, `TALLY_CODEX_DIR` |
+| Amp | `$XDG_DATA_HOME/amp/threads/*.json` | `AMP_DATA_DIR`, `TALLY_AMP_DIRS` |
 | Antigravity | `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`, T3 ACP | `TALLY_ANTIGRAVITY_DIRS`, `T3_USERDATA_DIR` |
-| Grok CLI | `~/.grok/sessions/*/*/updates.jsonl`, OpenBot's account folders | `TALLY_GROK_DIR` |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json(l)` | `GEMINI_CLI_HOME`, `TALLY_GEMINI_DIR` |
-| Qwen Code | `~/.qwen/tmp/*/chats/session-*.json(l)` | `QWEN_CODE_HOME`, `TALLY_QWEN_DIR` |
-| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | `KIMI_CODE_HOME`, `TALLY_KIMI_DIRS` |
+| Auggie | `~/.augment/sessions-v2/**`, `~/.augment/sessions/*.json` | `AUGGIE_CODING_AGENT_DIR`, `AUGMENT_CACHE_DIR`, `TALLY_AUGGIE_DIR` |
+| Cherry Studio | `<userData>/CherryStudio/Data/{cherrystudio.sqlite,Agents/.claude/projects}` | `TALLY_CHERRYSTUDIO_DIR` |
+| Claude Code | `~/.claude/projects`, `$XDG_CONFIG_HOME/claude/projects`, Claude Desktop, OpenBot | `CLAUDE_CONFIG_DIR`, `TALLY_CLAUDE_DIR` |
+| Cline / Roo / Kilo / Zoo Code | VS Code & fork `globalStorage/*/tasks`, `~/.cline/data/sessions` | `CLINE_DATA_DIR`, `CLINE_DIR`, `TALLY_CLINE_DIRS`, `TALLY_ROO_DIRS`, `TALLY_KILO_DIRS`, `TALLY_ZOO_DIRS` |
+| CodeBuddy / WorkBuddy | `~/.codebuddy/projects`, `~/.workbuddy/projects` | `CODEBUDDY_CONFIG_DIR`, `WORKBUDDY_CONFIG_DIR`, `TALLY_CODEBUDDY_DIR`, `TALLY_WORKBUDDY_DIR` |
+| Codex | `~/.codex/sessions`, `archived_sessions` (`.jsonl`, `.zst`), Xcode, OpenBot, T3 samples | `CODEX_HOME`, `TALLY_CODEX_DIR` |
+| Command Code | `~/.commandcode/projects/*/*.jsonl` | `TALLY_COMMANDCODE_DIR` |
+| Copilot (VS Code) | VS Code & fork `chatSessions/*.jsonl` (`.json`) | `TALLY_COPILOT_VSCODE_DIRS` |
+| Copilot CLI | `~/.copilot/session-state/*/events.jsonl` | `COPILOT_HOME`, `TALLY_COPILOT_DIRS` |
+| Cursor / GrokBot | `~/.t3/userdata/usage-cursor-account-cache-v2.json` | `TALLY_CURSOR_CACHE`, `T3_USERDATA_DIR` |
+| DeepSeek Harness | `~/.dsh/sessions/*/*/session*.jsonl(.zstd)` | `DSH_HOME`, `TALLY_DSH_DIR` |
 | Devin | `$XDG_DATA_HOME/devin/cli/sessions.db` (incl. Windows AppData) | `TALLY_DEVIN_DB` |
 | DS Bot | `~/.dsbot/data/bot/usage.sqlite`, `~/Agent/dsbot/data/bot/usage.sqlite` | `TALLY_DSBOT_DB` |
-| Pi | `~/.pi/agent/sessions/**/*.jsonl` | `PI_CODING_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR`, `TALLY_PI_DIR` |
-| OMP | `~/.omp/agent/sessions/**/*.jsonl` | `OMP_CODING_AGENT_SESSION_DIR`, `OMP_CODING_AGENT_DIR`, `TALLY_OMP_DIR` |
-| Amp | `$XDG_DATA_HOME/amp/threads/*.json` | `AMP_DATA_DIR`, `TALLY_AMP_DIRS` |
 | Factory Droid | `~/.factory/sessions/**/<uuid>.jsonl` & `.settings.json` | `FACTORY_HOME`, `TALLY_DROID_DIRS` |
-| OpenCode | `$XDG_DATA_HOME/opencode/opencode.db` / `storage/message/` | `OPENCODE_DATA_DIR`, `TALLY_OPENCODE_DB` |
-| OpenClaw | `~/.openclaw/agents/*/sessions/*.jsonl` | `OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`, `TALLY_OPENCLAW_DIRS` |
-| Copilot CLI | `~/.copilot/session-state/*/events.jsonl` | `COPILOT_HOME`, `TALLY_COPILOT_DIRS` |
-| Cline / Roo / Kilo | VS Code & fork `globalStorage/*/tasks` | `TALLY_CLINE_DIRS`, `TALLY_ROO_DIRS`, `TALLY_KILO_DIRS` |
-| Mistral Vibe | `~/.vibe/logs/session/*/meta.json` | `VIBE_HOME`, `TALLY_VIBE_DIRS` |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json(l)` & `chats/*/*.jsonl` | `GEMINI_CLI_HOME`, `TALLY_GEMINI_DIR` |
 | Goose | `$XDG_DATA_HOME/goose/sessions/sessions.db` | `GOOSE_PATH_ROOT`, `TALLY_GOOSE_DB` |
+| Grok | `~/.grok/sessions/*/*/updates.jsonl`, OpenBot | `TALLY_GROK_DIR` |
 | Hermes | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db` | `HERMES_HOME`, `TALLY_HERMES_DB` |
-| Cursor / GrokBot | `~/.t3/userdata/usage-cursor-account-cache-v2.json` | `TALLY_CURSOR_CACHE`, `T3_USERDATA_DIR` |
+| iFlow CLI | `~/.iflow/projects/*/*.jsonl` | `IFLOW_HOME`, `TALLY_IFLOW_DIR` |
+| Junie | `~/.junie/sessions/*/events.jsonl` | `JUNIE_HOME`, `TALLY_JUNIE_DIR` |
+| Kilo CLI | `$XDG_DATA_HOME/kilo/kilo.db` | `KILO_DB`, `TALLY_KILO_CLI_DIR` |
+| Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl`, `~/.kimi/sessions/**/wire.jsonl` | `KIMI_CODE_HOME`, `TALLY_KIMI_DIRS` |
+| MiCode | `$XDG_DATA_HOME/mimocode/mimocode.db` | `MIMOCODE_DB`, `MIMOCODE_HOME`, `TALLY_MICODE_DIR` |
+| MiniMax Code | `<data>/v2/sessions/YYYY/MM/DD/*/messages.jsonl` | `MAVIS_DATA_DIR`, `MINIMAX_DATA_DIR`, `TALLY_MCODE_DIR` |
+| Mistral Vibe | `~/.vibe/logs/session/*/meta.json` | `VIBE_HOME`, `TALLY_VIBE_DIRS` |
+| Mux | `~/.xum/sessions/*/chat*.jsonl`, `~/.mux/sessions/*/chat*.jsonl` | `XUM_ROOT`, `MUX_ROOT`, `TALLY_MUX_DIR` |
+| OMP | `~/.omp/agent/sessions/**/*.jsonl` | `OMP_CODING_AGENT_SESSION_DIR`, `OMP_CODING_AGENT_DIR`, `TALLY_OMP_DIR` |
+| Open WebUI | `<data dir>/webui.db` | `DATA_DIR`, `TALLY_OPENWEBUI_DIR` |
+| OpenClaw | `~/.openclaw/agents/*/sessions/*.jsonl` | `OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`, `TALLY_OPENCLAW_DIRS` |
+| OpenCode | `$XDG_DATA_HOME/opencode/opencode.db` / `storage/message/` | `OPENCODE_DATA_DIR`, `OPENCODE_DB`, `TALLY_OPENCODE_DB` |
+| Pi | `~/.pi/agent/sessions/**/*.jsonl` | `PI_CODING_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR`, `TALLY_PI_DIR` |
+| Qoder / Qoder CN | `~/.qoder/projects/*/*.jsonl`, `~/.qoder-cn/projects/*/*.jsonl` | `QODER_CONFIG_DIR`, `QODERCN_CONFIG_DIR`, `TALLY_QODER_DIR`, `TALLY_QODERCN_DIR` |
+| Qwen Code | `~/.qwen/usage/token-usage-*.jsonl`, `~/.qwen/projects/*/chats/*.jsonl`, `~/.qwen/tmp` | `QWEN_CODE_HOME`, `QWEN_HOME`, `QWEN_RUNTIME_DIR`, `TALLY_QWEN_DIR` |
+| Step Code | `~/.stepcode/agent/sessions/**/*.jsonl` | `STEP_CODING_AGENT_SESSION_DIR`, `STEP_CODING_AGENT_DIR`, `TALLY_STEP_DIR` |
+| ZCode | `~/.zcode/cli/db/db.sqlite` | `ZCODE_DATA_BASE_DIR`, `ZCODE_STORAGE_DIR`, `TALLY_ZCODE_DIR` |
+| Zed | `<data dir>/Zed/threads/threads.db` | `TALLY_ZED_DIR` |
 
 </details>
 

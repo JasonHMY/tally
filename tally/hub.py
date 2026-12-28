@@ -26,7 +26,8 @@ from zoneinfo import ZoneInfo
 from . import analytics, config, db, limits
 from .analytics import HOUR_MS
 from .http_server import MIME, compact, resolve_static, tag_of
-from .ingest import DAILY_SOURCES
+from .ingest import DAILY_SOURCES, known_tools
+from .ingest.utils import iso_ms
 
 HOME_ZONE, OWN = config.HUB["timezone"], config.HUB["own"]
 MB = 1024 * 1024
@@ -41,16 +42,11 @@ DAILY_FIELDS = {"day", "provider", "model", "kind", "calls", "input_tokens", "ou
                 "cache_read_tokens", "cache_write_tokens", "cost_micros"}
 
 UPSERT = db.upsert_sql(("device", "calls"), dirty=0)
-HOURLY_SQL = analytics.group_sql(
-    ("time / %d * %d AS time" % (HOUR_MS, HOUR_MS), "device", "source", "session", "agent", "provider",
-     "model", "raw_model", "fingerprint", "kind", analytics.BRACKET_SQL + " AS bracket"),
-    "time >= ? AND time < ?", detail=True,
-)
 # The writes that change what an answer shows. A heartbeat only moves "last seen", which the overview alone shows.
 WATCHED = (
     ("data", "INSERT ON events", ""), ("data", "UPDATE ON events", ""), ("data", "INSERT ON sessions", ""),
     ("data", "UPDATE ON sessions", "WHEN old.title<>new.title OR old.project<>new.project"),
-    ("data", "INSERT ON meta", "WHEN new.k NOT GLOB 'import:*'"),
+    ("data", "INSERT ON meta", "WHEN substr(new.k, 1, instr(new.k, ':')) NOT IN ('import:', 'sent:', 'copies:', 'made:')"),
     ("seen", "INSERT ON devices", ""), ("seen", "UPDATE ON devices", ""),
 )
 
@@ -62,10 +58,20 @@ def log_failure(exc):
     print("%s %s:%d" % (type(exc).__name__, tb.tb_frame.f_code.co_name, tb.tb_lineno), file=sys.stderr)
 
 
+def hourly_sql():
+    """The rows of one hour. It says by which prompt sizes they are apart, so it follows the price list."""
+    return analytics.group_sql(
+        ("time / %d * %d AS time" % (HOUR_MS, HOUR_MS), "device", "source", "session", "agent", "provider",
+         "model", "raw_model", "fingerprint", "kind", analytics.BRACKET_SQL + " AS bracket"),
+        "time >= ? AND time < ?", detail=True, priced=False,  # time and raw_model are enough to price them later
+    )
+
+
 def refresh_hours(conn, hours):
+    sql = "INSERT INTO hourly " + hourly_sql()
     for start in hours:
         conn.execute("DELETE FROM hourly WHERE time=?", (start,))
-        conn.execute("INSERT INTO hourly " + HOURLY_SQL, (start, start + HOUR_MS))
+        conn.execute(sql, (start, start + HOUR_MS))
 
 
 def init_storage():
@@ -82,12 +88,70 @@ def init_storage():
             db.meta_set_json(conn, "prices", prices)
         config.CONFIG["timezone"] = timezone
         config.use_hub_prices(prices)
-        conn.execute("CREATE TABLE IF NOT EXISTS hourly AS " + HOURLY_SQL, (0, 0))
+        # The other copies of a call that several machines have: what each of them said last.
+        conn.execute("CREATE TABLE IF NOT EXISTS held (id TEXT, device TEXT, row TEXT, PRIMARY KEY (id, device)) WITHOUT ROWID")
+        if db.forget_released_names(conn):  # every machine is asked for all it has, and so for the names it trusts
+            conn.execute("DELETE FROM meta WHERE k GLOB 'copies:*'")
+        sql = hourly_sql()
+        conn.execute("CREATE TABLE IF NOT EXISTS hourly AS " + sql, (0, 0))
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_time ON hourly(time)")
-        if db.meta_get(conn, "hourly_sql") != HOURLY_SQL:
+        if db.meta_get(conn, "hourly_sql") != sql:
             hours = conn.execute("SELECT DISTINCT time / ? * ? FROM events", (HOUR_MS, HOUR_MS))
             refresh_hours(conn, (row[0] for row in hours))
-            db.meta_set(conn, "hourly_sql", HOURLY_SQL)
+            # Another version ran since, which may not have kept the other copies up to date. Everybody is asked for all.
+            conn.execute("DELETE FROM held")
+            # The files are read again too. Of the daily ones that it took it did not write down when they were made.
+            conn.execute("DELETE FROM meta WHERE k GLOB 'copies:*' OR k GLOB 'import:*' OR k GLOB 'made:*'")
+            for source in DAILY_SOURCES:
+                db.meta_set_json(conn, "made:" + source, {"": time.time_ns() // 10**6})
+            db.meta_set(conn, "hourly_sql", sql)
+
+
+def size(row):
+    return sum(row[10:13]) + row[14]
+
+
+def shown_as(device, row):
+    """A whole account is nobody's machine. But what the server's own files say, others may have written: it stays the server's."""
+    return "account" if row[1] in config.ACCOUNT_SOURCES and device != OWN else device
+
+
+def store_event(conn, row, device, calls):
+    """A call counts once: the fullest of what each machine said of it last, of equals the one that counted before, and
+    of others the earliest. So a machine that finds another time for a call which several have does not take it from its owner.
+    `held` has the copies that do not count. Of a whole account it has all, as `events` does not say whose the one is."""
+    key, whole = row[0], shown_as(device, row) == "account"
+    known = conn.execute("SELECT %s, device, calls FROM events WHERE id=?" % db.EVENT_COLUMNS, (key,)).fetchone()
+    owner, now = (known["device"], list(known)[:-2]) if known else (device, None)
+    held = {name: json.loads(kept) for name, kept in conn.execute("SELECT device, row FROM held WHERE id=?", (key,))} if known else {}
+    copies = dict(held)
+    if known and known["calls"] and not (owner == "account" and any(shown_as(name, copy[0]) == owner for name, copy in held.items())):
+        copies[owner] = [now, known["calls"]]
+    # Kept from before it was known who said it: until a machine says as much, or has the call under another id.
+    if whole and "account" in copies and (not calls or size(row) >= size(copies["account"][0])):
+        del copies["account"]
+    copies.pop(device, None)
+    if calls:
+        copies[device] = [row, calls]
+
+    def rank(name):
+        copy = copies[name][0]
+        account = shown_as(name, copy) == "account"  # it is not the server's to change, and its calls may have a cost alone
+        counted = name == owner or account and name in held and held[name][0] == now
+        return account, size(copy), account and copy[15] or 0, counted, -copy[9], copy == now
+    best = max(copies, key=rank, default=None)
+    row, calls = copies[best] if best else (row, 0)  # the zeros change nothing if it is a copy that did not count
+    shown = shown_as(best or device, row)
+    if best and shown != owner:
+        conn.execute("UPDATE events SET device=? WHERE id=?", (shown, key))
+    conn.execute(UPSERT, (*row, shown, calls))
+    if shown != "account":
+        copies.pop(best, None)
+    for name in held.keys() | copies.keys():
+        if name not in copies:
+            conn.execute("DELETE FROM held WHERE id=? AND device=?", (key, name))
+        elif copies[name] != held.get(name):
+            conn.execute("INSERT OR REPLACE INTO held VALUES (?, ?, ?)", (key, name, json.dumps(copies[name])))
 
 
 def store_events(conn, rows, device):
@@ -97,11 +161,8 @@ def store_events(conn, rows, device):
     conn.execute("CREATE TEMP TRIGGER added AFTER INSERT ON events BEGIN SELECT touch_hour(new.time); END")
     conn.execute("CREATE TEMP TRIGGER changed AFTER UPDATE ON events BEGIN "
                  "SELECT touch_hour(old.time), touch_hour(new.time); END")
-    # A whole account is nobody's machine. But what the server's own files say, others may have written: it stays the server's.
-    conn.executemany(UPSERT, (
-        (*row, "account" if row[1] in config.ACCOUNT_SOURCES and device != OWN else device, calls)
-        for row, calls in rows
-    ))
+    for row, calls in rows:
+        store_event(conn, row, device, calls)
     refresh_hours(conn, sorted(touched))
     if touched and min(touched) < time.time() * 1000 - analytics.DAY_MS:
         db.meta_set(conn, "older", time.time_ns())  # the widgets' sums of older days no longer hold
@@ -149,7 +210,10 @@ def known_limits(conn):
     return limits.merge([plan for (kept,) in rows for plan in json.loads(kept)])
 
 
-def store_push(conn, body):
+def store_push(conn, body, sent=None, digest=""):
+    """sent: the sender's number of the request, one more than the last that was taken. The answer says which that was, and
+    names what is kept here: under another name, the machine sends all it has once more. A request that is not newer comes
+    late and says nothing any more, unless it is the last one again."""
     if not isinstance(body, dict) or body.keys() - {"limits"} != {"v", "device", "events", "sessions"}:
         raise ValueError
     device, events, sessions = body["device"], body["events"], body["sessions"]
@@ -160,6 +224,22 @@ def store_push(conn, body):
     now = time.time_ns() // 10**6
     if not all(valid_event(row, now) for row in events) or not all(map(valid_session, sessions)):
         raise ValueError
+    ack = {"ok": True, "events": len(events), "sessions": len(sessions)}
+    last, content, after = db.meta_json(conn, "sent:" + device) or (0, "", 0)
+    if sent is not None:
+        copies = db.meta_get(conn, "copies:" + device)
+        if not copies or sent > last + 1:  # a gap: a backup was put back here, and what came after it is gone
+            copies = os.urandom(4).hex()
+        ack.update(after=last, copies=copies, now=now)
+        if sent == last and content and content == digest:
+            return {**ack, "after": after}
+        if sent <= last:
+            return {"error": "Conflict", "after": last}
+        db.meta_set_json(conn, "sent:" + device, [sent, digest, last])
+        db.meta_set(conn, "copies:" + device, copies)
+    elif last:  # from a collector before the numbers, now or long ago: never over what is known, and asked for again
+        events = [row for row in events if not conn.execute("SELECT 1 FROM events WHERE id=?", (row[0],)).fetchone()]
+        conn.execute("DELETE FROM meta WHERE k=?", ("copies:" + device,))
     if "limits" in body:
         plans = body["limits"]
         if not isinstance(plans, list) or len(plans) > 40:
@@ -169,14 +249,21 @@ def store_push(conn, body):
             db.meta_set_json(conn, "limits:" + device, known)
     if events:
         store_events(conn, ((row, calls_in(row)) for row in events), device)
+    if sent is None:  # from before the numbers, so maybe 2.4.2: its names of these may be typed words
+        sessions = [[source, sid, "" if source in db.UNTRUSTED["title"] else title,
+                     "" if source in db.UNTRUSTED["project"] else project] for source, sid, title, project in sessions]
     conn.executemany(
         "INSERT INTO sessions(source, id, title, project, dirty) VALUES (?,?,?,?,0) "
         # A copy of the conversation on another machine may know less: an empty field never wipes a known one.
         "ON CONFLICT(source,id) DO UPDATE SET title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE title END, "
         "project=CASE WHEN excluded.project<>'' THEN excluded.project ELSE project END", sessions,
     )
+    conn.executemany(  # a name the machine has taken back
+        "UPDATE sessions SET title=CASE title WHEN ' ' THEN '' ELSE title END, "
+        "project=CASE project WHEN ' ' THEN '' ELSE project END WHERE source=? AND id=?",
+        [(source, sid) for source, sid, *names in sessions if db.NO_NAME in names])
     mark_seen(conn, device, now)
-    return {"ok": True, "events": len(events), "sessions": len(sessions)}
+    return ack
 
 
 def daily_event(source, row, now):
@@ -184,8 +271,10 @@ def daily_event(source, row, now):
         return None
     if not all(integer(row[k]) for k in DAILY_FIELDS - {"day", "provider", "model", "kind"}):
         return None
-    if not row["calls"] or not text_field(row["day"], 10, 10) or not text_field(row["kind"], 1, 200):
+    if not text_field(row["day"], 10, 10) or not text_field(row["kind"], 1, 200):
         return None
+    if not row["calls"] and any(row[k] for k in DAILY_FIELDS - {"day", "provider", "model", "kind"}):
+        return None  # all zero takes the day back
     if not text_field(row["provider"], 1, 40) or not text_field(row["model"], 1, 120):
         return None
     try:
@@ -196,6 +285,8 @@ def daily_event(source, row, now):
         return None
     fixed = config.parse_fixed_offset(HOME_ZONE)
     home = fixed[1] if fixed else None if HOME_ZONE.lower() in ("", "system", "local") else ZoneInfo(HOME_ZONE)
+    if day > dt.datetime.fromtimestamp(now / 1000, home).date():
+        return None
     noon = dt.datetime.combine(day, dt.time(12), home)
     # Noon stands for the whole day. Before noon that would be in the future, where no chart looks.
     when = min(int(noon.timestamp() * 1000), now)
@@ -207,7 +298,10 @@ def daily_event(source, row, now):
     return (event, row["calls"]) if valid_event(event, now) else None
 
 
-def daily_rows(file, source, now):
+def daily_rows(file, source, now, made):
+    """made: {day: when the newest file that spoke of it was made}. An older one says nothing of that day any more. One that
+    does not say when counts as the oldest. made[""]: when this began to be written down. Of a day of which nothing is
+    written, a file from before that may be older than what is stored: it only adds or raises."""
     raw = file.read(4 * MB + 1)
     if len(raw) > 4 * MB:
         raise ValueError
@@ -216,8 +310,23 @@ def daily_rows(file, source, now):
             or not isinstance(body.get("source"), str) or not isinstance(body.get("generated_at"), str)
             or not isinstance(body.get("rows"), list)):
         raise ValueError
-    for row in body["rows"]:
-        yield daily_event(source, row, now)
+    known, stamp, unsure = dict(made), min(iso_ms(body["generated_at"]), now), set()
+    with closing(db.open_db()) as conn:
+        for row in body["rows"]:
+            found = daily_event(source, row, now)
+            if found:
+                day = row["day"]
+                if stamp < known.get(day, 0):
+                    continue
+                if day not in known and stamp < known.get("", 0):
+                    stored = conn.execute("SELECT %s, calls FROM events WHERE id=?" % db.EVENT_COLUMNS, (found[0][0],)).fetchone()
+                    if stored and not (stored["calls"] and size(found[0]) >= size(stored)):
+                        unsure.add(day)
+                        made.pop(day, None)
+                        continue
+                if day not in unsure:
+                    made[day] = stamp
+            yield found
 
 
 def month_rows(file, now):
@@ -352,6 +461,8 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
                     payload = analytics.build_calls(conn, args, hourly=True)
                 elif path == "/api/names":
                     payload = analytics.build_names(conn, args, hourly=True)
+                elif path == "/api/tools":
+                    payload = known_tools(conn)
                 else:
                     payload = analytics.build_session(conn, args)
             packed = gzip.compress(compact(payload), compresslevel=3)
@@ -387,8 +498,9 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
             with closing(db.open_db()) as conn:
                 if (db.meta_json(conn, key) or {}).get("signature") == signature:
                     return
+                made = db.meta_json(conn, "made:" + source) or {} if source else {}
             now = time.time_ns() // 10**6
-            rows = daily_rows(file, source, now) if source else month_rows(file, now)
+            rows = daily_rows(file, source, now, made) if source else month_rows(file, now)
             pending, bad = [], 0
             try:
                 for item in rows:
@@ -409,6 +521,8 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
                 if pending:
                     store_events(conn, pending, OWN)
                 db.meta_set_json(conn, key, {"signature": signature, "bad": bad})
+                if source:
+                    db.meta_set_json(conn, "made:" + source, made)
 
     def import_files(self):
         for path, daily in ((self.import_dir, False), (self.export_dir, True)):
@@ -551,7 +665,7 @@ class HubHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "version": config.VERSION})
         elif url.path == "/api/config":
             self.send_json(config.config_payload())
-        elif url.path in ("/api/overview", "/api/glance", "/api/calls", "/api/names", "/api/session"):
+        elif url.path in ("/api/overview", "/api/glance", "/api/calls", "/api/names", "/api/session", "/api/tools"):
             self.send_body(self.hub.answer(url.path, url.query), packed=True)
         else:
             file = resolve_static(url.path)
@@ -578,6 +692,9 @@ class HubHandler(BaseHTTPRequestHandler):
         lengths = headers.get_all("Content-Length")
         if not lengths:
             return self.send_error(411)
+        sent = headers.get("X-Tally-Sent") if push else None  # not from a collector before the numbers
+        if sent is not None and not re.fullmatch("[0-9]{1,16}", sent):
+            return self.send_error(400)
         if "Transfer-Encoding" in headers or len(lengths) != 1 or not re.fullmatch("[0-9]+", lengths[0]):
             return self.send_error(400)
         size = int(lengths[0])
@@ -595,7 +712,15 @@ class HubHandler(BaseHTTPRequestHandler):
                     raise ValueError from None
                 if len(unpacked) > UNPACKED_LIMIT:
                     return self.send_error(413)
-                payload = store_push(conn, json.loads(unpacked.decode(), object_pairs_hook=unique_object))
+                try:
+                    payload = store_push(conn, json.loads(unpacked.decode(), object_pairs_hook=unique_object),
+                                         int(sent) if sent else None, hashlib.blake2b(raw, digest_size=8).hexdigest())
+                except ValueError:
+                    conn.rollback()
+                    # With the time here: a call may only be refused because its machine's clock is ahead.
+                    return self.send_json({"error": "Bad Request", "now": time.time_ns() // 10**6}, 400)
+            if "ok" not in payload:
+                return self.send_json(payload, 409)
         else:
             body = json.loads(raw.decode(), object_pairs_hook=unique_object)
             if not isinstance(body, dict):

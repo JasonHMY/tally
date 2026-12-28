@@ -14,10 +14,26 @@ struct Num: View {
 
     var body: some View {
         if let amount {
-            (Text(amount.text).font(.round(style, weight)) + Text(amount.gap + amount.unit).font(style == .title3 ? .caption : .caption2).foregroundStyle(.secondary))
+            (Text(amount.text).font(.round(style, weight)) + Text(amount.gap + amount.unit).font(style == .largeTitle ? .title3 : style == .title3 ? .caption : style == .body ? .footnote : .caption2).foregroundStyle(.secondary))
                 .lineLimit(1).minimumScaleFactor(shrinks ? 0.7 : 1).accessibilityLabel(amount.whole)
         } else { Text(verbatim: "–").foregroundStyle(.tertiary) }
     }
+}
+
+/// As large as it wants to be, or else all of it smaller by the same measure: texts by themselves would each find a size of their own.
+private struct Together: ViewModifier {
+    @State private var own = 0.0
+    @State private var room = 0.0
+
+    func body(content: Content) -> some View {
+        content.fixedSize().onGeometryChange(for: Double.self) { $0.size.width } action: { own = $0 }
+            .scaleEffect(own > room && room > 0 ? room / own : 1, anchor: .bottomLeading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).onGeometryChange(for: Double.self) { $0.size.width } action: { room = $0 }
+    }
+}
+
+extension View {
+    @ViewBuilder func shrinksTogether(_ does: Bool) -> some View { if does { modifier(Together()) } else { self } }
 }
 
 /// The colour of a company.
@@ -54,20 +70,18 @@ struct Line: View {
     var body: some View {
         let isStacked = type.isAccessibilitySize
         let row = isStacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
-        let end = isStacked ? AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10)) : AnyLayout(VStackLayout(alignment: .trailing, spacing: 2))
         row {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 if !dot.isEmpty { Dot(company: dot) }
                 VStack(alignment: .leading, spacing: 2) {
                     (Text(title) + Text(tag.isEmpty ? "" : "  " + tag).font(.footnote).foregroundStyle(Tint.word)).font(.subheadline).lineLimit(2)
                     let facts = facts.filter { !$0.isEmpty }
-                    if !facts.isEmpty { Text(facts.joined(separator: "   ")).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
+                    if !facts.isEmpty { Text(facts.joined(separator: "   ")).font(.footnote).foregroundStyle(.secondary).lineLimit(isStacked ? 2 : 1) }
                 }
             }
             if !isStacked { Spacer(minLength: 0) }
-            end {
+            VStack(alignment: isStacked ? .leading : .trailing, spacing: 2) {
                 Num(amount: amount)
-                if isStacked { Spacer(minLength: 0) }
                 if !under.isEmpty { Text(under).font(.round(.footnote, .regular)).foregroundStyle(.secondary).lineLimit(1) }
             }
             .layoutPriority(1)

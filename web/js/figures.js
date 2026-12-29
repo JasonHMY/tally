@@ -38,12 +38,13 @@ export const waitsInSpeed = (x) => !x.times[OUT_MS] && !!x.times[ALL_MS];
 
 const tokens = (key) => ({ of: (x) => x[key], show: tokenParts });
 
-/* of: the number, or null when nobody knows. show: [text, unit]. line: a level, not an amount, so it is never stacked. */
+/* of: the number, or null when nobody knows. show: [text, unit]. line: a level, not an amount, so it is never stacked.
+   least: the smallest is the best. pace: said to be fast or slow, not large or small. */
 export const FIGURES = {
   cost: { of: (x) => x.cost || (x.unpriced ? null : 0), show: (n) => [fmtCost(n), ""] },
   tokens: tokens("tokens"),
-  speed: { line: true, of: (x) => (ratio(x.times[OUT] * 1000, x.times[OUT_MS]) ?? ratio(x.times[ALL_OUT] * 1000, x.times[ALL_MS])) || null, show: (n) => [fmtInt(n), t("unit.speed")] },
-  first: { line: true, least: true, of: (x) => ratio(x.times[WAIT_MS], x.times[WAITS]), show: (n) => [group(n / 1000, 1, 1), t("span.s")] },
+  speed: { line: true, pace: true, of: (x) => (ratio(x.times[OUT] * 1000, x.times[OUT_MS]) ?? ratio(x.times[ALL_OUT] * 1000, x.times[ALL_MS])) || null, show: (n) => [fmtInt(n), t("unit.speed")] },
+  first: { line: true, least: true, pace: true, of: (x) => ratio(x.times[WAIT_MS], x.times[WAITS]), show: (n) => [group(n / 1000, 1, 1), t("span.s")] },
   calls: { of: (x) => x.calls, show: (n) => [fmtInt(n), ""] },
   hit: { line: true, of: (x) => ratio(x.cache_read, prompt(x)), show: (n) => [fmtPct(n, 1).replace(/\s?%/, ""), "%"] },
   output: tokens("output"),
@@ -70,6 +71,13 @@ export function order(id, flipped) {
     if (id === "speed" && waitsInSpeed(a.sum) !== waitsInSpeed(b.sum)) return waitsInSpeed(a.sum) - waitsInSpeed(b.sum);
     return (x - y) * (flipped === !least ? 1 : -1);
   };
+}
+
+/** How long the bar of each is: of the longest one, and a share of the whole. A long wait is a long bar. */
+export function partOf(id, sums) {
+  const { of } = FIGURES[id];
+  const most = id === "hit" ? 1 : Math.max(0, ...sums.map((x) => of(x) ?? 0));
+  return (x) => (of(x) === null || !most ? null : of(x) / most);
 }
 
 export const figureName = (id) => t("fig." + id);

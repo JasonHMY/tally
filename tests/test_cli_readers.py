@@ -1,5 +1,6 @@
 """Readers for Kimi Code, Qwen Code, Gemini CLI, iFlow, Step Code, the OpenCode family and the Cline family."""
 
+import itertools
 import json
 import os
 import sqlite3
@@ -353,6 +354,129 @@ class OpenCodeTest(Case):
         opencode.ingest_kilo(self.conn, db_path=path)
         self.assertEqual([r["id"] for r in self.events("kilo_cli")], ["kilo_cli:msg:m1"])
         self.assertEqual(self.events("kilo_cli")[0]["agent"], "Kilo CLI")
+
+    def kilo(self, path, replies):
+        """Write or rewrite replies of Kilo CLI. replies: (id, session, what its `cost` says, what its steps cost,
+        sub-agent sessions it started, whether it has its numbers yet)."""
+        messages, parts = [], []
+        for mid, sid, cost, steps, children, booked in replies:
+            # one time for one id, however often it is written; a sub-agent answers after the reply that started it, and
+            # "a1" runs before "q" resumes its session
+            at = self.T + {"p": 10, "a1": 20, "b1": 25, "q": 30, "a2": 40}.get(
+                mid, sum(map(ord, mid)) + (5000 if mid.startswith("of-") else 0))
+            data = dict(reply(at), cost=cost)
+            if not booked:
+                data["tokens"] = {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+            messages.append((mid, sid, at, data))
+            parts += [("%s-s%d" % (mid, n), mid, {"type": "step-finish", "cost": c, "tokens": data["tokens"]})
+                      for n, c in enumerate(steps)]
+            parts += [("%s-t-%s" % (mid, child), mid, {"type": "tool", "tool": "task", "state": {
+                "status": "completed", "metadata": {"sessionId": child}}}) for child in children]
+        opencode_db(path, sessions=[(sid, self.T) for _, sid, *_ in replies], messages=messages, parts=parts)
+
+    def paid(self):
+        """What each reply of Kilo CLI that counts was paid, 0 where the price list says."""
+        return {r["id"].split(":")[-1]: round(r["reported_cost"] or 0, 9) for r in self.events("kilo_cli")}
+
+    def test_kilo_cli_counts_what_a_sub_agent_cost_once(self):
+        # what the reply's `cost` says, what its steps cost, what each sub-agent it names has spent (None: no call of
+        # it is there to be counted), and what the reply is left with
+        cases = {
+            "all": (0.40, [0.10], [0.30], 0.10),
+            "two-steps": (0.45, [0.10, 0.05], [0.30], 0.15),
+            "free": (0.30, [0], [0.30], 0),  # its own steps had no price: the table has one
+            "no-sub-agent": (0.1 + 0.2, [0.1, 0.2], [], 0.3),
+            "no-call-there": (0.40, [0.10], [None], 0.40),
+            "part-there": (0.40, [0.10], [0.20], 0.20),
+            "one-of-two": (0.70, [0.10], [0.30, None], 0.40),
+            "both": (0.70, [0.10], [0.30, 0.30], 0.10),
+            # the sub-agent's conversation was gone on with by hand: never below what the reply's own steps cost
+            "gone-on": (0.40, [0.10], [0.50], 0.10),
+            "step-without-cost": (0.40, [None], [0.30], 0.40),
+        }
+        replies = []
+        for name, (cost, steps, spent, _) in cases.items():
+            children = ["%s%d" % (name, n) for n in range(len(spent))]
+            replies.append((name, "s1", cost, steps, children, True))
+            replies += [("of-" + child, child, c or 0.30, [], [], c is not None)
+                        for child, c in zip(children, spent)]
+        path = self.tmp / "kilo.db"
+        self.kilo(path, replies)
+        run = self.run_on(path, opencode.ingest_kilo)
+        run()
+        paid = self.paid()
+        self.assertEqual({name: paid[name] for name in cases}, {name: left for name, (*_, left) in cases.items()})
+        said = {r[0]: r[2] for r in replies}
+        self.assertEqual(said["no-sub-agent"], 0.1 + 0.2)
+        self.assertEqual(self.conn.execute(
+            "SELECT reported_cost FROM events WHERE id='kilo_cli:msg:no-sub-agent'").fetchone()[0], 0.1 + 0.2)
+        self.assert_quiet(run)
+
+    def test_kilo_cli_comes_to_the_same_sum_in_whatever_order(self):
+        # p started a, which started b; q resumed a, which answered once more. Kilo adds each cost on the way up.
+        chains = {
+            "nested": [("p", "s1", 0.50, [0.10], ["a"]), ("a1", "a", 0.40, [0.10], ["b"]), ("b1", "b", 0.30, [], [])],
+            "resumed": [("p", "s1", 0.40, [0.10], ["a"]), ("q", "s1", 0.30, [0.10], ["a"]),
+                        ("a1", "a", 0.30, [], []), ("a2", "a", 0.20, [], [])],
+        }
+        left = {"nested": {"p": 0.10, "a1": 0.10, "b1": 0.30},
+                "resumed": {"p": 0.10, "q": 0.10, "a1": 0.30, "a2": 0.20}}
+        for name, chain in chains.items():
+            for n, order in enumerate(itertools.permutations(chain)):
+                with self.subTest(chain=name, order=[r[0] for r in order]):
+                    path = self.tmp / ("%s%d" % (name, n)) / "kilo.db"
+                    self.conn.execute("DELETE FROM events")
+                    self.kilo(path, [(*r, False) for r in chain])
+                    for i, arrived in enumerate(order, 1):
+                        self.kilo(path, [(*arrived, True)])
+                        opencode.ingest_kilo(self.conn, db_path=path)
+                        here = {r[0] for r in order[:i]}
+                        if name == "nested":
+                            # what the highest of them says holds all below it
+                            total = next(r[2] for r in chain if r[0] in here)
+                        else:  # each run of the sub-agent: what is said above, or else what is here of it
+                            said = {r[0]: r[2] for r in chain}
+                            total = sum(said[up] if up in here else said[down] if down in here else 0
+                                        for up, down in (("p", "a1"), ("q", "a2")))
+                        self.assertAlmostEqual(sum(self.paid().values()), total, msg=(i, self.paid()))
+                    self.assertEqual(self.paid(), left[name])
+
+    def test_kilo_cli_reads_again_what_an_older_version_took_off(self):
+        path = self.tmp / "kilo.db"
+        self.kilo(path, [("p", "s1", 0.40, [0.10], ["a"], True), ("a1", "a", 0.30, [], [], False)])
+        run = self.run_on(path, opencode.ingest_kilo)
+        run()
+        self.assertEqual(self.paid(), {"p": 0.40})
+        # As 2.9.2 began it: taken off although no call of the sub-agent is counted, and the database read to its end.
+        self.conn.execute("UPDATE events SET reported_cost=0.10, dirty=0")
+        key, state = self.conn.execute("SELECT k, v FROM meta WHERE k GLOB 'kilo_cli_db_*'").fetchone()
+        db.meta_set_json(self.conn, key, dict(json.loads(state), rules=2))
+        run()
+        self.assertEqual(self.paid(), {"p": 0.40})
+        # The sub-agent's numbers come, then its session is deleted: what was taken off stays off.
+        self.kilo(path, [("a1", "a", 0.30, [], [], True)])
+        run()
+        self.assertEqual(self.paid(), {"p": 0.10, "a1": 0.30})
+        with closing(sqlite3.connect(path)) as src:
+            src.execute("DELETE FROM session WHERE id='a'")
+            src.execute("DELETE FROM message WHERE session_id='a'")
+            src.execute("UPDATE message SET time_updated=time_updated+1")
+            src.commit()
+        run()
+        self.assertEqual(self.paid(), {"p": 0.10, "a1": 0.30})
+
+    def test_opencode_and_micode_keep_the_cost_they_say(self):
+        # Neither adds a sub-agent's cost to the reply that started it. MiCode's `cost` holds more than its steps for
+        # another reason (the candidates and the judge of its max mode), which is counted nowhere else.
+        data = dict(reply(self.T + 1), cost=0.40)
+        parts = [("s", "m", {"type": "step-finish", "cost": 0.10, "tokens": data["tokens"]}),
+                 ("t", "m", {"type": "tool", "tool": "task", "state": {"metadata": {"sessionId": "child"}}})]
+        for name, fn in (("opencode", opencode.ingest), ("micode", opencode.ingest_micode)):
+            path = self.tmp / (name + ".db")
+            opencode_db(path, sessions=[("s1", self.T), ("child", self.T)], messages=[("m", "s1", self.T + 1, data)],
+                        parts=parts)
+            fn(self.conn, db_path=path)
+            self.assertEqual([r["reported_cost"] for r in self.events(name)], [0.40], name)
 
     def test_micode_leaves_out_what_it_imported(self):
         path = self.tmp / "mimocode.db"

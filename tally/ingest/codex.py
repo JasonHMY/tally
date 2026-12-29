@@ -18,8 +18,16 @@ Not handled, as the event id names the file a call was read from:
 - a deleted log that is restored takes back what was added in its place (`_give_back`) only on the machine whose
   database holds those rows. What was added on another machine is counted twice, unless it is taken out there first;
 - a `token_count` followed in the same turn by the record of another response with the same numbers is taken for that
-  response. Codex writes the record first; the other order is only there in case a version does not.
-A `token_count` with `last_token_usage` but no `total_token_usage` is not counted: Codex writes both or neither.
+  response. Codex writes the record first; the other order is only there in case a version does not;
+- a running total that cannot be read (something else than an object of counts where it belongs): where the next line
+  states no usage of its own, the responses still waiting for their line come off what the total grew by. What the lost
+  line said is then known only from this difference, so a call without a record is lost where the next line states its
+  usage; a waiting response the total never held comes off too; and after a line that cannot be read as JSON nothing
+  comes off, so a response counted from its record is counted again;
+- only the last eight waiting records are carried to the next read. After a total was lost the older ones still come
+  off; where the first one is lost only in a later read, they do not, and are counted again.
+A `token_count` with `last_token_usage` but no `total_token_usage` (an empty object is none) is not counted: Codex writes
+both or neither.
 """
 
 import glob
@@ -59,13 +67,22 @@ from . import plans
 from .claude import _MODEL_NAME, request_text
 from .utils import (
     LineScan,
+    Pace,
     dedupe_paths,
     env_paths,
     is_dsbot_temp_dir,
     iso_ms,
+    json_object,
+    moment,
+    name_of,
+    nested,
+    one_record,
     openbot_account_paths,
     rollout_sort_key,
     t3_userdata_dirs,
+    text_of,
+    timed,
+    token_count,
 )
 
 SESSION_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
@@ -76,6 +93,9 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _EFFORT = re.compile(r"\w{1,20}", re.ASCII)
 # `service_tier` as Codex records it (its "fast" is asked for as "priority"), in the words of the mark on the model.
 _TIERS = {"priority": "fast", "fast": "fast", "ultrafast": "ultrafast", "flex": "flex"}
+
+EXCLUDING = "codex_excluding"  # sessions of DS Bot that a run has found, until it is at its end: the next one leaves them out from the start
+
 
 def _resolve_roots(codex_root=None):
     """Every CODEX_HOME on this machine. TALLY_CODEX_DIR may list several, separated by commas."""
@@ -133,12 +153,12 @@ def _load_codex_thread_meta(codex_root):
             sql = "SELECT id, %s AS title, cwd, %s AS originator FROM threads" % (title, "originator" if has_orig else "''")
             for r in src.execute(sql):
                 sid = r["id"]
-                cwd = r["cwd"] or ""
-                orig = (r["originator"] or "").strip().lower()
+                cwd = text_of(r["cwd"])
+                orig = text_of(r["originator"]).strip().lower()
                 if orig == "ds-bot" or is_dsbot_temp_dir(cwd):
                     excluded.add(sid)
                 else:
-                    rows.append(("codex", sid, r["title"] or "", cwd))
+                    rows.append(("codex", sid, text_of(r["title"]), cwd))
         finally:
             src.close()
     except sqlite3.Error:
@@ -266,7 +286,8 @@ def _wanted(lines, damage, clock):
 
 def _token_counts(usage):
     names = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
-    return [int(usage.get(name) or 0) for name in names]
+    usage = nested(usage)
+    return [token_count(usage.get(name)) for name in names]
 
 
 def _uncached(total_in, cached, written):
@@ -390,22 +411,24 @@ def _ingest_t3_samples(conn):
             continue
         model = None if lines.reset else state["model"]
         for raw in lines:
-            try:
-                obj = json.loads(raw)
-            except ValueError:
+            obj = json_object(raw)
+            if obj is None:
                 continue
-            payload = obj.get("payload") or {}
+            payload = obj.get("payload")
+            payload = payload if isinstance(payload, dict) else {}
             if obj.get("type") == "turn_context":
                 model = _model_name(payload.get("model")) or model
             if obj.get("type") != "token_usage_record" or not payload.get("response_id"):
                 continue
-            total_in, cached, written, output = _token_counts(payload.get("usage") or {})
-            if not (total_in or output):
-                continue
-            events.append(make_event(
-                "codex:sample:" + _safe_id(payload["response_id"]), "codex", _safe_id(path.stem), "Codex", "openai", model or "unknown", "turn",
-                iso_ms(obj.get("timestamp")), _uncached(total_in, cached, written), cached, written, output,
-            ))
+            with one_record(conn, "codex"):
+                total_in, cached, written, output = _token_counts(payload.get("usage"))
+                if not (total_in or output):
+                    continue
+                events.append(timed(make_event(
+                    "codex:sample:" + _safe_id(name_of(payload["response_id"])), "codex", _safe_id(path.stem), "Codex",
+                    "openai", model or "unknown", "turn", moment(obj.get("timestamp")),
+                    _uncached(total_in, cached, written), cached, written, output,
+                )))
         meta_set_json(conn, key, dict(lines.mark, model=model))
     insert_events(conn, events)
     return len(events)
@@ -454,10 +477,18 @@ def _ingest_root(conn, root):
 
     total_events = 0
     seen_sessions = set()
-    extra_excluded = set(persisted_extra_excluded)
+    excluding = set(meta_json(conn, EXCLUDING) or ())  # by a run that was ended on the way
+    extra_excluded = persisted_extra_excluded | excluding
     held = set()
-    done = 0
+    pace = Pace()
     limits = known_limits = meta_json(conn, plans.CODEX + str(root)) or []
+
+    def keep():
+        """What was learned beside the calls. It goes with them, or an end on the way would lose it: no file is read twice."""
+        nonlocal known_limits
+        if limits != known_limits:
+            meta_set_json(conn, plans.CODEX + str(root), limits)
+            known_limits = limits
 
     for path in files:
         session = _session_id_from_path(path)
@@ -473,9 +504,10 @@ def _ingest_root(conn, root):
                     continue
                 lines = _read_zst_lines(path)
             else:
-                state = meta_json(conn, "codex_file_v6:" + str(path)) or state
+                known = meta_json(conn, "codex_file_v6:" + str(path))
+                state = known or state
                 lines = LineScan(path, state)
-                if not lines.changed:
+                if not lines.changed or known and session in excluding:  # that one was left where it says whose it is
                     continue
         except OSError:
             continue
@@ -488,6 +520,8 @@ def _ingest_root(conn, root):
         # Responses whose token_count has not come, those that just had both, and a token_count whose record has not.
         waiting, paired, loose = dict(state.get("waiting") or {}), list(state.get("paired") or []), state.get("loose")
         claimed = []
+        # Since a running total could not be read: what left `waiting` since, all of it counted from its record.
+        lost = state.get("lost")
         # A fork's copies of its parent's records, and the records of turns that ended without a token_count.
         inherited, unpaired = dict(state.get("inherited") or {}), {}
         tier = state.get("tier")
@@ -521,18 +555,19 @@ def _ingest_root(conn, root):
             line_no += 1
             if raw is None:
                 continue
-            try:
-                obj = json.loads(raw)
-            except ValueError:
+            obj = json_object(raw)
+            if obj is None:
                 continue
             typ = obj.get("type")
-            payload = obj.get("payload") or {}
+            payload = obj.get("payload")
+            payload = payload if isinstance(payload, dict) else {}
             if typ == "session_meta":
-                meta_obj = payload.get("meta") or {}
+                meta_obj = payload.get("meta")
+                meta_obj = meta_obj if isinstance(meta_obj, dict) else {}
                 given = payload.get("model") or meta_obj.get("model")
                 model = _model_name(given) if given else model
-                cwd = payload.get("cwd") or meta_obj.get("cwd") or ""
-                orig = (payload.get("originator") or meta_obj.get("originator") or "").strip().lower()
+                cwd = text_of(payload.get("cwd")) or text_of(meta_obj.get("cwd"))
+                orig = (text_of(payload.get("originator")) or text_of(meta_obj.get("originator"))).strip().lower()
                 if orig == "ds-bot" or is_dsbot_temp_dir(cwd):
                     skip_session = True
                     extra_excluded.add(session)
@@ -553,24 +588,30 @@ def _ingest_root(conn, root):
                     effort = eff if _EFFORT.fullmatch(eff) else None
                 continue
             if typ == "event_msg" and payload.get("type") == "thread_settings_applied":
-                asked = (payload.get("thread_settings") or {}).get("service_tier")
+                settings = payload.get("thread_settings")
+                asked = settings.get("service_tier") if isinstance(settings, dict) else None
                 tier = _TIERS.get(asked) if isinstance(asked, str) else None
                 continue
             if typ == "event_msg" and payload.get("type") == "task_started":
                 # A token_count and a record are of one response only within a turn.
                 unpaired.update(waiting)
+                if lost:
+                    lost = [sum(four) for four in zip(lost, *(call[0] for call in waiting.values()))]
                 waiting, inherited, loose = {}, {}, None
                 continue
             if typ in ("token_usage_record", "compacted"):
                 # One response. The token_count that follows counts it; the request that compacts the context, and a
                 # turn that was broken off, get none, and are counted from this.
-                record = payload
-                if typ == "compacted":
-                    record = payload.get("latest_token_usage_record") or {}
-                    if record.get("response_id") != payload.get("compaction_response_id"):
-                        continue  # the last call before, reported already
-                response, used = record.get("response_id"), _token_counts(record.get("usage") or {})
-                if not response or not any(used):
+                response = used = None
+                with one_record(conn, "codex"):
+                    record = payload
+                    if typ == "compacted":
+                        record = nested(payload.get("latest_token_usage_record"))
+                        if record.get("response_id") != payload.get("compaction_response_id"):
+                            continue  # the last call before, reported already
+                    moment(obj.get("timestamp"))  # the call's time, if it is counted from this line
+                    response, used = name_of(record.get("response_id")), _token_counts(record.get("usage"))
+                if not response or not used or not any(used):
                     continue
                 response = _safe_id(response)
                 if response in paired:
@@ -594,23 +635,45 @@ def _ingest_root(conn, root):
             left = payload.get("rate_limits")
             if isinstance(left, dict):
                 limits = plans.keep_codex(limits, left, iso_ms(obj.get("timestamp")))
-            info = payload.get("info") or {}
-            if not info.get("total_token_usage"):
+            reported = last = None
+            sound = False
+            with one_record(conn, "codex"):
+                # The line's time, the running total and the call's own usage, checked in that order before any is used.
+                # A bad usage leaves the total standing: the call is then worked out from it.
+                moment(obj.get("timestamp"))
+                info = nested(payload.get("info"))
+                stated = info.get("total_token_usage")
+                if stated is not None and stated != {}:  # an empty object states none either
+                    reported = tuple(_token_counts(stated))
+                sound = True
+                if reported and info.get("last_token_usage"):
+                    last = _token_counts(info["last_token_usage"])
+            if not reported:
+                if not sound:
+                    lost = lost or [0, 0, 0, 0]
                 continue
             # The running total starts again from zero in long threads, and a fork's starts at its parent's: the
             # size of a call is `last_token_usage`.
-            before, total = total, tuple(_token_counts(info["total_token_usage"]))
+            before, total = total, reported
             if total == (before or (0, 0, 0, 0)):
                 continue  # written once more
             load()
-            if info.get("last_token_usage"):
-                used = _token_counts(info["last_token_usage"])
+            if last:
+                used = last
             else:
                 if before is None:  # a resumed file: go on from where the session had come to
                     before = max((k for k in others if len(k) == 4 and all(a <= b for a, b in zip(k, total))),
                                  key=sum, default=(0, 0, 0, 0))
                 grew = [now - was for now, was in zip(total, before)]
                 used = grew if min(grew) >= 0 else total
+                if lost:
+                    # The total has also grown by the calls whose line was lost. Those with a record that still waits are
+                    # counted from it: they come off, and none of them is this line's.
+                    for took in [lost] + [call[0] for call in waiting.values()]:
+                        used = [max(0, grown - counted) for grown, counted in zip(used, took)]
+                    unpaired.update(waiting)
+                    waiting = {}
+            lost = None
             if not any(used):
                 continue
             # The record written before this line says which response it is, and when that was.
@@ -683,18 +746,23 @@ def _ingest_root(conn, root):
         if is_zst:
             meta_set_json(conn, "codex_zst_v3:" + str(path), sig)
         else:
+            if lost:  # what is not carried over has been counted from its record all the same
+                lost = [sum(four) for four in zip(lost, *(call[0] for call in list(waiting.values())[:-8]))]
             meta_set_json(conn, "codex_file_v6:" + str(path), dict(
                 lines.mark, line=line_no, model=model, effort=effort, clock=clock.state, total=total, loose=loose,
-                tier=tier, paired=paired[-8:], waiting=dict(list(waiting.items())[-8:]),
+                tier=tier, lost=lost, paired=paired[-8:], waiting=dict(list(waiting.items())[-8:]),
                 inherited=dict(list(inherited.items())[-8:])))
 
-        done += 1
-        if done % 100 == 0:
+        if pace.due(events):
+            keep()
+            if extra_excluded != persisted_extra_excluded | excluding:
+                excluding = set(extra_excluded)
+                meta_set_json(conn, EXCLUDING, sorted(excluding))
             conn.commit()
 
-    if limits != known_limits:
-        meta_set_json(conn, plans.CODEX + str(root), limits)
+    keep()
     meta_set_json(conn, "codex_extra_excluded_v1", sorted(extra_excluded))
+    conn.execute("DELETE FROM meta WHERE k=?", (EXCLUDING,))
     excluded_total = len(excluded_sessions | extra_excluded)
     return {
         "files": len(files),

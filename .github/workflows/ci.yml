@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch: # any branch: gh workflow run CI --ref <branch>
 
 permissions:
   contents: read
@@ -15,7 +16,8 @@ jobs:
       matrix:
         # Minutes on a Mac count tenfold in a private repository: there, run the tests on your own Mac.
         os: ${{ fromJSON(github.event.repository.private && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
-        python-version: ["3.10", "3.12", "3.14"]
+        # 3000 minutes a month are free there, for all private repositories together.
+        python-version: ${{ fromJSON(github.event.repository.private && '["3.10"]' || '["3.10","3.12","3.14"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

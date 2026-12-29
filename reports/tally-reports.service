@@ -1,0 +1,44 @@
+[Unit]
+Description=Tally usage data: takes reports in, gives nothing out
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B /opt/tally-reports/server.py --db /var/lib/tally-reports/reports.db --port 8790
+Restart=on-failure
+RestartSec=10
+
+# A user of its own that exists only while it runs, with this one folder to write to.
+DynamicUser=yes
+StateDirectory=tally-reports
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Only the web server on this machine can reach it, and it reaches nobody.
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=128M
+TasksMax=32
+CPUQuota=25%
+
+[Install]
+WantedBy=multi-user.target

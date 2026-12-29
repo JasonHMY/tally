@@ -11,11 +11,14 @@ struct Num: View {
     var style = Font.TextStyle.subheadline
     var weight = Font.Weight.medium
     var shrinks = true // where there is little room. Takes long in a long list
+    var rolls = false // the few that a page is about. All the others are just there: digits that roll in every row would hold up the bars
 
     var body: some View {
         if let amount {
-            (Text(amount.text).font(.round(style, weight)) + Text(amount.gap + amount.unit).font(style == .largeTitle ? .title3 : style == .title3 ? .caption : style == .body ? .footnote : .caption2).foregroundStyle(.secondary))
+            (Text(amount.text).font(.round(style, weight)) + Text(amount.gap + amount.unit).font(style == .largeTitle ? .title3 : style == .title3 ? .caption : style == .body ? .footnote : .caption2).foregroundStyle(Tint.quiet))
                 .lineLimit(1).minimumScaleFactor(shrinks ? 0.7 : 1).accessibilityLabel(amount.whole)
+                .contentTransition(!rolls ? .identity : Motion.isReduced ? .opacity : .numericText(value: amount.size))
+                .transaction(value: amount) { if rolls, Motion.isReduced { $0.animation = Motion.fade } }
         } else { Text(verbatim: "–").foregroundStyle(.tertiary) }
     }
 }
@@ -40,7 +43,8 @@ extension View {
 struct Dot: View {
     var company: String
     @Environment(Desk.self) private var desk
-    var body: some View { Circle().fill(desk.tint(company)).frame(width: 9, height: 9).accessibilityHidden(true) }
+    @ScaledMetric(relativeTo: .footnote) private var size = 9
+    var body: some View { Circle().fill(desk.tint(company)).frame(width: size, height: size).accessibilityHidden(true) }
 }
 
 /// The name of a table and of its columns, in the table itself.
@@ -97,6 +101,7 @@ struct Opens<Row: View, Paper: View>: View {
     @State private var isOpen = false
     var body: some View {
         Button { isOpen = true } label: { row.contentShape(.rect) }.wholeRow().popover(isPresented: $isOpen) { leaf }
+            .onOpenURL { _ in isOpen = false } // a widget leads to a page, which it would cover
     }
 }
 
@@ -108,6 +113,18 @@ struct Fact: View {
     var body: some View {
         if let value, !value.isEmpty {
             LabeledContent(say(name)) { Text(value).font(isNumber ? .round(.subheadline) : .subheadline).foregroundStyle(.primary).multilineTextAlignment(.trailing).textSelection(.enabled) }.font(.subheadline)
+        }
+    }
+}
+
+/// What the "+" behind an amount says, as on the page in the browser. `pick`: where the models without a price are listed.
+struct PlusNote: View {
+    var sum: Sum
+    var pick: Place?
+    var body: some View {
+        if sum.isShort {
+            Text(say("unpriced.note")).font(.footnote).foregroundStyle(.secondary).listRowSeparator(.hidden)
+            if let pick { NavigationLink(say("unpriced.which"), value: pick).font(.footnote) }
         }
     }
 }
@@ -125,7 +142,10 @@ struct Empty: View {
 
 /// Its own name is in Chinese or in English.
 func name(_ machine: Overview.Machine) -> String {
-    if machine.state == "account" { return say("machine.account") }
+    if machine.state == "account" { // several tools have one
+        let tools = listed(machine.agents ?? [])
+        return tools.isEmpty ? t("Shared account") : t("%@ account", tools)
+    }
     if machine.id.isEmpty { return say("machine.this") }
     return numbers.language.hasPrefix("zh") ? machine.label : machine.label_en ?? machine.label
 }
@@ -142,5 +162,3 @@ extension Desk {
         device.isEmpty ? listed(ids.compactMap { id in machines.first { $0.id == id }.map { name($0.who) } }) : ""
     }
 }
-
-func projectName(_ id: String, _ label: String) -> String { id == "-" ? say("project.none") : label }

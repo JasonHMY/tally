@@ -12,9 +12,9 @@ const START = {
   parts: ["chart", "limits", "models", "machines", "tools"],
   partsOn: ["chart"], // the others each have a page of their own
   grouped: true,
-  by: { overview: "tokens", models: "tokens", cache: "hit" }, // the figure the chart draws
-  sort: { overview: "tokens", models: "tokens", cache: "read" },
-  flipped: { overview: false, models: false, cache: false }, // worst first instead of best first
+  by: { overview: "tokens", models: "tokens", cache: "hit", names: "calls" }, // the figure that is looked at
+  sort: { overview: "tokens" }, // the column its table is sorted by
+  flipped: { overview: false, models: false, cache: false, names: false }, // worst first instead of best first
   colours: {}, // of the companies that are not to have their own
 };
 

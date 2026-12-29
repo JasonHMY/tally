@@ -1,11 +1,13 @@
 """Configuration, timezone handling, model normalization, and hot-reloadable pricing."""
 
+import bisect
 import datetime as dt
 import functools
 import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -15,7 +17,7 @@ try:
 except ImportError:  # Python < 3.9
     zoneinfo = None
 
-VERSION = "2.5.3"
+VERSION = "2.9.2"
 
 _PKG_DIR = Path(__file__).resolve().parent
 _ASSETS = _PKG_DIR / "_assets"
@@ -195,6 +197,8 @@ _PRICE_SECTIONS = ("providers", "models", "aliases", "fx", "peak")
 _PRICES_DATA = {key: {} for key in _PRICE_SECTIONS}
 _HUB_PRICES = None
 _PRICE_CACHE = {}
+_WHOLE = {}  # of each price file, what it last said when nothing was wrong with it
+_REFUSED = {}  # and of one that is not used, which writing of it was said to be so
 
 _SUBS_SIG = None
 _SUBS_LIST = []
@@ -216,7 +220,36 @@ def load_config():
         if isinstance(loaded, dict):
             data = loaded
             break
-    return {"timezone": str(data.get("timezone") or "system")}
+    try:
+        refresh = checked_refresh(data.get("refresh"))
+    except ValueError:
+        refresh = None
+    return {"timezone": str(data.get("timezone") or "system"), "refresh": refresh}
+
+
+REFRESH_LEAST, REFRESH_MOST = 30, 3600
+
+
+def checked_refresh(seconds):
+    """Every how many seconds the numbers are to be new: a whole number in bounds, or None, which picks nothing."""
+    if seconds is None:
+        return None
+    if type(seconds) is not int or not REFRESH_LEAST <= seconds <= REFRESH_MOST:
+        raise ValueError("refresh: %d to %d seconds" % (REFRESH_LEAST, REFRESH_MOST))
+    return seconds
+
+
+def refresh_payload():
+    """`seconds` is what counts: how often the collectors send to a hub, or a server of its own reads the logs. `page` and
+    `bar` say how often an open page and a menu bar ask for that. In front of a hub they ask at least as often as they
+    did before this could be picked: it costs little, and what a collector sent would only be seen later."""
+    picked, collected = CONFIG.get("refresh"), CONFIG.get("collected")
+    usual = 600 if collected else 60
+    return {
+        "seconds": picked or usual, "usual": usual, "least": REFRESH_LEAST, "most": REFRESH_MOST,
+        "page": min(picked or 60, 60) if collected else picked or 60,
+        "bar": min(picked or 300, 300) if collected else picked or 300,
+    }
 
 
 def set_data_dir(path):
@@ -397,6 +430,7 @@ def config_payload():
         "offset": format_utc_offset(offset_sec),
         "zones": ZONE_CHOICES,
         "all_zones": all_timezones(),
+        "refresh": refresh_payload(),
         "now": zone_now().strftime("%Y-%m-%d %H:%M"),
         "system_now": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
@@ -421,16 +455,28 @@ def save_timezone(name, persist=None):
             if not matched:
                 raise ValueError("unknown timezone: " + raw)
             canon = matched
+    return _save_setting("timezone", canon, persist)
+
+
+def _save_setting(key, value, persist):
     with CONFIG_LOCK:
         if persist:
-            persist("timezone", canon)
+            persist(key, value)
         else:
             USER_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
             tmp = USER_CONFIG_PATH.with_name(USER_CONFIG_PATH.name + ".tmp")
-            tmp.write_text(json.dumps({"timezone": canon}, indent=2) + "\n", encoding="utf-8")
+            kept = {k: v for k, v in dict(CONFIG, **{key: value}).items() if k in ("timezone", "refresh") and v is not None}
+            tmp.write_text(json.dumps(kept, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, USER_CONFIG_PATH)
-        CONFIG["timezone"] = canon
+        CONFIG[key] = value
     return config_payload()
+
+
+def save_config(body, persist=None):
+    """One setting at a time: {"timezone": name} or {"refresh": seconds}, where null picks nothing."""
+    if "refresh" in body:
+        return _save_setting("refresh", checked_refresh(body["refresh"]), persist)
+    return save_timezone(body.get("timezone"), persist)
 
 
 # --------------------------------------------------------------------------
@@ -445,26 +491,137 @@ def _file_sig(path):
         return None
 
 
+def _still_ours(entry):
+    """Whether an entry with `mine` still says the numbers that were written beside it. A version before this one takes
+    the entry as it is and writes over the numbers: then all of it is what the user last said."""
+    return isinstance(entry.get("mine"), dict) and entry.get("wrote") == {key: entry.get(key) for key in RATE_KEYS}
+
+
+def _as_saved_before(entry):
+    return {key: value for key, value in entry.items() if key not in ("mine", "of", "under", "wrote")}
+
+
+def _over(listed, mine):
+    """The list's price with the user's numbers over it."""
+    merged = dict(listed, mine=mine)
+    if mine:  # it is the user's price now
+        for key in ("source", "read", "note", "assumed"):
+            merged.pop(key, None)
+    return merged
+
+
+def _with_own_prices(entry, base):
+    """A price saved on the page over the list's: `mine` are the numbers that were typed, and only they are the user's.
+    Each says when it was typed and which changes of the list's price were known then. The rest of the entry is for a
+    version that does not know this: it takes it as it is."""
+    if "mine" not in entry:
+        return entry
+    under = entry.get("under") or base.get(entry.get("of"))
+    if not under or not _still_ours(entry):  # or the model has left the list: the numbers as they were written stand
+        return _as_saved_before(entry)
+    merged = _over(under, entry["mine"])
+    for key in ("label", "assumed"):
+        if entry.get(key):
+            merged[key] = entry[key]
+    return merged
+
+
 def _merge_prices(base, override):
     merged = {section: dict(base.get(section) or {}) for section in _PRICE_SECTIONS}
     if isinstance(override, dict):
         for section in _PRICE_SECTIONS:
             extra = override.get(section)
             if isinstance(extra, dict):
+                if section == "models":
+                    extra = {name: _with_own_prices(entry, base.get("models") or {}) for name, entry in extra.items()}
                 merged[section].update(extra)
     return merged
+
+
+# What a rate of a day may be, in units for a dollar: one outside is read wrong.
+_RATES_WITHIN = {"CNY": (5, 9)}
+
+
+def _number(value, within=(0, math.inf)):
+    if type(value) not in (int, float) or not within[0] <= value < within[1]:
+        raise ValueError("not a number that can be: %r" % (value,))
+
+
+def _check_part(part):
+    """A price, a long prompt's step of it, or a change on a day."""
+    for key in (*RATE_KEYS, "explicit_read", "fast", "ultrafast", "flex", "offpeak"):
+        if key in part:
+            _number(part[key])
+    for step in long_steps_of(part):
+        _number(step["over"])
+        _check_part(step)
+
+
+def _check_prices(data, whole_list):
+    """Raises unless all of this can be taken as a price file: one wrong or half-written place must not take prices away
+    or put wrong ones in their place."""
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    for section in _PRICE_SECTIONS:
+        if not isinstance(data.get(section, {}), dict):
+            raise ValueError("%s is not an object" % section)
+    models, currencies = data.get("models", {}), {"USD", "CNY", *data.get("fx", {})}
+    if whole_list and not models:
+        raise ValueError("no models")
+    for name, entry in models.items():
+        try:
+            for key in ("input", "output"):  # a free model says 0, one without a price is not in the list
+                _number(entry[key])
+            _check_part(entry)
+            for change in entry.get("changes", []):
+                moment(change["from"])
+                _check_part(change)
+            for own in entry.get("mine", {}).values():
+                _number(own["price"]), _number(own["at"]), list(own["known"])
+            if entry.get("currency", "USD") not in currencies:
+                raise ValueError("unknown currency")
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("%s: %s %s" % (name, type(exc).__name__, exc)) from None
+    try:
+        for currency, rate in data.get("fx", {}).items():
+            within = _RATES_WITHIN.get(currency, (1e-9, math.inf))
+            if "days" not in rate:
+                _number(rate["per_usd"], within)
+            for month, days in rate.get("days", {}).items():
+                for day, value in days.items():
+                    dt.date(int(month[:4]), int(month[5:]), int(day))
+                    _number(value, within)
+        peak = data.get("peak", {})
+        for first, end in peak.get("hours_utc", []):
+            range(first, end)
+        for first, last in peak.get("holidays", []):
+            dt.date.fromisoformat(first), dt.date.fromisoformat(last)
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("rates or peak times: %s %s" % (type(exc).__name__, exc)) from None
+
+
+def _price_file(path, whole_list=False):
+    """What a price file says, or what it said when nothing was wrong with it; None for a file that is not there."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        _check_prices(data, whole_list)
+    except FileNotFoundError:  # taken away on purpose
+        _WHOLE.pop(path, None)
+        return None
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        written = _file_sig(path)
+        if _REFUSED.get(path) != written:
+            _REFUSED[path] = written
+            print("%s is not used%s: %s" % (path.name, ", the last whole one stays" if path in _WHOLE else "", exc), file=sys.stderr)
+        return _WHOLE.get(path)
+    _WHOLE[path] = data
+    return data
 
 
 def price_overrides():
     if _HUB_PRICES is not None:
         return _HUB_PRICES
-    try:
-        data = json.loads(USER_PRICES_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return data
-    except (OSError, ValueError):
-        pass
-    return None
+    return _price_file(USER_PRICES_PATH)
 
 
 def use_hub_prices(override):
@@ -487,13 +644,7 @@ def get_prices():
         sig = (_file_sig(PRICES_PATH), _file_sig(USER_PRICES_PATH))
         if sig != (None, None) and sig == _PRICES_SIG:
             return _PRICES_DATA
-        base = None
-        try:
-            loaded = json.loads(PRICES_PATH.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                base = loaded
-        except (OSError, ValueError):
-            pass
+        base = _price_file(PRICES_PATH, whole_list=True)
         override = price_overrides()
         if base is not None or override is not None:
             _PRICES_DATA = _merge_prices(base or {}, override or {})
@@ -774,7 +925,10 @@ def _same_model(known, name, words=_WORDS):
 
 
 RATE_KEYS = ("input", "output", "cache_read", "cache_write", "cache_write_1h")
+FOUR = RATE_KEYS[:4]
 _HOUR_MS, _DAY_MS = 3_600_000, 86_400_000
+BEIJING_MS = 8 * _HOUR_MS  # no summer time there
+_EPOCH_DAY = 719163  # date(1970, 1, 1).toordinal()
 
 
 @functools.lru_cache(maxsize=None)
@@ -845,7 +999,7 @@ def peak_times():
         hours = tuple(h for first, end in peak.get("hours_utc", []) for h in range(first, end))
         days = set()
         for first, last in peak.get("holidays", []):
-            start, stop = (dt.date.fromisoformat(d).toordinal() - 719163 for d in (first, last))  # 719163: 1970-01-01
+            start, stop = (dt.date.fromisoformat(d).toordinal() - _EPOCH_DAY for d in (first, last))
             days.update(range(start, stop + 1))
         return hours, tuple(sorted(days))
 
@@ -889,6 +1043,45 @@ def speed_of(model, raw):
     return tier
 
 
+def _days_of(currency):
+    """(days since 1970, units of `currency` for a dollar) of the days a rate was announced for, in order. Empty for a
+    currency with one rate for all time."""
+    def make(prices):
+        months = (prices.get("fx", {}).get(currency) or {}).get("days") or {}
+        found = sorted((dt.date(int(month[:4]), int(month[5:]), int(day)).toordinal() - _EPOCH_DAY, rate)
+                       for month, days in months.items() for day, rate in days.items())
+        return tuple(day for day, _ in found), tuple(rate for _, rate in found)
+
+    return _listed(("days", currency), make)
+
+
+def rate_of(currency):
+    """A function of a moment (epoch milliseconds, None: now) that gives (units of `currency` for a dollar, the day
+    that was announced, whether the moment is older than every day known). It is the rate of the day in Beijing, or of
+    the last one before it: none is announced on a weekend or a holiday, or yet for today."""
+    days, rates = _days_of(currency)
+    if not days:
+        fixed = get_prices()["fx"][currency]
+        return lambda ms: (fixed["per_usd"], fixed.get("date"), False)
+
+    def at(ms):
+        day = (int(time.time() * 1000 if ms is None else ms) + BEIJING_MS) // _DAY_MS
+        found = bisect.bisect_right(days, day) - 1
+        return rates[max(found, 0)], dt.date.fromordinal(days[max(found, 0)] + _EPOCH_DAY).isoformat(), found < 0
+
+    return at
+
+
+def currencies_of(price):
+    """The other currencies than dollars in which this is priced at some time."""
+    return {part.get("currency", "USD") for part in (price, *price.get("changes", []))} - {"USD"}
+
+
+def by_the_day(price):
+    """Whether a call of this model costs something else from one day to the next by the rate alone."""
+    return any(_days_of(currency)[0] for currency in currencies_of(price)) and not set(price.get("mine", ())) >= set(FOUR)
+
+
 def known_model(name):
     """The model on the price list with exactly this name, or None. price_for also takes what only looks like one."""
     prices = get_prices()
@@ -909,41 +1102,99 @@ def _in_time(price, at):
     return price
 
 
-def _rates(price, prompt, at, speed, off, wrote=False, read=True):
-    """What a million tokens of each kind cost, in dollars. `wrote` and `read`: the call wrote to the cache, read from
-    it. "assumed" says that what this call is charged rests on an assumption."""
-    held = _in_time(price, at)
+def _step(held, prompt):
     step = held
     for longer in long_steps_of(held):
         if prompt > longer["over"]:
             step = longer
+    return step
+
+
+def _listed_rates(step, wrote, one_cache):
+    """The numbers of a step in its own currency. No price of its own for the cache: the makers bill those tokens as
+    ordinary input. A write says the cache was asked for by name. Without one nobody knows which cache was read: the one
+    that needs nothing set is taken."""
+    inp = step.get("input", 0)
+    either = "explicit_read" in step and not one_cache
+    write = step.get("cache_write", inp)
+    return {
+        "input": inp, "output": step.get("output", 0),
+        "cache_read": step["explicit_read"] if either and wrote else step.get("cache_read", inp),
+        "cache_write": write, "cache_write_1h": step.get("cache_write_1h", write),
+    }, either
+
+
+def _own_over(price, prompt, at, listed, rates, wrote):
+    """Puts the user's numbers over the list's. One was typed for the price of the moment: a long prompt's or another
+    day's is in the same proportion to it as in the list, and no rate of a currency goes into it. A change that the list
+    learned of later does not move it: who was first to type a new price must not get it twice. Gives the kinds of tokens
+    whose rate is in dollars by that."""
+    mine = price["mine"]
+    one_cache = "cache_read" in mine
+
+    def scaled(of, key):
+        own = mine[of]
+        seen = dict(price, changes=[change for change in price.get("changes", []) if change["from"] in own["known"]])
+        then = _listed_rates(_step(_in_time(seen, own["at"]), 0), False, one_cache)[0]
+        now = _listed_rates(_step(_in_time(seen, at), prompt), wrote, one_cache)[0]
+        return own["price"] * now[key] / then[of] if then[of] else own["price"]
+
+    step = _step(_in_time(price, at), prompt)
+    either = "explicit_read" in step and not one_cache
+    for key in mine:
+        rates[key] = scaled(key, key)
+    usd = set(mine)
+    for key in ("cache_read", "cache_write"):  # what the list has no price of its own for goes on following input
+        if "input" in mine and key not in mine and key not in step and not (key == "cache_read" and either and wrote):
+            rates[key] = rates["input"]
+            usd.add(key)
+    if "cache_write_1h" not in mine:
+        if "cache_write_1h" not in step:
+            rates["cache_write_1h"] = rates["cache_write"]
+            usd |= {"cache_write_1h"} if "cache_write" in usd else set()
+        elif "cache_write" in mine and listed["cache_write"]:  # the hour of writing has no field of its own on the page
+            rates["cache_write_1h"] = scaled("cache_write", "cache_write") * listed["cache_write_1h"] / listed["cache_write"]
+            usd.add("cache_write_1h")
+    return usd
+
+
+def _rates(price, prompt, at, speed, off, wrote=False, read=True, per=None):
+    """What a million tokens of each kind cost, in dollars. `wrote` and `read`: the call wrote to the cache, read from
+    it. "assumed" says that what this call is charged rests on an assumption. With `per`, another currency is taken at
+    that rate, and "usd" names the kinds that are in dollars all the same."""
+    held = _in_time(price, at)
+    step = _step(held, prompt)
     factor = step.get(speed, held.get(speed, 1)) if speed else 1
     if off:
         factor *= held.get("offpeak", 1)
+    mine = price.get("mine") or {}
     currency = held.get("currency", "USD")
+    listed, either = _listed_rates(step, wrote, "cache_read" in mine)
+    one, guessed = 1, False
     if currency != "USD":
-        factor /= get_prices()["fx"][currency]["per_usd"]
-    # No price of its own for the cache: the makers bill those tokens as ordinary input.
-    inp = step.get("input", 0)
-    rates = {"input": inp, "output": step.get("output", 0)}
-    # A write says the cache was asked for by name. Without one nobody knows which cache was read: the one that needs
-    # nothing set is taken, and marked.
-    either = "explicit_read" in step
-    rates["cache_read"] = step["explicit_read"] if either and wrote else step.get("cache_read", inp)
-    rates["cache_write"] = step.get("cache_write", inp)
-    rates["cache_write_1h"] = step.get("cache_write_1h", rates["cache_write"])
+        one = per
+        if one is None:
+            one, _, guessed = rate_of(currency)(at)
+    rates = {key: value / one for key, value in listed.items()} if one != 1 else dict(listed)
+    usd = _own_over(price, prompt, at, listed, rates, wrote) if mine else set()
     if factor != 1:
         rates = {key: value * factor for key, value in rates.items()}
-    doubt = read and ("cache_read" in held.get("doubt", ()) or (either and not wrote))
-    rates.update(label=price.get("label"), assumed=bool(held.get("assumed") or step.get("assumed") or doubt))
+    if mine:
+        assumed = bool(price.get("assumed"))
+    else:
+        assumed = bool(held.get("assumed") or step.get("assumed"))
+    doubt = read and "cache_read" not in mine and ("cache_read" in held.get("doubt", ()) or (either and not wrote))
+    rates.update(label=price.get("label"), assumed=bool(assumed or doubt or (guessed and not usd >= set(FOUR))))
+    if per is not None:
+        rates["usd"] = usd if currency != "USD" else set(rates) - {"label", "assumed"}
     return rates
 
 
-def price_for(model, prompt=0, at=None, speed="", off=False, wrote=False, read=True):
+def price_for(model, prompt=0, at=None, speed="", off=False, wrote=False, read=True, per=None):
     """The rates of one call: its prompt size, its time (None: now), its speed, whether it was off the peak, and whether
     it wrote to the cache and read from it."""
     price = _base_price(model)
-    return _rates(price, prompt, at, speed, off, wrote, read) if price else None
+    return _rates(price, prompt, at, speed, off, wrote, read, per) if price else None
 
 
 def _names(prices):
@@ -993,17 +1244,15 @@ def model_rates(model_id):
     if not price:
         return None
     price.pop("label")
-    currency = _base_price(model_id).get("currency", "USD")
-    if currency != "USD":
-        price["fx"] = dict(get_prices()["fx"][currency], currency=currency)
+    entry = _base_price(model_id)
+    currency = _in_time(entry, None).get("currency", "USD")
+    if currency != "USD" and not set(entry.get("mine", ())) >= set(FOUR):
+        per, day, _ = rate_of(currency)(None)
+        price["fx"] = {"currency": currency, "per_usd": per, "date": day, "source": get_prices()["fx"][currency].get("source")}
     return price
 
 
-def _parse_rate(value, field, default=None):
-    if value is None or value == "":
-        if default is not None:
-            return float(default)
-        raise ValueError("%s rate required" % field)
+def _parse_rate(value, field):
     if isinstance(value, bool):
         raise ValueError("%s must be a number" % field)
     try:
@@ -1015,49 +1264,61 @@ def _parse_rate(value, field, default=None):
     return num
 
 
-def _follow(old, new, key, value):
-    """A rate the page does not ask for, after the one it belongs to changed from old to new."""
-    if new[key] == old[key]:
-        return value
-    return round(value * new[key] / old[key], 6) if old[key] else new[key]
+def _written_before(price):
+    """A price of one's own as a version before this one wrote it: every number in dollars, for long prompts and other
+    days too, so that it counts the same after going back. A price in yuan is taken at today's rate, as then."""
+    today = {currency: rate_of(currency)(None)[0] for currency in currencies_of(price)}
+
+    def part(at):
+        held = _in_time(price, at)
+        per = today.get(held.get("currency"), 1)
+
+        def numbers(prompt):
+            step = _step(held, prompt)
+            found = _rates(price, prompt, at, "", False, per=per)
+            kept = {key: found[key] for key in RATE_KEYS}
+            if "explicit_read" in step and "cache_read" not in price["mine"]:
+                kept["explicit_read"] = _rates(price, prompt, at, "", False, wrote=True, per=per)["cache_read"]
+            kept.update({key: step[key] for key in ("fast", "ultrafast", "flex", "offpeak") if key in step})
+            return kept
+
+        result = numbers(0)
+        if "cache_read" not in price["mine"] and "doubt" in held:
+            result["doubt"] = held["doubt"]
+        if "long" in held:  # an empty one too: from that day on there is no step any more
+            result["long"] = [dict(numbers(step["over"] + 1), over=step["over"]) for step in long_steps_of(held)]
+        return result
+
+    entry = part(0)  # before every change
+    if price.get("changes"):
+        entry["changes"] = [dict(part(moment(change["from"])), **{"from": change["from"]}) for change in price["changes"]]
+    return entry
 
 
-def _scaled(part, old, new, own):
-    """A long prompt's price or a later day's, after the price of now was changed: in the same proportion, and zero stays
-    zero. `own` are the rates the entry now says itself: one that `part` left to input has to be said there too."""
-    found = dict(part)
-    for key, value in part.items():
-        if key in RATE_KEYS:
-            found[key] = _follow(old, new, "cache_write" if key == "cache_write_1h" else key, value)
-    for key in ("cache_read", "cache_write"):
-        if key in own and key not in part and "input" in part and new[key] != old[key]:
-            found[key] = _follow(old, new, key, part["input"])
-    if part.get("long"):
-        steps = [_scaled(step, old, new, own) for step in long_steps_of(part)]
-        found["long"] = steps if isinstance(part["long"], list) else steps[0]
-    return found
-
-
-def _in_dollars(price):
-    """The entry with all its rates in dollars, as a price set on the page is."""
-    currency = price.get("currency", "USD")
-    if currency == "USD":
-        return dict(price)
-    per = get_prices()["fx"][currency]["per_usd"]
-
-    def convert(part):
-        found = {k: v / per if k in RATE_KEYS else v for k, v in part.items() if k != "currency"}
-        if part.get("long"):
-            found["long"] = [convert(step) for step in long_steps_of(part)]
-        if part.get("changes"):
-            found["changes"] = [convert(change) for change in part["changes"]]
-        return found
-
-    return convert(price)
+def _new_entry(model_id, found, given, merged, own):
+    """What is saved for a model that has a price: the numbers typed now and before, and which price of the list they
+    are over. The rest is for a version before this one, which takes the entry as it is."""
+    typed = {"at": int(time.time() * 1000), "known": [change["from"] for change in found.get("changes", [])]}
+    mine = dict(found.get("mine", {}), **{key: dict(typed, price=value) for key, value in given.items()})
+    entry = _written_before(_over(found, mine))
+    entry.update({key: found[key] for key in ("label", "assumed") if key in found})
+    entry["mine"] = mine
+    name = next((name for name, price in merged.items() if price is found), model_id)
+    before = own.get(name)
+    if before is None:
+        entry["of"] = name
+    elif _still_ours(before):
+        entry.update({key: before[key] for key in ("of", "under") if key in before})
+    else:  # saved whole by an earlier version
+        entry["under"] = _as_saved_before(before)
+    entry["wrote"] = {key: entry[key] for key in RATE_KEYS}
+    return entry
 
 
 def save_model_price(body, persist=None):
-    """Persist a model's rate override and reload atomically."""
+    """Persist a model's rate override and reload atomically. A field that is left out or empty, or named in `kept`
+    because nobody typed it, stays as it was, and so does one that says what it said: only a number that was changed is
+    the user's."""
     global _PRICES_SIG
     if not isinstance(body, dict):
         raise ValueError("JSON object required")
@@ -1068,59 +1329,37 @@ def save_model_price(body, persist=None):
     if len(model_id) > 200 or not model_id.isprintable():  # it is written into queries, see analytics.by_model
         raise ValueError("model name too long or not printable")
 
-    inp = _parse_rate(body.get("input"), "input")
-    out = _parse_rate(body.get("output"), "output")
-    cr = _parse_rate(body.get("cache_read"), "cache_read", default=0.0)
-    cw = _parse_rate(body.get("cache_write"), "cache_write", default=0.0)
-    has_cw1 = "cache_write_1h" in body and body.get("cache_write_1h") not in (None, "")
-    cw1 = _parse_rate(body.get("cache_write_1h"), "cache_write_1h", default=cw) if has_cw1 else cw
-    assumed = bool(body.get("assumed", False))
+    kept = body.get("kept")
+    kept = [key for key in kept if isinstance(key, str)] if isinstance(kept, list) else []
+    given = {key: _parse_rate(body[key], key) for key in RATE_KEYS if key not in kept and body.get(key) not in (None, "")}
+    raw_label = body.get("label")
+    label = raw_label.strip() if isinstance(raw_label, str) else ""
+    assumed = body.get("assumed") is True
 
     with PRICES_LOCK:
-        merged_now = get_prices()
-        existing = (merged_now.get("models") or {}).get(model_id) or _base_price(model_id)
-        override = dict(price_overrides() or {})
+        merged = get_prices().get("models") or {}
+        current = price_overrides()
+        if current is None and persist is None and USER_PRICES_PATH.exists():
+            raise ValueError("%s cannot be read: it is left as it is" % USER_PRICES_PATH.name)
+        override = dict(current or {})
         models = override["models"] = dict(override.get("models") or {})
-        new = {"input": inp, "output": out, "cache_read": cr, "cache_write": cw}
-        if existing:
-            # The page asks for the four prices of now. Everything else follows the one it belongs to, so that a price
-            # saved as it is changes no cost: long prompts, other days, the hour of writing.
-            existing = _in_dollars(existing)
-            old = _rates(existing, 0, None, "", False)
-            entry = dict(existing)
-            changes = existing.get("changes", [])
-            for key, value in new.items():
-                if value == old[key] or (key not in existing and value == new["input"]):
-                    continue  # as it was, or still no price of its own: the cache goes on following input
-                later = any(key in change for change in changes)
-                entry[key] = _follow(old, new, key, existing.get(key, old[key])) if later else value
-            if "cache_write_1h" in existing:
-                entry["cache_write_1h"] = _follow(old, new, "cache_write", existing["cache_write_1h"])
-            own = set(entry) & set(RATE_KEYS)
-            if existing.get("long"):
-                entry["long"] = _scaled({"long": existing["long"]}, old, new, own)["long"]
-            if changes:
-                entry["changes"] = [_scaled(change, old, new, own) for change in changes]
-            # One price of one's own for cached tokens is the price of both caches, and nothing about it is a guess.
-            if new["cache_read"] != old["cache_read"]:
-                for part in (entry, *long_steps_of(entry)):
-                    part.pop("explicit_read", None)
-                    part.pop("doubt", None)
-            for step in long_steps_of(entry):
-                step.pop("assumed", None)
-            if any(new[key] != old[key] for key in new):
-                entry.pop("source", None)  # it is the user's price now
-                entry.pop("read", None)
+        found = merged.get(model_id) or _base_price(model_id)
+        if found:
+            old = _rates(found, 0, None, "", False)
+            changed = {key: value for key, value in given.items() if not math.isclose(value, old[key], rel_tol=1e-9)}
+            for key in ("cache_read", "cache_write"):  # as new input, where the list has no price of its own: follows it
+                if key in changed and key not in found and changed[key] == changed.get("input"):
+                    del changed[key]
+            if not changed and (not label or label == found.get("label")) and not (assumed and not found.get("assumed")):
+                return _saved(model_id)  # saved as it was: nothing is written
+            entry = _new_entry(model_id, found, changed, merged, models)
         else:
-            entry = dict(new)
-        if has_cw1:
-            entry["cache_write_1h"] = cw1
-        raw_label = body.get("label")
-        if isinstance(raw_label, str) and raw_label.strip():
-            entry["label"] = raw_label.strip()
-        elif not entry.get("label"):
-            entry["label"] = MODEL_LABELS.get(model_id, model_id)
-        label = entry["label"]
+            for key in ("input", "output"):
+                if key not in given:
+                    raise ValueError("%s rate required" % key)
+            entry = dict(given)
+        if label or not entry.get("label"):
+            entry["label"] = label or MODEL_LABELS.get(model_id, model_id)
         entry.pop("assumed", None)
         if assumed:
             entry["assumed"] = True
@@ -1137,20 +1376,13 @@ def save_model_price(body, persist=None):
             _PRICES_SIG = None
             _PRICE_CACHE.clear()
             get_prices()
+        return _saved(model_id)
 
-    return {
-        "ok": True,
-        "model": model_id,
-        "label": label,
-        "rates": {
-            "input": inp,
-            "output": out,
-            "cache_read": cr,
-            "cache_write": cw,
-            "cache_write_1h": entry.get("cache_write_1h", cw),
-            "assumed": assumed,
-        },
-    }
+
+def _saved(model_id):
+    price = price_for(model_id)
+    return {"ok": True, "model": model_id, "label": model_label(model_id),
+            "rates": {key: price[key] for key in (*RATE_KEYS, "assumed")}}
 
 
 def cost_of(price, input_tokens, cache_read, cache_write, cache_write_1h, output, reported_cost=None):

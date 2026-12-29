@@ -62,7 +62,14 @@ export function named(answer) {
   return answer;
 }
 
-export const fetchOverview = (params, signal) => request("/api/overview", { params, signal }).then(named);
+/** With words to look for go the ones this page shows where there is no name, in its language: those are found too. */
+export async function fetchOverview(params, signal) {
+  if (params.q) {
+    await ready; // as for the calls below
+    params = { ...params, unnamed: t("model.unnamed"), noproject: t("project.none") };
+  }
+  return named(await request("/api/overview", { params, signal }));
+}
 export async function fetchCalls({ q, ...params }, signal) {
   if (q) await ready; // the first question can be put before the words are there
   return named(await request("/api/calls", { params: { ...params, q: q && q.toLowerCase() === modelName(UNNAMED).toLowerCase() ? UNNAMED : q }, signal }));
@@ -71,4 +78,5 @@ export const fetchNames = (params, signal) => request("/api/names", { params, si
 export const fetchTools = (signal) => request("/api/tools", { signal });
 export const fetchConfig = () => request("/api/config");
 export const saveTimezone = (timezone) => request("/api/config", { body: { timezone } });
+export const saveRefresh = (refresh) => request("/api/config", { body: { refresh } });
 export const saveModelPrice = (payload) => request("/api/prices", { body: payload });

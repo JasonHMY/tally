@@ -14,13 +14,15 @@ final class Panel: NSObject, NSWindowDelegate {
     var isAway: Bool { !window.isVisible }
 
     private static let size = NSSize(width: 440, height: 720)
-    private static let round = 22.0
+    fileprivate static let round = 22.0
     private static let margin = NSSize(width: 56, height: 64) // around the panel, for its shadow
     private static let mark = NSRect(x: 24, y: 10, width: 24, height: 24) // from the top left corner
     #if DEBUG // looked at by a script, behind the windows of whoever works here: see AppDelegate.show
     fileprivate static let isBehind = ProcessInfo.processInfo.environment["TALLY_AWAY"] != nil
     private static let isStill = ProcessInfo.processInfo.environment["TALLY_STILL"] != nil // where another window covers it, nothing would move
+    private static let place = Double(ProcessInfo.processInfo.environment["TALLY_AT"] ?? "") // for a picture with what is behind it
     #else
+    private static let place: Double? = nil
     fileprivate static let isBehind = false
     private static let isStill = false
     #endif
@@ -38,6 +40,9 @@ final class Panel: NSObject, NSWindowDelegate {
     private var last = 0.0
     private var clicks: Any?
     private var (from, to, stem) = (NSRect.zero, NSRect.zero, NSPoint.zero)
+    private var flies = true // no strokes in the menu bar, no way for them
+    private var ahead: pid_t? // the app in front when it was opened
+    private var (ground, bar) = (NSRect.zero, NSRect.zero) // the screen it is on, and where the window of the item really is
 
     init(_ item: NSStatusItem, page: NSView) {
         self.item = item
@@ -80,14 +85,23 @@ final class Panel: NSObject, NSWindowDelegate {
     func toggle() { isOpen ? close() : open() }
 
     private func open() {
-        guard let button = item.button, let bar = button.window, let screen = bar.screen else { return }
-        if isAway { place(bar.convertToScreen(button.convert(button.bounds, to: nil)), on: screen) }
+        guard let button = item.button, let window = button.window, var screen = window.screen else { return }
+        // With several screens, or among the hidden items, the window may still say where the item was before (macOS 27). The press knows better.
+        bar = window.frame
+        if let press = NSApp.currentEvent, press.type == .leftMouseDown, press.window === window {
+            let hand = NSEvent.mouseLocation
+            bar.origin = NSPoint(x: hand.x - press.locationInWindow.x, y: hand.y - press.locationInWindow.y)
+            screen = NSScreen.screens.first { $0.frame.contains(hand) } ?? screen
+        }
+        ahead = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        sheet.isGlass = Glass.isOn
+        if isAway { place(on: screen) }
         slot(.empty)
-        if Self.isBehind { window.orderFrontRegardless() } else { // no focus, and a press elsewhere does not close it
-            window.makeKeyAndOrderFront(nil)
+        if Self.isBehind { self.window.orderFrontRegardless() } else { // no focus, and a press elsewhere does not close it
+            self.window.makeKeyAndOrderFront(nil)
             clicks = clicks ?? NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 // A press on the item itself is answered by the item.
-                if let self, self.item.button?.window?.frame.contains(NSEvent.mouseLocation) != true { self.close() }
+                if let self, !self.bar.contains(NSEvent.mouseLocation) { self.close() }
             }
         }
         move(to: 1)
@@ -101,29 +115,41 @@ final class Panel: NSObject, NSWindowDelegate {
         move(to: 0)
     }
 
-    /// A sheet of the panel takes the keys for a while. Anything else means the panel is done with.
+    /// A sheet of the panel takes the keys for a while. Otherwise the panel is done with, if somebody went elsewhere. A menu that a
+    /// script opens in another program takes the keys as well, and gives them back: nobody has done anything, so the panel stays (12-29).
     func windowDidResignKey(_ note: Notification) {
-        DispatchQueue.main.async { [self] in
+        Task {
+            if !isLeft { try? await Task.sleep(for: .milliseconds(300)) } // the system may say a little later who is in front now
             if let key = NSApp.keyWindow, key === window || key.sheetParent === window || key.parent === window { return }
-            close()
+            if isLeft { close() }
         }
     }
+    private var isLeft: Bool {
+        let key = [CGEventType.keyDown, .flagsChanged].map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min()!
+        return Self.isLeft(ahead, for: NSWorkspace.shared.frontmostApplication?.processIdentifier, key: key)
+    }
+    /// Another app is in front, or a key was just pressed, as for Spotlight. A press of the mouse elsewhere is seen by itself.
+    static func isLeft(_ before: pid_t?, for now: pid_t?, key: Double) -> Bool { now != before || key < 0.5 }
 
-    /// The screen under the panel may be gone, and with it the frames that would bring the strokes home.
+    /// The screen under the panel may be gone, and with it the frames that would bring the strokes home. The system says the same whenever
+    /// the Dock gets wider or narrower, which is with every app that starts or ends: that is no reason to close.
     @objc private func screensChanged() {
-        guard !isAway else { return }
+        guard !isAway, !NSScreen.screens.contains(where: { $0.frame == ground }) else { return }
         close()
         arrive()
     }
 
     // MARK: where everything is
 
-    private func place(_ button: NSRect, on screen: NSScreen) {
+    private func place(on screen: NSScreen) {
+        let view = item.button!, image = (view.cell as? NSButtonCell)?.imageRect(forBounds: view.bounds) ?? .zero
+        let (button, small) = (view.convert(view.bounds, to: nil).offsetBy(dx: bar.minX, dy: bar.minY), view.convert(image, to: nil).offsetBy(dx: bar.minX, dy: bar.minY))
+        ground = screen.frame
         let edge = screen.visibleFrame.insetBy(dx: 8, dy: 0)
         let top = min(button.minY, edge.maxY) - 6
         let size = NSSize(width: Self.size.width, height: min(Self.size.height, top - edge.minY - 8))
         var left = min(max(button.midX - size.width / 2, edge.minX), edge.maxX - size.width).rounded()
-        if Self.isBehind { left = screen.frame.maxX - 6 }
+        if Self.isBehind { left = Self.place ?? screen.frame.maxX - 6 }
         let panel = NSRect(x: left, y: top - size.height, width: size.width, height: size.height)
         window.setFrame(panel.insetBy(dx: -Self.margin.width, dy: -Self.margin.height), display: false)
         sheet.frame = NSRect(x: Self.margin.width, y: Self.margin.height, width: size.width, height: size.height)
@@ -132,11 +158,11 @@ final class Panel: NSObject, NSWindowDelegate {
         standing.frame = NSRect(x: Self.mark.minX, y: size.height - Self.mark.maxY, width: Self.mark.width, height: Self.mark.height)
 
         // the way of the strokes, on the screen
-        let image = (item.button?.cell as? NSButtonCell)?.imageRect(forBounds: item.button!.bounds) ?? .zero
-        let small = item.button!.window!.convertToScreen(item.button!.convert(image, to: nil))
         let around = Marks.around
         from = NSRect(x: small.minX + around.minX * small.width, y: small.maxY - around.maxY * small.height, width: around.width * small.width, height: around.height * small.height)
         to = standing.frame.offsetBy(dx: panel.minX, dy: panel.minY)
+        flies = view.image != nil
+        if !flies { from = to }
         stem = NSPoint(x: button.midX - window.frame.minX, y: sheet.frame.maxY)
         between.setFrame(from.union(to).insetBy(dx: -8, dy: -8).integral, display: false)
         for layer in [leaving, arriving] { layer.contentsScale = screen.backingScaleFactor }
@@ -200,7 +226,7 @@ final class Panel: NSObject, NSWindowDelegate {
         leaving.frame = NSRect(x: now.minX - around.minX * width, y: now.maxY + around.minY * height - height, width: width, height: height)
         // The strokes stay where they are, and the icon comes up around them.
         arriving.opacity = Float(min(1, way * 2.2))
-        leaving.opacity = Float(1 - max(0, min(1, (way - 0.3) * 2.2)))
+        leaving.opacity = flies ? Float(1 - max(0, min(1, (way - 0.3) * 2.2))) : 0
         if isOpen, way > 0.7 || settled { slot(.chevron) }
         guard settled else { return }
         link?.invalidate()
@@ -232,10 +258,24 @@ private struct Spring {
 
 /// Its colours follow light and dark, also while the panel is open.
 private final class Sheet: NSView {
+    private var glass: NSView?
+    var isGlass = false {
+        didSet {
+            guard isGlass != oldValue else { return }
+            glass?.removeFromSuperview()
+            glass = isGlass ? Glass.pane(round: Panel.round) : nil
+            if let glass {
+                (glass.frame, glass.autoresizingMask) = (bounds, [.width, .height])
+                addSubview(glass, positioned: .below, relativeTo: subviews.first)
+            }
+            needsDisplay = true
+        }
+    }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
-        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        layer?.backgroundColor = isGlass ? nil : NSColor.windowBackgroundColor.cgColor
         layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+        layer?.borderWidth = isGlass ? 0 : 0.5
     }
 }
 

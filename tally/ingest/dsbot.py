@@ -17,7 +17,7 @@ from ..db import (
     readonly_sqlite,
     upsert_sessions,
 )
-from .utils import file_signature
+from .utils import file_signature, name_of, one_record, text_of, timed, token_count, whole
 
 DSBOT_CANDIDATES = (
     HOME / ".dsbot/data/bot/usage.sqlite",
@@ -95,43 +95,40 @@ def ingest(conn, db_path=None):
         traceback.print_exc()
         return {"files": 0, "events": 0, "sessions": 0, "excluded": 0, "error": True}
 
-    session_rows = [
-        ("dsbot", r["session"], r["name"] or "", "")
-        for r in owner_rows
-        if r["session"]
-    ]
+    session_rows = []
+    for r in owner_rows:
+        with one_record(conn, "dsbot"):
+            session_rows.append(("dsbot", name_of(r["session"]), text_of(r["name"]), ""))  # no id: no row
 
     events, void = [], []
     seen_sessions = set()
     for r in call_rows:
-        inp = int(r["input"] or 0)
-        cr = int(r["cache_read"] or 0)
-        cw = int(r["cache_write"] or 0)
-        out = int(r["output"] or 0)
-        if not (inp or cr or cw or out):
-            void.append(("dsbot:" + str(r["key"]),))  # still there and counts nothing: DS Bot took it back
-            continue
-        raw_prov = (r["provider"] or "").strip().lower()
-        fallback_prov = _PROVIDER_MAP.get(raw_prov, raw_prov or "deepseek")
-        sid = r["session"] or "unknown"
-        kind = (r["kind"] or "turn").strip() or "turn"
-        events.append(
-            make_event(
-                "dsbot:" + str(r["key"]),
-                "dsbot",
-                sid,
-                "DS Bot",
-                fallback_prov,
-                r["model"] or "unknown",
-                kind,
-                int(r["time"] or 0),
-                inp,
-                cr,
-                cw,
-                out,
+        with one_record(conn, "dsbot"):
+            inp, cr, cw, out = (token_count(r[k]) for k in ("input", "cache_read", "cache_write", "output"))
+            if not (inp or cr or cw or out):
+                void.append(("dsbot:" + str(r["key"]),))  # still there and counts nothing: DS Bot took it back
+                continue
+            raw_prov = name_of(r["provider"]).strip().lower()
+            fallback_prov = _PROVIDER_MAP.get(raw_prov, raw_prov or "deepseek")
+            sid = name_of(r["session"]) or "unknown"
+            kind = name_of(r["kind"]).strip() or "turn"
+            events.append(
+                timed(make_event(
+                    "dsbot:" + str(r["key"]),
+                    "dsbot",
+                    sid,
+                    "DS Bot",
+                    fallback_prov,
+                    name_of(r["model"]) or "unknown",
+                    kind,
+                    whole(r["time"]),
+                    inp,
+                    cr,
+                    cw,
+                    out,
+                ))
             )
-        )
-        seen_sessions.add(sid)
+            seen_sessions.add(sid)
 
     # A call that is no longer there was cleaned up, not taken back: what it said stays counted.
     conn.executemany("DELETE FROM events WHERE id=?", void)

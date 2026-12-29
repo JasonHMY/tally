@@ -8,6 +8,7 @@ struct AddressView: View {
     @State private var text = Store.address?.absoluteString ?? ""
     @State private var why = ""
     @State private var asking = false
+    @FocusState private var isTyping: Bool
 
     var body: some View { if desk.page == nil { first } else { form } }
 
@@ -15,7 +16,7 @@ struct AddressView: View {
 
     private var field: some View {
         TextField(t("Address"), text: $text, prompt: Text(verbatim: "https://"))
-            .keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.go)
+            .keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.go).focused($isTyping)
             .onSubmit(open).disabled(asking)
     }
 
@@ -23,7 +24,7 @@ struct AddressView: View {
         Form {
             Section { field } footer: { if why.isEmpty { hint } else { Text(why).foregroundStyle(Tint.danger) } }
         }
-        .navigationTitle(t("Address")).smallTitle()
+        .navigationTitle(t("Address")).title(isLarge: false)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 if asking { ProgressView() } else { DoneButton(action: open).disabled(text.isEmpty || text == desk.page?.absoluteString) }
@@ -41,6 +42,7 @@ struct AddressView: View {
                 field
                     .padding(.horizontal, 18).frame(minHeight: 52)
                     .background(.fill.tertiary, in: .capsule)
+                    .contentShape(.capsule).onTapGesture { isTyping = true } // by itself only the line of text can be tapped
                     .padding(.top, 12)
                 Text(why).font(.footnote).foregroundStyle(Tint.danger).opacity(why.isEmpty ? 0 : 1)
             }
@@ -48,25 +50,37 @@ struct AddressView: View {
         }
         .defaultScrollAnchor(.center, for: .alignment).scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom) {
-            Button(action: open) {
-                Text(t("Open Tally")).opacity(asking ? 0 : 1).overlay { if asking { ProgressView() } }.frame(maxWidth: .infinity)
+            VStack(spacing: 12) {
+                Button(action: open) {
+                    Text(t("Open Tally")).opacity(asking ? 0 : 1).overlay { if asking { ProgressView() } }.frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.extraLarge)
+                .disabled(asking || text.isEmpty)
+                ConsentLine()
             }
-            .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.extraLarge)
-            .disabled(asking || text.isEmpty).padding(24)
+            .padding(24)
         }
+        .onAppear { Welcome.reached(.addressShown) }
         .multilineTextAlignment(.center)
         .frame(maxWidth: 480)
     }
 
     private func open() {
         guard !asking else { return }
-        guard let page = pageAddress(text) else { return why = t("This address does not work. It has to start with https://.") }
+        let isFirst = desk.page == nil
+        let failed = { if isFirst { Welcome.reached(.addressFail) } }
+        guard let page = pageAddress(text) else { failed(); return why = t("This address does not work. It has to start with https://.") }
         (why, asking) = ("", true)
         Task {
             defer { asking = false }
-            guard let data = await Store.ask(page) else { return why = String(format: t("Cannot open %@."), page.host() ?? "") }
+            guard let data = await Store.ask(page) else { failed(); return why = String(format: t("Cannot open %@."), page.host() ?? "") }
             guard (try? JSONDecoder().decode(Snapshot.self, from: data)) != nil else {
+                failed()
                 return why = String(format: t("There is no Tally at %@, or one from before 2.3."), page.host() ?? "")
+            }
+            if isFirst { // only now does the first screen go on: that is the yes, for the key on the keyboard as for the button
+                Welcome.agreed()
+                Welcome.reached(.addressOK)
             }
             Store.address = page
             Store.keep(data)

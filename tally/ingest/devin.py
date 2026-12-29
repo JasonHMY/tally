@@ -20,7 +20,10 @@ from ..db import (
     readonly_sqlite,
     upsert_sessions,
 )
-from .utils import file_signature, has_numbers, is_dsbot_temp_dir, platform_data_candidates
+from .utils import (
+    BadRecord, file_signature, has_numbers, is_dsbot_temp_dir, json_object, name_of, one_record, platform_data_candidates,
+    text_of, timed, token_count, whole,
+)
 
 DEVIN_DB = HOME / ".local/share/devin/cli/sessions.db"
 
@@ -77,8 +80,8 @@ def _dim_model(raw_dims):
             if dim.get("uid") == "model":
                 val = ((dim.get("kind") or {}).get("Metric") or {}).get("value")
                 if val:
-                    return str(val)
-    except (TypeError, ValueError):
+                    return text_of(val)
+    except (TypeError, ValueError, AttributeError, RecursionError):  # only a hint: the session's model stands in
         pass
     return ""
 
@@ -102,12 +105,12 @@ def ingest(conn, db_path=None):
             excluded_sessions = set()
             for row in src.execute("SELECT id, title, model, working_directory FROM sessions"):
                 sid = row["id"]
-                wd = row["working_directory"] or ""
+                wd = text_of(row["working_directory"])
                 if is_dsbot_temp_dir(wd):
                     excluded_sessions.add(sid)
                     continue
-                session_models[sid] = row["model"] or ""
-                session_rows.append(("devin", sid, row["title"] or "", wd))
+                session_models[sid] = text_of(row["model"])
+                session_rows.append(("devin", sid, text_of(row["title"]), wd))
 
             upsert_sessions(conn, session_rows)
             meta_set(conn, "devin_excluded_dsbot", len(excluded_sessions))
@@ -149,40 +152,43 @@ def ingest(conn, db_path=None):
                 sid = row["session_id"]
                 if sid in excluded_sessions:
                     continue
-                try:
-                    metrics = json.loads(row["metrics"])
-                except (TypeError, ValueError):
+                event = None
+                with one_record(conn, "devin"):
+                    metrics = json_object(row["metrics"]) if isinstance(row["metrics"], str) else None
+                    if metrics is None:
+                        raise BadRecord("no metrics")
+                    # Prefer structured metadata.generation_model (100% present, distinguishes SWE-2 Flash),
+                    # then response_dimensions, then session default.
+                    gen_fp = name_of(row["gen_model"]).strip()
+                    raw_model = (
+                        gen_fp
+                        or _dim_model(row["dims"])
+                        or session_models.get(sid)
+                        or "unknown"
+                    )
+                    created = whole(row["created_at"])
+                    if 0 < created < 10**11:
+                        created *= 1000
+                    event = timed(make_event(
+                        "devin:%s" % (row["req"] or "row:%s" % row["row_id"]),
+                        "devin",
+                        name_of(sid),
+                        "Devin",
+                        "devin",
+                        raw_model,
+                        "turn",
+                        created,
+                        token_count(metrics.get("input_tokens")),
+                        token_count(metrics.get("cache_read_tokens")),
+                        token_count(metrics.get("cache_creation_tokens")),
+                        token_count(metrics.get("output_tokens")),
+                        raw_model=raw_model,
+                        fingerprint=gen_fp or raw_model,
+                        duration_ms=metrics.get("total_time_ms"),
+                        ttft_ms=metrics.get("ttft_ms"),
+                    ))
+                if not event:
                     continue
-                # Prefer structured metadata.generation_model (100% present, distinguishes SWE-2 Flash),
-                # then response_dimensions, then session default.
-                gen_fp = (row["gen_model"] or "").strip()
-                raw_model = (
-                    gen_fp
-                    or _dim_model(row["dims"])
-                    or session_models.get(sid)
-                    or "unknown"
-                )
-                created = int(row["created_at"] or 0)
-                if 0 < created < 10**11:
-                    created *= 1000
-                event = make_event(
-                    "devin:%s" % (row["req"] or "row:%s" % row["row_id"]),
-                    "devin",
-                    sid,
-                    "Devin",
-                    "devin",
-                    raw_model,
-                    "turn",
-                    created,
-                    int(metrics.get("input_tokens") or 0),
-                    int(metrics.get("cache_read_tokens") or 0),
-                    int(metrics.get("cache_creation_tokens") or 0),
-                    int(metrics.get("output_tokens") or 0),
-                    raw_model=raw_model,
-                    fingerprint=gen_fp or raw_model,
-                    duration_ms=metrics.get("total_time_ms"),
-                    ttft_ms=metrics.get("ttft_ms"),
-                )
                 if not has_numbers(event):
                     continue  # a second copy of a call may carry no numbers, so it takes nothing back
                 batch.append(event)

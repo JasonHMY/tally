@@ -12,10 +12,47 @@ struct LimitsPage: View {
 
     var body: some View {
         Screen(query: desk.overview(), title: Page.limits.name, hasTime: false) { (data: Overview) in
-            LimitsSection(data: data, isAlone: true)
-            if data.plans(Date.now.timeIntervalSince1970 * 1000).isEmpty { ContentUnavailableView { Text(t("No limits known yet")).font(.headline) }.listRowBackground(Color.clear) }
+            let now = Date.now.timeIntervalSince1970 * 1000, plans = data.plans(now)
+            ForEach(plans) { WindowsSection(plan: $0, now: now) }
+            if plans.isEmpty { ContentUnavailableView { Text(t("No limits known yet")).font(.headline) }.listRowBackground(Color.clear) }
         }
     }
+}
+
+/// Every window of one plan: the page has room for all of them.
+private struct WindowsSection: View {
+    var plan: Snapshot.Plan, now: Double
+    @Environment(Desk.self) private var desk
+    @Environment(\.isStacked) private var isStacked
+
+    var body: some View {
+        let units = Units(plan.windows.map { numbers.share($0.left / 100) })
+        let line = isStacked ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
+        Section { Board {
+            HStack(alignment: .firstTextBaseline) {
+                HStack(spacing: 7) { Dot(company: plan.provider); Text(plan.whole) }.frame(maxWidth: .infinity, alignment: .leading)
+                Text(say("limit.left"))
+            }
+            .font(.footnote).foregroundStyle(.secondary).listRowSeparator(.hidden)
+            ForEach(plan.windows, id: \.self) { w in
+                let out = w.out(read: plan.at, now: now), ends = out > 0 && out < .infinity
+                let resets = w.resets.flatMap { numbers.length(max(60_000, $0 - now)) }.map { say("limit.resets") + " " + $0.whole } ?? say("limit.idle")
+                let note = ends ? say("limit.out", ["in": numbers.length(max(60_000, out - now))?.whole ?? ""]) : plan.isOld(w) ? say("limit.old", ["ago": numbers.since(plan.read(w))]) : ""
+                Opens {
+                    VStack(alignment: .leading, spacing: 6 - rowRoom) {
+                        Rank(amount: numbers.share(w.left / 100), units: units, part: w.left / 100, tint: desk.tint(plan.provider), mark: w.left <= 0 ? .warns : .plain) { Text(Self.name(w)) }
+                        line { Text(resets).frame(maxWidth: .infinity, alignment: .leading); said(note, ends) }
+                        .font(.round(.footnote, .regular)).foregroundStyle(.secondary)
+                    }
+                    .padding(.bottom, rowRoom).accessibilityElement(children: .combine)
+                } leaf: { LimitView(plan: plan) }
+                .listRowSeparator(.hidden)
+            }
+        } }
+    }
+
+    @ViewBuilder private func said(_ note: String, _ ends: Bool) -> some View { if !note.isEmpty { Text(note).foregroundStyle(ends ? AnyShapeStyle(Tint.warn) : AnyShapeStyle(.secondary)) } }
+    static func name(_ w: Snapshot.Window) -> String { [numbers.length(w.minutes * 60_000)?.whole ?? "", w.scope].filter { !$0.isEmpty }.joined(separator: " · ") }
 }
 
 /// The one plan that matters most, in a few words: the first that is used up before it starts again, or else the one with the least left.
@@ -33,7 +70,6 @@ struct FirstLimit: View {
 /// What is left of each plan, by the window that stops the work first.
 struct LimitsSection: View {
     var data: Overview
-    var isAlone = false // on a page that has its name already
     @Environment(Desk.self) private var desk
     @Environment(\.isStacked) private var isStacked
     @ScaledMetric(relativeTo: .subheadline) private var names = 100
@@ -45,14 +81,12 @@ struct LimitsSection: View {
         let plans = data.plans(now)
         if !plans.isEmpty {
             Section {
-                if !isAlone || !isStacked {
-                    HStack(spacing: 8) {
-                        if !isAlone { Text(say("limits")).font(.headline).accessibilityAddTraits(.isHeader) }
-                        Spacer()
-                        if !isStacked { Group { column("limit.left", shares) { head("limit.left") }; column("limit.resets", times) { head("limit.resets") } }.foregroundStyle(.secondary) }
-                    }
-                    .listRowSeparator(.hidden, edges: .bottom)
+                HStack(spacing: 8) {
+                    Text(say("limits")).font(.headline).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if !isStacked { Group { column("limit.left", shares) { head("limit.left") }; column("limit.resets", times) { head("limit.resets") } }.foregroundStyle(.secondary) }
                 }
+                .listRowSeparator(.hidden, edges: .bottom)
                 ForEach(plans) { plan in Opens { row(plan, now) } leaf: { LimitView(plan: plan) } }
             }
         }
@@ -111,7 +145,7 @@ struct LimitView: View {
                         Fact("limit.at", numbers.clock(resets))
                     } else { Fact("limit.at", words: say("limit.idle")) }
                     if plan.isOld(w), plan.read(w) < plan.at { Fact("limit.seen", numbers.clock(plan.read(w))) }
-                } header: { Text([w.scope, numbers.length(w.minutes * 60_000)?.whole ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")).fontDesign(.rounded) }
+                } header: { Text(WindowsSection.name(w)).fontDesign(.rounded) }
             }
             Section { Fact("limit.seen", numbers.clock(plan.at)) }
         }

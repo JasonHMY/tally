@@ -3,6 +3,8 @@ import SwiftUI
 /// Whether a window can be seen, for the views in it, and which page it is on.
 @Observable final class Sight: NSObject {
     var path = Page(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "").map { Place.way(to: $0) } ?? []
+    var late: Set<Place?> = []
+    var isLate: Bool { late.contains(path.last) } // only the page that is seen
     #if DEBUG
     private(set) var isOn = ProcessInfo.processInfo.environment["TALLY_AWAY"] != nil
     #else
@@ -31,14 +33,17 @@ struct WindowView: View {
             NavigationStack(path: $sight.path) {
                 OverviewPage().toolbar(removing: .title).navigationDestination(for: Place.self) { $0.view.leadsBack() }
             }
+            .onPreferenceChange(Late.self) { sight.late = $0 }
             .toolbar {
-                if sight.path.last?.hasTime != false { ToolbarItem(placement: .principal) { TimeMenu() } }
+                if sight.path.last?.hasTime != false { ToolbarItem(placement: .principal) { TimeMenu(isLate: sight.isLate) } }
                 if desk.machine != nil { ToolbarItem(placement: .principal) { MachineChip().fixedSize() } }
                 ToolbarItem { MoreMenu(settings: settings).menuIndicator(.hidden) }
             }
         }
+        .tint(desk.look.theme.accent)
         .environment(\.isOnShow, sight.isOn).environment(\.toSettings, settings)
         .onChange(of: source.origin) { sight.path = sight.path.filter { if case .page = $0 { true } else { false } } } // a model or a session is not another one's
+        .onChange(of: sight.path) { Reports.shared.saw(path: sight.path) }
     }
 }
 
@@ -47,6 +52,7 @@ struct PanelView: View {
     var source: Source, sight: Sight
     var open: () -> Void
     var settings: () -> Void
+    @Environment(Desk.self) private var desk
     @State private var title = ""
 
     var body: some View {
@@ -54,11 +60,12 @@ struct PanelView: View {
         Stage(source: source, settings: settings) {
             head.padding(.leading, 58).padding(.trailing, 20).padding(.top, 10).padding(.bottom, 6)
             NavigationStack(path: $sight.path) { OverviewPage().navigationDestination(for: Place.self) { $0.view } }
-                .onPreferenceChange(Title.self) { title = $0 }
+                .onPreferenceChange(Title.self) { title = $0 }.onPreferenceChange(Late.self) { sight.late = $0 }.tint(desk.look.theme.accent)
         }
-        .background { Aurora() }
+        .background { Backdrop() }
         .environment(\.isInPanel, true).environment(\.isOnShow, sight.isOn).environment(\.toSettings, settings)
         .onChange(of: source.origin) { sight.path = [] }
+        .onChange(of: sight.path) { Reports.shared.saw(path: sight.path) }
     }
 
     private var head: some View {
@@ -67,7 +74,7 @@ struct PanelView: View {
                 Button { sight.path.removeLast() } label: { Label(title, systemImage: "chevron.left").lineLimit(1) }.font(.headline).tint(.primary).foregroundStyle(.primary).keyboardShortcut("[")
                 Spacer(minLength: 0)
             }
-            if sight.path.last?.hasTime != false { TimeMenu() }
+            if sight.path.last?.hasTime != false { TimeMenu(isLate: sight.isLate) }
             MachineChip().frame(maxWidth: sight.path.isEmpty ? nil : 110)
             if sight.path.isEmpty { Spacer(minLength: 0) }
             MoreMenu(open: open, settings: settings).menuIndicator(.hidden).fixedSize()
@@ -85,16 +92,21 @@ private struct Stage<Content: View>: View {
 
     var body: some View {
         switch source.state {
-        case .ready: VStack(spacing: 0) { content }.id(source.origin) // nothing of another one stays
+        case .ready: VStack(spacing: 0) {
+            VStack(spacing: 0) { content }.id(source.origin) // nothing of another one stays
+            ReportNotice()
+        }
         case .starting: said(ProgressView().controlSize(.small), t("Reading the logs on this Mac. The first time takes a few minutes.")) { }
         case .failed(let why): said(icon, why) {
             Button(t("Try Again")) { source.start() }.buttonStyle(.borderedProminent)
             Button(t("Settings…"), action: settings)
         }
-        case .asking: said(icon, t("Your coding tools keep their logs in your home folder. Tally only reads them, and nothing leaves this Mac."), title: t("Every token, counted")) {
-            Button(t("Allow Access…"), action: source.ask).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-            Button(t("Look at example data first")) { source.showExample() }
+        case .asking: said(icon, t("Usage data comes from the logs of coding tools in your home folder. Tally only reads them and never uploads conversations."), title: t("Every token, counted")) {
+            Button(t("Allow Access…")) { Welcome.agreed(); Welcome.reached(.startTapped); source.ask() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            Button(t("Look at example data first")) { Welcome.agreed(); source.showExample() }
+            ConsentLine()
         }
+        .onAppear { Welcome.reached(.firstScreen) }
         }
     }
 
@@ -103,6 +115,6 @@ private struct Stage<Content: View>: View {
 
     private func said(_ icon: some View, _ text: String, title: String = "", @ViewBuilder _ buttons: () -> some View) -> some View {
         ContentUnavailableView { VStack(spacing: 16) { icon; if !title.isEmpty { Text(title) } } } description: { Text(text) } actions: { buttons().buttonBorderShape(.capsule).controlSize(.large) }
-            .frame(maxWidth: .infinity, maxHeight: .infinity).background { Aurora() }
+            .frame(maxWidth: .infinity, maxHeight: .infinity).background { Backdrop() }
     }
 }

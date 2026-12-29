@@ -2,18 +2,14 @@
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
-import tempfile
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import HOME
 from ..db import (
-    COPY_PREFIX,
-    copy_sqlite_safe,
     insert_events,
     insert_new_events,
     make_event,
@@ -438,7 +434,8 @@ def parse_antigravity(path, conversation, conv_db_path=None, event_prefix="antig
 
 
 def _sync_root_summaries(conn, root, tag):
-    """Sync workspace project paths using WAL-safe SQLite backup.
+    """Sync workspace project paths, read where they are: the database is large and changes with every answer. One read
+    sees one moment of it, and nothing half written (db.readonly_sqlite).
 
     Titles are left out: many are the start of an answer, which is conversation, and nothing tells those apart."""
     summaries_db = Path(root) / "conversation_summaries.db"
@@ -453,22 +450,14 @@ def _sync_root_summaries(conn, root, tag):
         return 0
 
     try:
-        with tempfile.TemporaryDirectory(prefix=COPY_PREFIX % os.getpid()) as td:
-            tmp = Path(td) / "copy.db"
-            copy_sqlite_safe(summaries_db, tmp, timeout=5)
-            src = readonly_sqlite(tmp, timeout=5)
-            try:
-                cols = {r[1] for r in src.execute("PRAGMA table_info(conversation_summaries)")}
-                has_ws = "workspace_uris" in cols
-                if not has_ws:
-                    return 0
-                query = "SELECT conversation_id, workspace_uris FROM conversation_summaries"
-                rows = [
-                    ("antigravity", r["conversation_id"], "", _extract_project_from_uris(r["workspace_uris"]))
-                    for r in src.execute(query)
-                ]
-            finally:
-                src.close()
+        with closing(readonly_sqlite(summaries_db, timeout=5)) as src:
+            cols = {r[1] for r in src.execute("PRAGMA table_info(conversation_summaries)")}
+            if "workspace_uris" not in cols:
+                return 0
+            rows = [
+                ("antigravity", r["conversation_id"], "", _extract_project_from_uris(r["workspace_uris"]))
+                for r in src.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries")
+            ]
     except (OSError, sqlite3.Error):
         return 0
 

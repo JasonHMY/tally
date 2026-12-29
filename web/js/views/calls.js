@@ -3,7 +3,7 @@
 import { FIGURES, waitsInSpeed } from "../figures.js";
 import { esc, fmtClock, fmtCost, fmtDay, fmtInt, spanParts } from "../format.js";
 import { t } from "../i18n.js";
-import { card, empty, facts, machineNames, moreButton, num, row, usage } from "../parts.js";
+import { card, empty, facts, machineNames, moreButton, num, row, usage, waitsNote } from "../parts.js";
 
 export const CALL_SORTS = ["time", "tokens", "cost", "duration"];
 export const CALLS_MAX = 500;
@@ -17,6 +17,8 @@ export function callSpeed(ctx, call) {
   const model = ctx.d?.by_model.find((m) => m.id === call.model);
   return call.decode_tps || (model && !waitsInSpeed(model) ? 0 : call.tps);
 }
+
+export const callWaits = (ctx, call) => !call.decode_tps && !!callSpeed(ctx, call);
 
 /** How many calls one record stands for: a server tool sends a day as one. */
 export const callsIn = (call) => call.calls ?? 1;
@@ -44,7 +46,7 @@ export function renderCalls(ctx) {
       ...(byCost ? [usage(c.tokens, { cls: "wide" }), cost(c, { under: callTime(c) })] : [cost(c, { cls: "wide" }), s.sort === "duration" ? took(c) : usage(c.tokens, { under: callTime(c) })]),
       ...[["speed", callSpeed(ctx, c)], ["first", c.ttft_ms]].map(([id, n]) => {
         const [text, unit] = n ? FIGURES[id].show(n) : ["", ""];
-        return num(text, { name: t("fig." + id), unit, cls: "wider" });
+        return num(text, { name: t("fig." + id), unit, cls: id === "speed" && callWaits(ctx, c) ? "waits wider" : "wider" });
       }),
     ],
   }));
@@ -52,8 +54,9 @@ export function renderCalls(ctx) {
   const after = left <= 0 ? "" : rows.length >= CALLS_MAX
     ? `<p class="note">${esc(t("calls.capped", { n: CALLS_MAX }))}</p>`
     : moreButton("calls", rows.length + 50, Math.min(50, left), left);
+  const waits = waitsNote(rows.join(""), "", "wider"); // with the column it is about
   return card({
-    id: "calls", cls: "calls titles", title: t(calls.totals.calls === 1 ? "count.call" : "count.calls", { n: fmtInt(calls.totals.calls) }), rows, after,
+    id: "calls", cls: "calls titles", title: t(calls.totals.calls === 1 ? "count.call" : "count.calls", { n: fmtInt(calls.totals.calls) }), rows, after: waits + after,
     heads: [{ word: t(byCost ? "fig.tokens" : "fig.cost"), cls: "wide" }, t(byCost ? "fig.cost" : s.sort === "duration" ? "d.duration" : "fig.tokens"),
       ...["fig.speed", "fig.first"].map((word) => ({ word: t(word), cls: "wider" }))],
   });

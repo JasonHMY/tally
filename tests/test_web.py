@@ -9,6 +9,8 @@ import time
 import unittest
 from pathlib import Path
 
+from tests.own_prefs import own_name
+
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web/js"
 
@@ -72,7 +74,9 @@ assert.deepEqual(up, [0, 10, 30, null]);
 const { lacksPrice, money } = await import(process.argv[1] + "/parts.js");
 assert.equal(money({ tokens: 0, cost: 2.5, unpriced: 0 }), "$2.50");
 assert.equal(money({ tokens: 9, cost: 2.5, unpriced: 4, priced: true }), "$2.50+");
-assert.deepEqual([money({ tokens: 0, cost: 0 }), money({ tokens: 9, cost: 0, unpriced: 9 }), money({ tokens: 9, cost: 0, unpriced: 0 })], ["", "没有价格", "免费"]);
+const { fmtRate } = await import(process.argv[1] + "/format.js");
+assert.deepEqual([4, 25, 0.2, 2.5, 0.075, 1.0000000001, 1234.5].map(fmtRate), ["$4", "$25", "$0.20", "$2.50", "$0.075", "$1", "$1,234.50"]); // cents are two figures, as everywhere
+assert.deepEqual([money({ tokens: 0, cost: 0 }), money({ tokens: 9, cost: 0, unpriced: 9 }), money({ tokens: 9, cost: 0, unpriced: 0 })], ["", "暂无价格", "免费"]);
 assert.deepEqual([{ priced: true, unpriced: 4 }, { priced: true, unpriced: 0 }, { priced: false, unpriced: 0 }].map(lacksPrice), [true, false, true]);
 
 // Calls that name no model: words for them in the language of the moment, and no price to set. The id stays.
@@ -84,7 +88,7 @@ const said = named({ by_model: [none, { ...none, id: "x", label: "X", providers:
   by_session: [{ models: ["X", "unknown"], label: "unknown" }], focus_options: { models: [{ id: "unknown", label: "unknown" }] } });
 const calls = named({ rows: [{ model: "unknown", model_label: "unknown", exact: "unknown" }] }), names = named({ names: [{ model: "unknown", id: "unknown", label: "unknown", company: "unknown" }], seen: [] });
 const texts = () => [said.by_model[0].label, said.by_session[0].models[1], said.focus_options.models[0].label, calls.rows[0].model_label, calls.rows[0].exact, names.names[0].title, names.names[0].label, modelName("unknown")];
-assert.deepEqual([...new Set(texts())], ["没写型号"]);
+assert.deepEqual([...new Set(texts())], ["未标注型号"]);
 await setLang("en");
 assert.deepEqual([...new Set(texts())], ["Not named"]);
 await setLang("zh");
@@ -260,7 +264,7 @@ const card = (...x) => limitsCard(ctx(...x)), sheet = (...x) => limitSheet(ctx(.
 
 assert.equal(limitsCard({ width: 900, d: {} }), ""); // a server that knows none
 assert.match(card(40, 2), /--left:60%/); // what is left is shown, not what is used
-assert.match(sheet(30, 2), /Left<\\/dt><dd>70%.*Even pace<\\/dt><dd>40%/); // three of five hours are gone
+assert.match(sheet(30, 2), /Left<\\/dt><dd>70%.*Left at an even pace<\\/dt><dd>40%/); // three of five hours are gone
 assert.doesNotMatch(card(60, 2), /Runs out/); // at an even pace
 assert.match(card(90, 2), /Runs out in 20min/); // 90 in three hours: the last 10 take 20 minutes, and it starts again in 120
 assert.doesNotMatch(card(100, 2), /Runs out/);
@@ -269,8 +273,8 @@ const later = limitsCard({ width: 900, d: { limits: [{ provider: "openai", name:
 assert.doesNotMatch(later, /Runs out/); // by then it was full, or not: nobody has looked since
 assert.match(later, /3\\sh ago/);
 assert.match(card(100, -1), /--left:100%/); // its time has come: nobody has used any of it yet
-assert.match(sheet(100, -1), /Left<\\/dt><dd>100%.*Starts with next call/);
-assert.doesNotMatch(sheet(0, null), /Even pace/); // it starts with the next call
+assert.match(sheet(100, -1), /Left<\\/dt><dd>100%.*Starts with the next call/);
+assert.doesNotMatch(sheet(0, null), /even pace/); // it starts with the next call
 const opus = (used) => ({ scope: "Opus", minutes: 10080, used, resets: now + 84 * HOUR });
 assert.doesNotMatch(card(50, 84, 10080, [opus(48)]), /Opus/);
 assert.match(sheet(50, 84, 10080, [opus(48)]), /Opus/); // in the sheet there is everything
@@ -341,6 +345,990 @@ assert.deepEqual(now(), [["tokens", "cost"], ["chart"], "tokens", "7d", true, {}
 console.log("true");
 """
 
+# The page itself, main.js and all, with just enough of a browser around it: what is drawn is kept as text, and an answer
+# can be held back. `server` is what the server knows; an answer says what it knew when it was asked.
+PAGE = r"""
+import assert from "node:assert/strict";
+const handlers = {}, places = {}, stack = [], held = [], posts = [], asked = [], waits = [], finding = [];
+const title = () => place("title").html.replace(/<i.*?<\/i>|<\/?span>/g, "");
+const place = (id) => (places[id] ??= {
+  id, html: "", dataset: {}, childNodes: [], children: [], clientWidth: 390, open: false,
+  style: { setProperty() {} }, classList: { toggle() {}, contains: () => false },
+  append(html) { this.html = html; }, replaceChildren() { this.html = ""; }, setAttribute(name, value) { this[name] = value; },
+  querySelector: () => null, querySelectorAll: () => [], contains: () => false, on: {}, addEventListener(type, f) { this.on[type] = f; }, focus() {},
+  showModal() { this.open = true; }, close() { this.open = false; },
+});
+const on = (type, f) => (handlers[type] ??= []).push(f);
+const give = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+give("window", globalThis);
+give("navigator", { languages: ["en"] });
+give("localStorage", { getItem: () => null, setItem() {}, removeItem() {} });
+give("matchMedia", () => ({ matches: true }));
+give("getComputedStyle", () => ({ getPropertyValue: () => "" }));
+give("ResizeObserver", class { observe() {} });
+give("FormData", class { constructor(form) { return Object.entries(form.fields); } });
+give("scrollTo", () => {});
+give("scrollY", 0);
+const soon = setTimeout;
+give("setTimeout", (f, ms) => (waits.push(ms), soon(f, ms)));
+give("addEventListener", on);
+give("location", { origin: "http://tally.test", hash: "" });
+give("history", { state: null, pushState(state, _, hash) { stack.push(location.hash); this.state = state; location.hash = hash; }, replaceState(state, _, hash) { this.state = state; location.hash = hash; } });
+give("document", {
+  documentElement: place("html"), body: {}, activeElement: null, hidden: false, addEventListener: on,
+  getElementById: place, querySelector: place,
+  createElement: () => ({ content: { childNodes: [] }, set innerHTML(html) { this.content.childNodes = [html]; } }),
+});
+
+const sum = (more) => ({ tokens: 100, cost: 1, unpriced: 0, calls: 1, input: 40, cache_read: 50, cache_write: 0, output: 10, hit_rate: 0.5, times: [0, 0, 0, 0, 0, 0], ...more });
+const server = { timezone: "system", refuses: "", input: 1, more: {}, by_model: null, refresh: undefined, offline: false };
+const session = (id, more) => sum({ id, source: "s", agent: "Tool", label: "talk " + id, project: "fixture", project_raw: "/home/dev/hidden-folder/fixture", project_path: "~/dev/hidden-folder/fixture", models: ["Priced"], devices: [], first: 1, last: 2, duration_ms: 1, ...more });
+function overview(params) {
+  const priced = { id: "priced", label: "Priced", provider: "openai", providers: ["OpenAI"], agents: ["Tool"], priced: true, reported_cost: false, sessions: 1, rates: { input: server.input, output: 1, cache_read: 1, cache_write: 1, assumed: false } };
+  const by_model = server.by_model || [sum({ ...priced, cost: server.input })];
+  const add = (key) => by_model.reduce((n, m) => n + m[key], 0);
+  return {
+    generated_at: 1, unit: "hour", timezone: { id: server.timezone }, by_model, by_agent: server.by_agent || [], by_device: server.by_device || [], limits: [], active_filters: [], focus_options: { models: [] },
+    ...(server.refresh ? { refresh: { ...server.refresh } } : {}),
+    totals: sum({ cost: add("cost"), tokens: add("tokens"), unpriced: add("unpriced"), cost_parts: { input: 1, cache_read: 0, cache_write: 0, output: 0 }, cost_parts_estimated: false, ...server.more.totals }),
+    buckets: [{ key: "2026-01-01 00", tokens: 1, cost: 1, by_model: {}, cost_by_model: {}, parts_by_model: {}, times_by_model: {} }],
+    ...(params.get("lists") === "1" ? { by_session: [session("a"), session("b")], by_project: [sum({ id: "/home/dev/hidden-folder/fixture", label: "fixture", project_path: "~/dev/hidden-folder/fixture", agents: ["Tool"] })], sessions_truncated: false, ...server.more, ...((params.has("q") || params.has("sort")) && server.finds?.(params)) } : {}),
+  };
+}
+const call = sum({ id: "c", time: 1, kind: "turn", source: "s", agent: "Tool", device: "", session: "talk", session_id: "a", project: "", project_raw: "-", model: "priced", model_label: "Priced", exact: "Priced", priced: true, estimated: true });
+function answer(url) {
+  if (url.pathname === "/api/overview") return overview(url.searchParams);
+  if (url.pathname === "/api/calls") return { rows: [call], total: 1, totals: { calls: 1 } };
+  return { refresh: server.refresh && { ...server.refresh }, timezone: server.timezone, zone: "UTC", offset: "UTC", lang: "en", demo: false, zones: [{ id: "system", label: "System", label_en: "System" }], all_zones: ["America/New_York", "Asia/Tokyo", "Europe/Berlin"] };
+}
+give("fetch", async (at, { body, signal } = {}) => {
+  if (at === "/icon.svg") return { ok: false };
+  const url = new URL(at);
+  const sent = body && JSON.parse(body);
+  if (server.offline) throw new TypeError("offline");
+  asked.push(url.pathname);
+  if (url.searchParams.has("q") || url.searchParams.has("sort")) finding.push(Object.fromEntries(url.searchParams));
+  if (sent) posts.push(sent);
+  let data = sent ? {} : answer(url);
+  const i = held.findIndex((x) => x.when(url, sent));
+  if (i >= 0) {
+    const [mine] = held.splice(i, 1);
+    mine.asked();
+    await Promise.race([mine.gate, ...(mine.deaf ? [] : [new Promise((_, no) => signal?.addEventListener("abort", () => no(signal.reason)))])]);
+    if (mine.deaf) return { ok: true, json: async () => data };
+  }
+  signal?.throwIfAborted();
+  if (sent?.timezone && sent.timezone === server.refuses) return { ok: false, status: 400, json: async () => ({ error: "refused" }) };
+  if (sent && "refresh" in sent && !(sent.refresh >= server.refresh.least && sent.refresh <= server.refresh.most)) return { ok: false, status: 400, json: async () => ({ error: "out of bounds" }) };
+  if (sent?.refresh) Object.assign(server.refresh, { seconds: sent.refresh, page: server.page?.(sent.refresh) ?? sent.refresh });
+  if (sent?.timezone) server.timezone = sent.timezone;
+  if (sent && url.pathname === "/api/config") data = answer(url);
+  if (sent?.input) server.input = Number(sent.input);
+  return { ok: true, json: async () => data };
+});
+
+/** The next request like this one gets no answer until it is let go. deaf: and then also where nobody waits for it any more. */
+function hold(when, deaf = false) {
+  const x = { when, deaf };
+  x.gate = new Promise((done) => { x.release = done; });
+  x.seen = new Promise((done) => { x.asked = done; });
+  held.push(x);
+  return x;
+}
+const wait = (ms = 30) => new Promise((done) => soon(done, ms));
+const fire = (type, event) => handlers[type].forEach((f) => f({ type, preventDefault() {}, ...event }));
+const tap = (act, val = "") => { const el = { dataset: { act, val }, matches: () => false }; fire("click", { target: { closest: () => el } }); };
+const change = (name, value) => fire("change", { target: { dataset: { change: name }, value } });
+const type = (value) => fire("input", { target: { type: "search", value, dataset: {}, matches: () => true } });
+const query = () => Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
+const range = (id) => (url) => url.pathname === "/api/overview" && url.searchParams.get("range") === id;
+const [view, sheet] = [place("view"), place("sheet")];
+const open = async (hash = "") => { location.hash = hash; await import(process.argv[1] + "/main.js"); await wait(60); };
+const chosen = () => sheet.html.match(/data-change="tz">.*?value="([^"]+)" selected/s)?.[1];
+const done = () => { console.log("true"); process.exit(0); };
+"""
+
+ZONES = PAGE + """
+await open();
+tap("settings");
+const first = hold((url, sent) => sent?.timezone === "Europe/Berlin");
+change("tz", "Europe/Berlin");
+await first.seen;
+change("tz", "Asia/Tokyo"); // passed over, for another one is picked before its turn
+change("tz", "America/New_York");
+await wait();
+assert.deepEqual(posts.map((x) => x.timezone), ["Europe/Berlin"]); // the server is not told of two at once
+assert.equal(chosen(), "America/New_York"); // and the page says what was picked last
+first.release();
+await wait(60);
+assert.deepEqual(posts.map((x) => x.timezone), ["Europe/Berlin", "America/New_York"]);
+assert.deepEqual([server.timezone, chosen()], ["America/New_York", "America/New_York"]);
+
+// One that is refused stands in nobody's way, and only the last one is told of.
+server.refuses = "Europe/Berlin";
+change("tz", "Europe/Berlin");
+change("tz", "Asia/Tokyo");
+await wait(60);
+assert.deepEqual([server.timezone, chosen(), /Not saved/.test(sheet.html)], ["Asia/Tokyo", "Asia/Tokyo", false]);
+change("tz", "Europe/Berlin");
+await wait(60);
+assert.deepEqual([server.timezone, chosen(), /Not saved/.test(sheet.html)], ["Asia/Tokyo", "Asia/Tokyo", true]);
+done();
+"""
+
+# How often the numbers are to be new. The bounds are the server's, and here they are not the ones it has now.
+EVERY = PAGE + """
+server.refresh = { seconds: 600, usual: 600, least: 20, most: 7200, page: 60, bar: 300 };
+const picked = () => sheet.html.match(/aria-checked="true" tabindex="0" data-act="every" data-val="(\\d*)"/)?.[1];
+const field = () => sheet.html.match(/data-change="seconds"[^>]* value="([^"]*)"/)?.[1];
+const note = () => sheet.html.match(/<p class="(note|error)" data-every[^>]*>(.*?)<\\/p>/s)?.slice(1);
+const sent = () => posts.splice(0).map((x) => x.refresh);
+"""
+
+EVERY_PICKED = EVERY + """
+await open();
+tap("settings");
+assert.deepEqual([...sheet.html.matchAll(/data-act="every" data-val="(\\d*)"/g)].map((x) => x[1]), ["60", "180", "300", "600", ""]);
+assert.ok(sheet.html.indexOf('data-act="every"') > sheet.html.indexOf('data-change="colour"') && sheet.html.indexOf('data-act="every"') < sheet.html.indexOf('data-change="lang"'));
+assert.deepEqual([picked(), field(), note()], ["600", undefined, ["note", "Shorter intervals use more battery."]]);
+
+// Several one after the other: the server hears of them in turn, and what is picked last is shown and kept.
+const first = hold((url, sent) => sent?.refresh === 60);
+tap("every", "60");
+await first.seen;
+assert.equal(picked(), "60"); // at once
+tap("every", "180");
+tap("every", "300");
+await wait();
+assert.deepEqual([sent(), picked()], [[60], "300"]);
+const settings = hold((url, sent) => url.pathname === "/api/config" && !sent); // asked for before the last save, and answered after it
+fire("focus", {});
+await settings.seen;
+first.release();
+await wait(60);
+settings.release();
+await wait(60);
+assert.deepEqual([sent(), picked(), server.refresh.seconds, view["aria-busy"]], [[300], "300", 300, false]);
+
+// Nobody answers: that is said, and what counts is shown again.
+server.offline = true;
+tap("every", "60");
+await wait(60);
+assert.deepEqual([picked(), note()], ["300", ["error", "Not saved: Cannot reach the server"]]);
+server.offline = false;
+tap("every", "600");
+await wait(60);
+assert.deepEqual([sent(), picked(), note()[0]], [[600], "600", "note"]);
+
+// Picked on another device: known when somebody comes back to the page.
+Object.assign(server.refresh, { seconds: 45, page: 45 });
+fire("focus", {});
+await wait(60);
+assert.deepEqual([picked(), field(), note()], ["", "45", ["note", "20–7200 s. Shorter intervals use more battery."]]);
+Object.assign(server.refresh, { seconds: 180, page: 60 });
+document.hidden = false;
+fire("visibilitychange", {});
+await wait(60);
+assert.deepEqual([picked(), field()], ["180", undefined]);
+
+// Another language, in the middle of it.
+change("lang", "de");
+await wait(60);
+assert.match(sheet.html, />3\\sMin\\.</);
+assert.equal(picked(), "180");
+done();
+"""
+
+EVERY_OWN = EVERY + """
+await open();
+tap("settings");
+tap("every", "");
+assert.deepEqual([picked(), field(), posts.length], ["", "600", 0]); // only opened
+for (const bad of ["", " ", "19", "7201", "90.5", "9e1", "-90", "soon"]) {
+  change("seconds", bad);
+  await wait(1);
+  assert.deepEqual([posts.length, picked(), field(), note()], [0, "", bad, ["error", "Enter a whole number from 20 to 7200"]], bad);
+}
+change("seconds", "90");
+await wait(60);
+assert.deepEqual([sent(), picked(), field(), note()[0]], [[90], "", "90", "note"]);
+change("seconds", "90"); // Enter, and then the field is left
+await wait();
+assert.deepEqual(sent(), []);
+change("seconds", " １２０ "); // the digits of another keyboard
+await wait(60);
+assert.deepEqual([sent(), field()], [[120], "120"]);
+change("seconds", "300"); // it stays where it was typed, or everything under it would move
+await wait(60);
+assert.deepEqual([sent(), picked(), field()], [[300], "", "300"]);
+tap("close");
+tap("settings");
+assert.deepEqual([picked(), field()], ["300", undefined]); // and is one of the four when it is opened again
+
+// Something wrong is typed, and the settings are closed and opened again.
+tap("every", "");
+change("seconds", "5");
+assert.equal(note()[0], "error");
+tap("close");
+tap("settings");
+assert.deepEqual([picked(), field(), note()[0]], ["300", undefined, "note"]);
+
+// Escape: the browser has closed them when it says that something was typed, and they stay closed.
+tap("every", "");
+sheet.on.cancel?.();
+sheet.open = false;
+change("seconds", "77");
+sheet.on.close();
+await wait(60);
+assert.deepEqual([sent(), sheet.open], [[77], false]);
+tap("settings");
+tap("every", "300");
+await wait(60);
+sent();
+
+// What was typed while nobody answers is not passed off for what counts. The same can be sent once more.
+tap("every", "");
+server.offline = true;
+change("seconds", "75");
+await wait(60);
+assert.deepEqual([field(), note()], ["300", ["error", "Not saved: Cannot reach the server"]]);
+server.offline = false;
+change("seconds", "75");
+await wait(60);
+assert.deepEqual([sent(), field(), note()[0]], [[75], "75", "note"]);
+// Typed, and then one of the four pressed: that is a save of the one and then of the other.
+change("seconds", "80");
+tap("every", "60");
+await wait(60);
+assert.deepEqual([server.refresh.seconds, picked(), field()], [60, "60", undefined]);
+// Somebody is about to type while one of the four is picked on another device: the field does not go away under their hands.
+Object.assign(server.refresh, { seconds: 45 });
+fire("focus", {});
+await wait(60);
+assert.equal(field(), "45");
+fire("focusin", { target: { dataset: { change: "seconds" } } });
+Object.assign(server.refresh, { seconds: 300 });
+fire("focus", {});
+await wait(60);
+assert.deepEqual([picked(), field()], ["", "300"]);
+// The time zone is saved, and what is typed wrongly stays meanwhile.
+tap("every", "");
+change("seconds", "7");
+change("tz", "Asia/Tokyo");
+for (let i = 0; i < 12; i++) assert.equal((await wait(5), field()), "7");
+done();
+"""
+
+EVERY_CLOCK = EVERY + """
+const pages = () => asked.splice(0).filter((x) => x === "/api/overview").length;
+const next = () => waits.splice(0).filter((ms) => ms > 1000).at(-1);
+if (process.argv[2] === "old") { // a server that does not know of it
+  server.refresh = undefined;
+  await open();
+  assert.ok(next() > 59000);
+  tap("settings");
+  assert.ok(!sheet.html.includes('data-act="every"') && sheet.html.includes('data-change="tz"'));
+  server.offline = true;
+  tap("retry");
+  let again; // on a busy computer it takes a while until it has failed
+  for (let i = 0; !again && i < 100; i++) await wait(50), (again = next());
+  assert.ok(again > 13000 && again <= 15000, `${again}`);
+  done();
+}
+Object.assign(server.refresh, { seconds: 3600, page: 3600 });
+server.page = (seconds) => (seconds === 60 ? 0.15 : seconds === 180 ? 5 : seconds);
+await open("#view=calls&range=7d");
+assert.ok(next() > 3599000);
+await wait(200);
+pages();
+// More rows of the same days: what stands around them is known, but not for an hour.
+tap("more", "calls:100");
+await wait();
+assert.equal(pages(), 0);
+const clock = performance.now.bind(performance);
+performance.now = () => clock() + 61000;
+tap("more", "calls:150");
+await wait();
+assert.equal(pages(), 1);
+
+tap("settings");
+tap("every", "60"); // here that is every 150 ms, and it begins now and not in an hour
+await wait(700);
+const quick = pages();
+assert.ok(quick >= 3 && quick <= 6, `${quick}`); // the numbers around the rows too, each time
+server.offline = true;
+waits.length = 0;
+await wait(400);
+assert.ok(waits.splice(0).filter((ms) => ms > 1000).length === 0, "it waits longer after a failure than otherwise");
+server.offline = false;
+await wait(300);
+assert.ok(pages() >= 1);
+tap("every", "180");
+await wait(60);
+assert.ok(waits.splice(0).some((ms) => ms > 4000 && ms <= 5000)); // of the new interval, what is left since the last answer
+pages();
+await wait(400);
+assert.equal(pages(), 0);
+done();
+"""
+
+# Picked on another device while the page stays open: the numbers say it, the settings are not asked for.
+EVERY_ELSEWHERE = EVERY + """
+const next = () => waits.splice(0).filter((ms) => ms > 1000).at(-1);
+const overviews = () => asked.splice(0);
+server.page = (seconds) => (seconds === 600 ? 60 : seconds);
+await open();
+await wait(200);
+tap("settings");
+asked.length = 0;
+Object.assign(server.refresh, { seconds: 30, page: 0.15 });
+fire("online", {}); // any asking for numbers
+await wait(700);
+const heard = overviews();
+assert.ok(heard.filter((x) => x === "/api/overview").length >= 3 && !heard.includes("/api/config"), heard.join());
+assert.deepEqual([picked(), field()], ["", "30"]);
+
+// An answer that was asked for before a choice of this page's own, and comes after it, does not bring the old one back.
+const late = hold((url) => url.pathname === "/api/overview");
+await late.seen;
+tap("every", "600");
+await wait(60);
+assert.deepEqual([sent(), picked()], [[600], "600"]);
+waits.length = 0;
+late.release();
+await wait(60);
+assert.equal(picked(), "600");
+assert.ok(next() > 59000);
+
+// Nor does one that comes while a choice is still on its way.
+const slow = hold((url, x) => x?.refresh === 180);
+tap("every", "180");
+await slow.seen;
+Object.assign(server.refresh, { seconds: 45, page: 45 });
+fire("online", {});
+await wait(60);
+assert.equal(picked(), "180");
+slow.release();
+await wait(60);
+assert.deepEqual([sent(), picked(), server.refresh.seconds], [[180], "180", 180]);
+done();
+"""
+
+PRICES = PAGE + """
+const early = hold(range("7d")); // made ready before it is asked for
+await open("#range=24h&view=model&pick=m:priced");
+await early.seen;
+assert.ok(view.html.includes("$1.00"));
+const again = hold(range("24h"));
+const typed = { input: "7", output: "1", cache_read: "", cache_write: "0" };
+const elements = Object.fromEntries(Object.keys(typed).map((name) => [name, { defaultValue: "1", dataset: { was: "1.0000000000000002" } }]));
+if (process.argv[2] === "price") fire("submit", { target: { dataset: { model: "priced" }, fields: typed, elements, closest: () => ({}) } });
+else {
+  server.input = 7; // with other days the same calls come to something else
+  tap("settings");
+  change("tz", "Asia/Tokyo");
+}
+await again.seen;
+// all four go, so that a hub of before takes none for 0; those left as shown or empty go unrounded, and are named
+if (process.argv[2] === "price") assert.deepEqual(posts, [{ model: "priced", input: "7", output: "1.0000000000000002", cache_read: "1.0000000000000002", cache_write: "0", kept: ["output", "cache_read"] }]);
+assert.equal(view["aria-busy"], true); // the old amounts are not passed off for the new ones
+again.release();
+early.release();
+await wait(60);
+assert.ok(view["aria-busy"] === false && view.html.includes("$7.00"));
+const later = hold(range("7d"));
+tap("range", "7d");
+await later.seen;
+assert.ok(view["aria-busy"] === true && !view.html.includes("$1.00"), "an amount from before the change is back");
+later.release();
+await wait(60);
+assert.ok(view["aria-busy"] === false && view.html.includes("$7.00"));
+if (process.argv[2] === "price") { // a model without a price: an empty cache field is billed as input
+  const fields = { input: "3", output: "4", cache_read: "", cache_write: "" };
+  const count = posts.length;
+  const send = () => fire("submit", { target: { dataset: { model: "new" }, fields, elements: Object.fromEntries(Object.keys(fields).map((name) => [name, { defaultValue: "", dataset: {} }])), closest: () => ({}) } });
+  send(); // a form of another model than the one the page is about: whatever it was, its prices go nowhere
+  await wait(60);
+  assert.equal(posts.length, count);
+  tap("model", "new");
+  send();
+  await wait(60);
+  assert.deepEqual(posts.at(-1), { model: "new", input: "3", output: "4", cache_read: "3", cache_write: "3", kept: ["cache_read", "cache_write"] });
+}
+done();
+"""
+
+SEARCHES = PAGE + """
+server.more = { sessions_truncated: true };
+await open("#view=sessions&range=7d");
+const note = () => view.html.match(/<p class="note">.*?<\\/p>/s)?.[0] || "";
+assert.match(note(), /Showing only the 2 sessions with the highest usage/);
+assert.ok(view.html.indexOf(note()) < view.html.indexOf('data-act="sessionInfo"')); // over the list, not at its end
+type("talk a");
+await wait(400);
+assert.equal(finding.at(-1).q, "talk a"); // the server is asked, and one up to 2.9.1 takes no notice
+assert.match(note(), /Searched only the 2 sessions with the highest usage/);
+type("nowhere");
+await wait(400);
+assert.match(view.html, /No results/);
+assert.match(note(), /Searched only.*data-act="range" data-val="24h">Shorten the time range: 24 h<.*data-act="searchCalls"/s);
+tap("searchCalls");
+await wait(60);
+assert.deepEqual([query().view, query().q, query().range], ["calls", "nowhere", "7d"]);
+type("half a wo"); // and away before it is looked for
+tap("home");
+await wait(400);
+assert.equal(query().q, undefined);
+
+server.more = {};
+tap("view", "sessions");
+await wait(60);
+assert.equal(note(), "");
+const before = finding.length;
+tap("tab", "projects");
+type("hidden-folder"); // it is in the path alone
+await wait(120);
+assert.match(view.html, /data-act="project"/);
+tap("project", "/home/dev/hidden-folder/fixture");
+await wait(120);
+assert.match(view.html, /data-act="sessionInfo"/);
+assert.equal(query().q, undefined);
+assert.match(stack.at(-1), /q=hidden-folder/); // one step back it is there again
+type("hidden-folder"); // the sessions are found by the same words
+await wait(120);
+assert.match(view.html, /data-act="sessionInfo"/);
+assert.equal(finding.length, before); // all of the list is here: searched at once, without the server
+done();
+"""
+
+# A server that searches and sorts: the list was cut off, so it is asked, and what it says is shown as it is.
+FINDS = PAGE + """
+const many = (n, word) => Array.from({ length: n }, (_, i) => session(word + i, { label: word + " " + i }));
+let found = { by_session: many(1, "zed"), by_project: [], sessions_matched: 1, sessions_returned: 1, sessions_truncated: false };
+server.more = { sessions_truncated: true };
+server.finds = (params) => (params.get("q") === "nowhere" ? { by_session: [], by_project: [], sessions_matched: 0, sessions_returned: 0, sessions_truncated: false }
+  : params.get("q")?.startsWith("old") ? { ...found, by_session: many(1, "stale") } : found);
+await open("#view=sessions&range=7d");
+const note = () => view.html.match(/<p class="note">.*?<\\/p>/s)?.[0] || "";
+const rows = () => [...view.html.matchAll(/data-act="sessionInfo" data-val="s\\n([^"]+)"/g)].map((m) => m[1]);
+assert.match(note(), /Showing only the 2 sessions with the highest usage/); // as ever: nothing was asked for
+assert.equal(finding.length, 0);
+
+type("unlike any of them");
+await wait(120);
+assert.equal(finding.length, 0); // as long as a search of the calls waits
+await wait(300);
+assert.deepEqual([finding.length, finding[0].q, finding[0].sort, finding[0].unnamed, finding[0].noproject], [1, "unlike any of them", "tokens", "Not named", "No project recorded"]);
+assert.deepEqual(rows(), ["zed0"]); // what the server found, not searched once more here
+assert.equal(note(), ""); // all were looked at: nothing is left to say
+
+found = { by_session: many(45, "row"), by_project: [], sessions_matched: 1200, sessions_returned: 45, sessions_truncated: true };
+change("sort", "cost");
+await wait(60);
+assert.deepEqual([finding.at(-1).sort, finding.at(-1).q], ["cost", "unlike any of them"]);
+assert.match(note(), /Showing the first 45 of 1,200 sessions/);
+assert.equal(rows().length, 20); // a page of them, in the order of the server
+assert.deepEqual(rows().slice(0, 2), ["row0", "row1"]);
+tap("more", "sessions:40");
+assert.equal(rows().length, 40);
+
+type("nowhere");
+await wait(400);
+assert.match(view.html, /No results/);
+assert.equal(note(), "");
+
+// A slow answer to what was typed before does not cover the one to what is typed now.
+const slow = hold((url) => url.searchParams.get("q") === "old words", true);
+type("old words");
+await slow.seen;
+await wait(10);
+assert.equal(view["aria-busy"], true);
+type("newer words");
+await wait(400);
+slow.release();
+await wait(60);
+assert.ok(!view.html.includes("stale"));
+assert.deepEqual(rows().slice(0, 1), ["row0"]);
+
+tap("range", "30d"); // another time: asked with the same words and order
+await wait(60);
+assert.deepEqual([finding.at(-1).range, finding.at(-1).q, finding.at(-1).sort], ["30d", "newer words", "cost"]);
+
+change("sort", "tokens");
+await wait(60);
+const count = finding.length;
+type("");
+await wait(400);
+assert.equal(finding.length, count); // neither words nor another order: the answer of before
+assert.match(note(), /Showing only the 2 sessions with the highest usage/);
+done();
+"""
+
+# What is typed is remembered at once, and only the question waits: whatever is picked meanwhile takes the words along.
+FINDS_TYPED = PAGE + """
+const box = { type: "search", value: "", dataset: {}, matches: () => true };
+place("search").querySelector = () => box; // the one box of the page, which a drawing fills when somebody is elsewhere
+const write = (value) => { box.value = value; fire("input", { target: box }); };
+server.more = { sessions_truncated: true };
+server.finds = () => ({ by_session: [session("z")], by_project: [], sessions_matched: 1, sessions_returned: 1, sessions_truncated: false });
+await open("#view=sessions&range=7d");
+
+const takes = async (word, pick, more) => {
+  write(word);
+  await wait(100); // the question has not gone out yet
+  pick();
+  await wait(60);
+  assert.equal(box.value, word, "the box lost " + word);
+  assert.equal(query().q, word);
+  await wait(400);
+  assert.deepEqual([box.value, query().q], [word, word]);
+  const last = finding.at(-1);
+  assert.deepEqual(Object.fromEntries(Object.keys({ q: word, ...more }).map((key) => [key, last?.[key]])), { q: word, ...more }, "not asked with " + word);
+};
+await takes("one", () => tap("range", "30d"), { range: "30d" });
+await takes("two", () => tap("device", "laptop"), { device: "laptop" });
+await takes("three", () => tap("unfilter", "device"), { range: "30d" });
+await takes("four", () => change("sort", "cost"), { sort: "cost" });
+await takes("five", () => tap("tab", "projects"), {});
+assert.equal(query().tab, "projects");
+await takes("six", () => tap("tab", "sessions"), {});
+
+write("seven"); // and on to where each call is
+tap("searchCalls");
+await wait(60);
+assert.deepEqual([query().view, query().q], ["calls", "seven"]);
+await takes("eight", () => tap("range", "7d"), { range: "7d" }); // the calls are searched by the same box
+
+write("nine"); // away to the first page: it was for the one that is left
+tap("home");
+await wait(400);
+assert.equal(query().q, undefined);
+assert.ok(!finding.some((x) => x.q === "nine"));
+
+server.more = {}; // all of the list is here: searched on this page, at once
+delete server.finds;
+tap("view", "sessions");
+await wait(60);
+const before = finding.length;
+write("talk b");
+await wait(30);
+tap("tab", "projects");
+tap("tab", "sessions");
+await wait(200);
+assert.equal(box.value, "talk b");
+assert.deepEqual([...view.html.matchAll(/data-act="sessionInfo" data-val="s\\n([^"]+)"/g)].map((m) => m[1]), ["b"]);
+assert.equal(finding.length, before);
+done();
+"""
+
+# The list grows past what comes whole while it is being searched.
+FINDS_WHEN_CUT = PAGE + """
+await open("#view=sessions&range=7d");
+type("talk a");
+await wait(120);
+assert.equal(finding.length, 0); // all of it is here
+server.more = { sessions_truncated: true };
+server.finds = () => ({ by_session: [session("z")], sessions_matched: 1, sessions_returned: 1, sessions_truncated: false });
+fire("visibilitychange", {}); // the numbers are asked for again, and now the list is cut off
+await wait(120);
+assert.deepEqual(finding.map((x) => x.q), ["talk a"]); // asked of the server at once, not only the next time
+assert.match(view.html, /data-val="s\\nz"/);
+assert.equal(view["aria-busy"], false);
+done();
+"""
+
+# An address with words in it, which is the first thing asked.
+FINDS_AT_ONCE = PAGE + """
+server.finds = () => ({ by_session: [session("z")], by_project: [], sessions_matched: 1, sessions_returned: 1, sessions_truncated: false });
+await open("#view=sessions&range=7d&q=zed");
+await wait(60);
+assert.deepEqual([finding[0].q, finding[0].unnamed, finding[0].noproject], ["zed", "Not named", "No project recorded"]);
+assert.match(view.html, /data-val="s\\nz"/);
+done();
+"""
+
+AMOUNTS = PAGE + """
+const model = (id, more) => sum({ id, label: id, provider: "openai", providers: ["OpenAI"], agents: ["Tool"], priced: true, reported_cost: false, sessions: 1, rates: { input: 1, output: 1, cache_read: 1, cache_write: 1, assumed: false }, ...more });
+const lacking = { cost: 0, unpriced: 100, priced: false, rates: null };
+server.by_model = [model("known"), model("guessed", { rates: { input: 1, output: 1, cache_read: 1, cache_write: 1, assumed: true } }), model("lacking", lacking), model("told", { reported_cost: true, rates: { input: 1, assumed: true } })];
+await open("#range=24h");
+assert.match(view.html, /\\$3\\.00\\+/);
+assert.match(view.html, /“\\+” means some usage has no price.*data-act="unpriced"/s);
+tap("unpriced");
+assert.deepEqual([...sheet.html.matchAll(/data-act="model" data-val="(\\w+)"/g)].map((x) => x[1]), ["lacking"]);
+const value = () => (sheet.open ? sheet : view).html.match(/<dt>API value<\\/dt><dd[^>]*>(.*?)<\\/dd>/)[1];
+const said = {};
+for (const id of ["known", "guessed", "lacking", "told"]) tap("model", id), said[id] = value();
+assert.deepEqual(said, { known: "$1.00", guessed: "$1.00 · estimated", lacking: "No price", told: "$1.00" }); // nothing is free, and a bill is no guess
+tap("close");
+for (const id of ["machines", "tools"]) {
+  tap("view", id);
+  await wait();
+}
+server.more = { totals: { cost_parts_estimated: true } };
+tap("view", "cache");
+tap("range", "7d");
+await wait(60);
+assert.match(view.html, /The breakdown is an estimate.*“\\+” means/s);
+tap("view", "calls");
+await wait(60);
+tap("call", "c");
+assert.equal(value(), "$1.00 · estimated");
+tap("close");
+
+// Nothing to explain where every price is known, nor where there is none at all.
+server.more = {};
+for (const [models, amount] of [[[model("known")], "$1.00"], [[model("lacking", lacking)], "No price"]]) {
+  server.by_model = models;
+  tap("view", "overview");
+  tap("range", amount === "$1.00" ? "30d" : "all");
+  await wait(60);
+  assert.ok(view.html.includes(amount) && !view.html.includes("“+”"), amount);
+}
+done();
+"""
+
+
+# One figure at a time: what the bars and the order say, and the page of one model.
+COMPARED = PAGE + """
+const model = (id, provider, times, more) => sum({ id, label: id.toUpperCase(), provider, providers: [provider], agents: ["Tool"], priced: true, reported_cost: false, sessions: 1, rates: { input: 1, output: 1, cache_read: 1, cache_write: 1, assumed: true }, times, ...more });
+server.by_model = [
+  model("quick", "openai", [100, 1000, 900, 1, 100, 1900], { tokens: 100 }), model("slow", "openai", [50, 1000, 3000, 1, 50, 4000], { tokens: 400 }),
+  model("whole", "google", [0, 0, 0, 0, 900, 1000], { tokens: 200 }), model("lacking", "xai", [0, 0, 0, 0, 0, 0], { tokens: 50, cost: 0, unpriced: 50, priced: false, rates: null }),
+];
+const rows = () => [...view.html.matchAll(/data-act="model" data-val="(\\w+)".*?<b>([^<]*)(?:<small>.*?)?<\\/b>(?:<span class="sr">[^<]*<\\/span>)?<\\/span><i class="meter( none)?".*?--left:([\\d.]+)%/gs)].map((x) => [x[1], x[3] ? null : Number(x[4])]);
+const groups = () => [...view.html.matchAll(/data-key="c:(\\w+)"/g)].map((x) => x[1]);
+const named = (id) => { tap("grouped", id); };
+await open("#view=models&range=24h");
+named("");
+assert.deepEqual(rows(), [["slow", 100], ["whole", 50], ["quick", 25], ["lacking", 12.5]]);
+tap("by", "speed"); // the waiting is in one of them, so it comes after the others, also where its number is larger
+assert.deepEqual(rows(), [["quick", 11.11], ["slow", 5.56], ["whole", 100], ["lacking", null]]);
+assert.match(view.html, /fastest first.*Grey speeds include the wait/s);
+tap("by", "first"); // the shortest wait is the best, and has the shortest bar
+assert.deepEqual(rows().slice(0, 2), [["quick", 30], ["slow", 100]]);
+assert.match(view.html, /fastest first/);
+tap("flip");
+assert.deepEqual([rows()[0][0], /slowest first/.test(view.html)], ["slow", true]);
+tap("by", "cost"); // another figure starts with its best again
+assert.deepEqual([rows().at(-1), /largest first.*Set price:.*data-val="lacking"/s.test(view.html)], [["lacking", null], true]);
+named("1");
+assert.deepEqual(groups().slice(-1), ["xai"]);
+assert.match(view.html, /data-act="company" data-val="openai"/);
+assert.doesNotMatch(view.html, /data-act="company" data-val="google"/); // a company of one model says nothing that its model does not
+
+// On a page of its own, and back again.
+tap("by", "tokens");
+tap("company", "openai");
+assert.deepEqual([query().view, query().pick, rows().map((x) => x[0]), title()], ["company", "c:openai", ["slow", "quick"], "openai"]);
+tap("model", "quick");
+assert.deepEqual([query().view, query().pick, title()], ["model", "m:quick", "QUICK"]);
+assert.match(view.html, /<dt>API value<\\/dt><dd>\\$1\\.00 · estimated<\\/dd>/);
+assert.match(view.html, /data-form="price" data-model="quick".*data-act="modelNames" data-val="quick".*data-act="modelCalls" data-val="quick"/s);
+assert.doesNotMatch(view.html, /<dt>Tokens/); // it is the large number
+assert.match(place("back").html, /data-val="company".*openai/s);
+tap("by", "speed");
+assert.doesNotMatch(view.html, /includes the waiting time/);
+let backs = 0;
+history.back = () => backs++;
+tap("back", "company");
+assert.equal(backs, 1); // the browser knows where it was
+tap("model", "gone");
+assert.deepEqual([title(), /No usage/.test(view.html)], ["gone", true]);
+history.state = null;
+location.hash = "#view=cache&pick=m:whole"; // as the address was before
+fire("popstate", {});
+await wait();
+assert.match(view.html, /data-act="by" data-val="hit"/); // it was looked at for its cache
+assert.deepEqual([title(), /data-val="cache"/.test(place("back").html)], ["WHOLE", true]);
+const bad = '"><img src=x>';
+location.hash = "#" + new URLSearchParams({ view: "model", pick: "m:" + bad, of: bad }); // an address can come from anywhere
+fire("popstate", {});
+await wait();
+assert.deepEqual([title().replace(/&#(\\d+);/g, (_, n) => String.fromCharCode(n)), [view, place("title"), place("back"), place("chips")].some((x) => x.html.includes("<img"))], [bad, false]);
+done();
+"""
+
+
+# What was typed for one model is not there for another one. With the page's own patch(), and as much of a document as that needs.
+DRAFTS = r"""
+import assert from "node:assert/strict";
+class Node { static ELEMENT_NODE = 1; }
+const VOID = ["input", "br", "img", "line"];
+class El extends Node {
+  constructor(name, text) { super(); Object.assign(this, { nodeName: name, nodeType: name === "#text" ? 3 : 1, nodeValue: text, map: new Map(), childNodes: [], parent: null }); }
+  get dataset() { return Object.fromEntries([...this.map].filter(([k]) => k.startsWith("data-")).map(([k, v]) => [k.slice(5), v])); }
+  get attributes() { return [...this.map].map(([name, value]) => ({ name, value })); }
+  hasAttribute(name) { return this.map.has(name); } getAttribute(name) { return this.map.get(name) ?? null; }
+  setAttribute(name, value) { this.map.set(name, value); } removeAttribute(name) { this.map.delete(name); }
+  get value() { return this.typed ?? this.getAttribute("value") ?? ""; } set value(x) { this.typed = x; }
+  get defaultValue() { return this.getAttribute("value") ?? ""; }
+  append(x) { x.remove(); x.parent = this; this.childNodes.push(x); }
+  remove() { if (this.parent) this.parent.childNodes.splice(this.parent.childNodes.indexOf(this), 1); this.parent = null; }
+  replaceWith(x) { const { parent } = this, at = parent.childNodes.indexOf(this); x.remove(); parent.childNodes[at] = x; x.parent = parent; this.parent = null; }
+  matches(name) { return this.nodeName === name; } contains() { return false; }
+  all(name) { return this.childNodes.flatMap((x) => [...(x.nodeName === name ? [x] : []), ...x.all(name)]); }
+}
+function parse(html) {
+  const root = new El("root"), open = [root];
+  for (const [, end, name, attrs, text] of html.matchAll(/<(\/?)([\w]+)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>|([^<]+)/g)) {
+    if (text !== undefined) { open.at(-1).append(new El("#text", text)); continue; }
+    if (end) { open.pop(); continue; }
+    const el = new El(name);
+    for (const [, key, value = ""] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) el.setAttribute(key, value);
+    open.at(-1).append(el);
+    if (!VOID.includes(name)) open.push(el);
+  }
+  assert.equal(open.length, 1);
+  return root;
+}
+Object.assign(globalThis, {
+  Node, window: globalThis, matchMedia: () => ({ matches: true }), localStorage: { getItem: () => null, setItem() {} },
+  document: { activeElement: null, documentElement: { classList: { contains: () => false } }, createElement: () => ({ set innerHTML(html) { this.content = parse(html); } }) },
+});
+const lib = process.argv[1];
+await (await import(lib + "/i18n.js")).setLang("en");
+const { patch } = await import(lib + "/dom.js");
+const { renderModel } = await import(lib + "/views/model.js");
+const model = (id, input) => ({ id, label: id, provider: "openai", providers: ["OpenAI"], agents: ["Tool"], priced: true, sessions: 1, cost: 1, tokens: 10, unpriced: 0, calls: 1, input: 5, cache_read: 5, cache_write: 0, output: 1, times: [0, 0, 0, 0, 0, 0], rates: { input, output: 20, cache_read: 1, cache_write: 1 } });
+const host = new El("main");
+const show = (id, input = 4) => patch(host, renderModel({
+  s: { view: "model", pick: "m:" + id, of: "" }, ui: { open: new Set(), shown: {} }, width: 1000,
+  d: { unit: "hour", buckets: [{ key: "2026-01-01 00", by_model: {}, cost_by_model: {}, parts_by_model: {}, times_by_model: {} }], by_model: [model("claude", input), model("gpt", 8)], totals: model("all", 0) },
+}));
+const field = () => host.all("input")[0], form = () => host.all("form")[0];
+show("claude");
+assert.deepEqual([form().dataset.model, field().value], ["claude", "4"]);
+host.all("details")[0].setAttribute("open", "");
+field().value = "98765";
+show("claude", 5); // the numbers are new, and what is typed stays
+assert.deepEqual([form().dataset.model, field().value, host.all("details")[0].hasAttribute("open")], ["claude", "98765", true]);
+show("gpt");
+assert.deepEqual([form().dataset.model, field().value, host.all("details")[0].hasAttribute("open")], ["gpt", "8", false]);
+show("claude");
+assert.equal(field().value, "4");
+console.log("true");
+"""
+
+# An address can say anything: whatever it says, the page is one that there is, and what is picked on it is what it shows.
+ADDRESSES = PAGE + """
+const model = (id, more) => sum({ id, label: id.toUpperCase(), provider: "openai", providers: ["OpenAI"], agents: ["Tool"], priced: true, reported_cost: false, sessions: 1, rates: null, ...more });
+server.by_model = [model("mostly", { input: 1, cache_read: 99, tokens: 100 }), model("much", { input: 900, cache_read: 100, tokens: 1000 })];
+const first = () => view.html.match(/class="row rank"[^>]*data-val="(\\w+)".*?<b>([^<]*)<\\/b><\\/span><i class="meter/s)?.slice(1) ?? view.html.match(/class="row rank"[^>]*data-val="(\\w+)"/)?.slice(1);
+const lit = () => view.html.match(/aria-checked="true"[^>]*data-act="by" data-val="(\\w+)"/)?.[1];
+const offered = () => [...view.html.matchAll(/data-act="by" data-val="(\\w+)"/g)].map((x) => x[1]);
+const visit = async (hash) => { history.state = null; location.hash = hash; fire("popstate", {}); await wait(); };
+await open("#view=models&range=7d&of=cache");
+assert.deepEqual([offered(), lit(), first()[0]], [["tokens", "cost", "speed", "first"], "tokens", "much"]); // `of` is only for the page of one of them
+tap("by", "cost");
+assert.deepEqual([lit(), /API value/.test(view.html.match(/class="row rank".*?<\\/li>/s)[0])], ["cost", true]);
+tap("by", "tokens");
+for (const page of ["machines", "tools", "sessions"]) {
+  await visit(`#view=${page}&range=7d&of=cache&pick=m:much`);
+  assert.ok(!offered().includes("hit"), page);
+}
+// Where it does belong, all of it is about the cache.
+await visit("#view=company&pick=c:openai&of=cache&range=7d");
+assert.deepEqual([offered(), lit(), first()[0]], [["hit", "read", "write", "fresh"], "hit", "mostly"]);
+tap("by", "read");
+assert.deepEqual([lit(), first()[0]], ["read", "much"]);
+assert.match(view.html, /<dt>Cache hits/);
+assert.match(place("back").html, /data-act="back" data-val="cache"/); // as from one of its models
+tap("by", "hit");
+await visit("#view=model&pick=m:much&of=cache&range=7d");
+assert.match(place("back").html, /data-val="cache"/);
+await visit("#view=company&pick=c:openai&range=7d");
+assert.match(place("back").html, /data-val="models"/);
+
+// What the state is then is what goes into the next address.
+const becomes = async (hash) => { await visit(hash); tap("range", query().range === "30d" ? "7d" : "30d"); await wait(); const { range, ...rest } = query(); return rest; };
+for (const [hash, state] of [
+  ["#view=constructor", {}], ["#view=__proto__", {}], ["#view=nowhere&pick=m:much", { view: "model", pick: "m:much" }],
+  ["#view=model", { view: "models" }], ["#view=model&pick=m:", { view: "models" }], ["#view=model&pick=c:openai", { view: "company", pick: "c:openai" }], ["#view=company&pick=m:much&of=cache", { view: "model", pick: "m:much", of: "cache" }],
+  ["#view=company&pick=nothing&of=cache", { view: "models" }], ["#view=limits&pick=m:much&of=cache", { view: "limits" }],
+  ["#view=sessions&tab=nowhere&sort=duration", { view: "sessions" }], ["#view=sessions&tab=projects&sort=last&q=x", { view: "sessions", tab: "projects", sort: "last", q: "x" }],
+  ["#view=calls&sort=last", { view: "calls" }], ["#view=calls&sort=duration&q=x", { view: "calls", sort: "duration", q: "x" }], ["#view=models&sort=cost&q=x", { view: "models" }],
+]) assert.deepEqual(await becomes(hash), state, hash);
+await visit("#view=models&range=custom&from=2026-12-20&to=2026-12-10"); // the wrong way round
+tap("by", "cost"); tap("device", "laptop"); // anything that writes the address
+assert.deepEqual([query().from, query().to], ["2026-12-10", "2026-12-20"]);
+await visit("#range=custom&from=2026-02-31&to=2026-03-02"); // no such day
+tap("device", "laptop");
+assert.deepEqual([query().from, query().range === "custom"], [undefined, false]);
+done();
+"""
+
+# A speed that has the waiting in it says so wherever it stands, to the eye and to the ear. What only lacks a price does not.
+WAITING = PAGE + """
+const model = (id, times, more) => sum({ id, label: id.toUpperCase(), provider: id, providers: [id], agents: ["Tool"], priced: true, reported_cost: false, sessions: 1, rates: null, times, ...more });
+const whole = [0, 0, 0, 0, 900, 1000], exact = [100, 1000, 900, 1, 100, 1900];
+const machine = (id, times) => sum({ id, label: id, state: "ok", times });
+server.by_model = [model("whole", whole), model("exact", exact), model("unknown", whole, { cost: 0, unpriced: 100, priced: false })];
+Object.assign(server, { by_device: [machine("one", whole), machine("two", exact)], by_agent: [sum({ id: "Tool", label: "Tool", source: "tool", models: [], times: whole })] });
+const seen = () => view.html.replace(/<span class="sr">.*?<\\/span>/gs, ""), heard = () => (view.html.match(/<span class="sr">[^<]*includes the waiting time/g) || []).length;
+const said = () => /includes the waiting time|include the wait/.test(seen());
+await open("#view=model&pick=m:whole&range=24h"); // its tokens are the large number, and the speed is one of the facts
+assert.match(view.html, /<dt>Speed<\\/dt><dd class="waits">900/);
+assert.deepEqual([said(), heard()], [true, 1]);
+tap("by", "speed");
+assert.deepEqual([said(), (seen().match(/includes the waiting time/g) || []).length], [true, 1]); // once is enough
+tap("by", "first");
+assert.deepEqual([said(), (seen().match(/includes the waiting time/g) || []).length, heard()], [true, 1, 1]);
+tap("by", "tokens");
+tap("model", "exact");
+assert.deepEqual([said(), heard()], [false, 0]);
+
+// In the lists: each such row says it by itself.
+tap("view", "models");
+tap("by", "speed");
+assert.deepEqual([said(), heard()], [true, 2]);
+tap("by", "cost"); // UNKNOWN has no price that could be set, which is grey as well
+assert.match(view.html, /class="num quiet"/);
+assert.deepEqual([said(), heard()], [false, 0]);
+
+// The tables of the first page. That such a speed is listed separately is only true where the speed is the order.
+const { prefs } = await import(process.argv[1] + "/prefs.js");
+Object.assign(prefs, { partsOn: ["models", "machines", "tools"], figuresOn: ["tokens", "speed"] });
+const notes = () => Object.fromEntries([...view.html.matchAll(/<section class="card[^>]*data-key="(models|machines|tools|companies)".*?<\/section>/gs)].map(([card, id]) => [id, /ranked separately/.test(card) ? "ranked" : /Grey speeds include/.test(card) ? "grey" : ""]));
+tap("view", "overview");
+tap("range", "30d");
+await wait(60);
+assert.deepEqual(notes(), { models: "grey", machines: "grey", tools: "grey" });
+tap("sort", "speed");
+assert.deepEqual(notes(), { models: "ranked", machines: "grey", tools: "grey" });
+prefs.partsOn = [];
+tap("by", "speed"); // now it is the companies' order
+assert.deepEqual(notes(), { companies: "ranked" });
+tap("range", "24h");
+await wait(60);
+for (const id of ["models", "machines", "tools"]) {
+  tap("view", id);
+  tap("by", "speed");
+  assert.match(view.html, /ranked separately/, id);
+}
+prefs.figuresOn = ["tokens", "cost"];
+tap("view", "overview");
+tap("by", "tokens");
+
+// From the page of the cache nothing of a model is left out.
+tap("view", "cache");
+tap("model", "exact");
+assert.equal(query().of, "cache");
+assert.match(view.html, /<dt>Speed<\\/dt><dd>100.*<dt>First token<\\/dt><dd>0\\.9/s);
+tap("model", "whole");
+assert.deepEqual([said(), heard()], [true, 1]);
+
+// The single calls, of which the page shows the speed where it has room.
+place("view").clientWidth = 1200;
+Object.assign(call, { model: "whole", tps: 900 });
+tap("view", "calls");
+await wait(60);
+assert.deepEqual([said(), heard()], [true, 1]);
+tap("call", "c");
+assert.match(sheet.html, /includes the waiting time/);
+tap("close");
+Object.assign(call, { model: "exact", decode_tps: 100 });
+tap("range", "7d");
+await wait(60);
+assert.deepEqual([said(), heard()], [false, 0]);
+done();
+"""
+
+# However fast somebody goes from one thing to the next, and whatever comes late or not at all: what stands there is what was asked for last.
+LATE = PAGE + """
+const at = (n) => { server.input = n; }; // the price then, so that every answer can be told from the others
+const amount = () => [...view.html.matchAll(/\\$(\\d+)\\.00/g)].map((x) => Number(x[1]))[0];
+const busy = () => view["aria-busy"];
+at(1);
+await open("#view=models&range=24h");
+tap("by", "cost");
+await wait(100);
+server.offline = true; // the others are not made ready: they are asked for here
+for (const deaf of [false, true]) {
+  // One stretch of time after the other: the first answer comes last.
+  server.offline = false;
+  tap("device", deaf ? "one" : "two"); // nothing known of it yet
+  await wait(60);
+  at(2);
+  const slow = hold(range("all"), deaf);
+  tap("range", "all");
+  await slow.seen;
+  at(3);
+  tap("range", "today");
+  await wait(60);
+  assert.deepEqual([amount(), busy()], [3, false]);
+  slow.release();
+  await wait(60);
+  assert.deepEqual([amount(), busy()], [3, false], `late, ${deaf}`);
+
+  // The same question twice.
+  at(4);
+  const old = hold(range("today"), deaf);
+  tap("retry");
+  await old.seen;
+  at(5);
+  tap("retry");
+  await wait(60);
+  assert.deepEqual([amount(), busy()], [5, false]);
+  old.release();
+  await wait(60);
+  assert.deepEqual([amount(), busy()], [5, false], `again, ${deaf}`);
+
+  // Nobody answers, and an answer from before that is still on its way. Then the line is back.
+  at(6);
+  const lost = hold(range("today"), deaf);
+  tap("retry");
+  await lost.seen;
+  server.offline = true;
+  tap("range", "all"); // not kept from before: it was called off
+  await wait(60);
+  assert.match(place("banner").html, /Cannot reach the server/);
+  assert.equal(amount(), undefined, "numbers of another stretch of time under the name of this one");
+  lost.release();
+  await wait(60);
+  assert.equal(amount(), undefined);
+  at(7);
+  server.offline = false;
+  fire("online", {});
+  await wait(60);
+  assert.deepEqual([amount(), busy(), /Cannot/.test(place("banner").html)], [7, false, false]);
+
+  // Another figure, a model and another one while it is on its way.
+  at(8);
+  const last = hold(range("30d"), deaf);
+  tap("range", "30d");
+  await last.seen;
+  tap("by", "tokens");
+  tap("model", "gone");
+  history.state = null;
+  tap("back", "models");
+  tap("model", "priced");
+  tap("by", "cost");
+  assert.equal(busy(), true);
+  last.release();
+  await wait(60);
+  assert.deepEqual([title(), amount(), busy()], ["Priced", 8, false]);
+  history.state = null;
+  tap("back", "models");
+  tap("range", "24h");
+  await wait(60);
+}
+// The calls, sorted one way and then the other.
+tap("view", "calls");
+await wait(60);
+call.model_label = "Older";
+const older = hold((url) => url.searchParams.get("sort") === "cost", true);
+change("sort", "cost");
+await older.seen;
+call.model_label = "Newer";
+change("sort", "duration");
+await wait(60);
+older.release();
+await wait(60);
+assert.deepEqual([/Newer/.test(view.html), /Older/.test(view.html), busy()], [true, false, false]);
+done();
+"""
+
 
 @unittest.skipUnless(shutil.which("node"), "no node here")
 class WebTests(unittest.TestCase):
@@ -369,6 +1357,70 @@ class WebTests(unittest.TestCase):
 
     def test_figures_on_the_move(self):
         self.assertTrue(self.node(MOVING))
+
+    def test_the_time_zone_picked_last_is_kept(self):
+        self.assertTrue(self.node(ZONES))
+
+    def test_the_interval_picked_last_is_kept(self):
+        self.assertTrue(self.node(EVERY_PICKED))
+
+    def test_an_interval_of_ones_own(self):
+        self.assertTrue(self.node(EVERY_OWN))
+
+    def test_an_open_page_hears_what_was_picked_elsewhere(self):
+        self.assertTrue(self.node(EVERY_ELSEWHERE))
+
+    def test_the_page_asks_as_often_as_was_picked(self):
+        for server in ("new", "old"):
+            with self.subTest(server):
+                self.assertTrue(self.node(EVERY_CLOCK, server))
+
+    def test_no_amount_from_before_a_change_comes_back(self):
+        for what in ("price", "zone"):
+            with self.subTest(what):
+                self.assertTrue(self.node(PRICES, what))
+
+    def test_a_search_finds_what_is_there_or_says_what_it_left_out(self):
+        self.assertTrue(self.node(SEARCHES))
+
+    def test_a_list_that_was_cut_off_is_searched_and_sorted_by_the_server(self):
+        self.assertTrue(self.node(FINDS))
+
+    def test_what_is_typed_stays_through_whatever_is_picked(self):
+        self.assertTrue(self.node(FINDS_TYPED))
+
+    def test_a_list_that_is_cut_off_while_it_is_searched_is_asked_for(self):
+        self.assertTrue(self.node(FINDS_WHEN_CUT))
+
+    def test_words_in_the_address_are_asked_for_at_once(self):
+        self.assertTrue(self.node(FINDS_AT_ONCE))
+
+    def test_one_figure_at_a_time(self):
+        self.assertTrue(self.node(COMPARED))
+
+    def test_what_was_typed_for_one_model_is_not_there_for_another(self):
+        self.assertTrue(self.node(DRAFTS))
+
+    def test_an_address_can_say_anything(self):
+        self.assertTrue(self.node(ADDRESSES))
+
+    def test_a_speed_with_the_waiting_in_it_says_so(self):
+        self.assertTrue(self.node(WAITING))
+
+    def test_what_comes_late_is_not_shown_for_what_was_asked_last(self):
+        self.assertTrue(self.node(LATE))
+
+    def test_amounts_say_what_they_rest_on(self):
+        self.assertTrue(self.node(AMOUNTS))
+
+    def test_a_total_of_several_calls_is_not_called_a_session(self):
+        """The same words stand by the calls of one turn put together and by the total of one run, which is no session."""
+        session = {"en": "ession", "zh": "会话", "zh-Hant": "工作階段", "ja": "セッション", "ko": "세션", "de": "itzung", "es": "esión", "fr": "ession", "pt-BR": "essão", "ru": "еанс"}
+        word = {lang: re.search(r'"kind\.session": "(.*)",', (WEB / "lang" / (lang + ".js")).read_text())[1] for lang in session}
+        for lang, part in session.items():
+            self.assertNotIn(part, word[lang], lang)
+        self.assertIn("「%s」" % word["zh"], (ROOT / "docs/counting.zh-CN.md").read_text())
+        self.assertIn(word["en"].lower(), (ROOT / "docs/counting.md").read_text())
 
     def test_every_language_has_every_word(self):
         holes = lambda text: sorted(re.findall(r"\{\w+\}", text))
@@ -468,11 +1520,12 @@ class WebTests(unittest.TestCase):
             plan(window("", 10080, 45, 128), window("Opus", 10080, 50, 80), ago=.9),
             plan(window("", 300, 10, 4), {**window("", 10080, 50, 150), "at": now - 3 * hour}, window("Opus", 10080, 52, 80)), # only the week is old
         ]})
+        say = own_name(self.addCleanup)
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "main.swift").write_text(ALIKE_APP)
-            made = subprocess.run(["xcrun", "swiftc", "-swift-version", "6", folder + "/main.swift", ROOT / "shared/Snapshot.swift", ROOT / "shared/Numbers.swift", "-o", folder + "/say"], capture_output=True, text=True)
+            made = subprocess.run(["xcrun", "swiftc", "-swift-version", "6", folder + "/main.swift", ROOT / "shared/Snapshot.swift", ROOT / "shared/Numbers.swift", "-o", folder + "/" + say], capture_output=True, text=True)
             self.assertEqual(made.returncode, 0, made.stderr)
-            app = json.loads(subprocess.run([folder + "/say", asked, "-AppleLanguages", "(nl)"], capture_output=True, text=True, check=True).stdout)
+            app = json.loads(subprocess.run([folder + "/" + say, asked, "-AppleLanguages", "(nl)"], capture_output=True, text=True, check=True).stdout)
         page = self.node(ALIKE_PAGE, asked)
         self.assertEqual(app["twins"][:4], ["Codex 1", "Codex 2", "openai Codex Pro", "openai Codex Pro 2"])  # both can be chosen
         self.assertRegex(" ".join(app["twins"][4:]), "Mar.* März$")

@@ -41,8 +41,8 @@ export function fmtCost(value) {
   return n >= 100 ? dollars(n, 0, 0) : dollars(n, 2, 2);
 }
 
-/** What a million tokens cost. */
-export const fmtRate = (n) => dollars(n, 6, 0);
+/** What a million tokens cost: $4, $0.20 and $0.075, never $0.2. */
+export const fmtRate = (n) => dollars(n, 6, Number.isInteger(+(+n).toFixed(6)) ? 0 : 2);
 
 export function fmtPct(value, digits = 0) {
   const ratio = Number(value) || 0;

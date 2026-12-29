@@ -15,7 +15,7 @@ try:
 except ImportError:
     _stdlib_zstd = None
 
-from tally import db
+from tally import analytics, db
 from tally.ingest import (
     amp,
     antigravity,
@@ -403,6 +403,98 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual(tuple(conn.execute("SELECT title, project FROM sessions").fetchone()), ("Fix build", "/work/app"))
         finally:
             conn.close()
+
+    def test_grok_turn_of_several_calls_is_a_total(self):
+        def part(calls, prompt=300_000):
+            said = {} if calls is None else {"modelCalls": calls}
+            return dict(said, inputTokens=prompt, cachedReadTokens=0, outputTokens=10)
+
+        root = self.root / "g"
+        log = root / "cwd/s/updates.jsonl"
+        log.parent.mkdir(parents=True)
+        turns = [("several", part(3)), ("one", part(1)), ("untold", part(None)), ("odd", part("n/a"))]
+        log.write_text("".join(json.dumps({
+            "timestamp": 1797300000 + n, "method": "_x.ai/session/update",
+            "params": {"update": {"prompt_id": key, "usage": {"modelUsage": {"grok-4.7": usage}}}},
+        }) + "\n" for n, (key, usage) in enumerate(turns)), encoding="utf-8")
+
+        def rows():
+            return {r["id"].split(":")[2]: dict(r) for r in conn.execute("SELECT * FROM events")}
+
+        with closing(db.open_db(self.db_path)) as conn:
+            grok.ingest(conn, sessions_root=root)
+            first = rows()
+            self.assertEqual({k: r["kind"] for k, r in first.items()},
+                             {"several": "session", "one": "turn", "untold": "turn", "odd": "turn"})
+            self.assertEqual([(r["input"], r["output"], r["calls"]) for r in first.values()], [(300_000, 10, 1)] * 4)
+            # No price of the provider's here: a total is not priced as one long prompt, a single call is.
+            self.assertEqual({k: analytics.price_of(r)["input"] for k, r in first.items()},
+                             {"several": 2.0, "one": 4.0, "untold": 4.0, "odd": 4.0})
+
+            # As an older version left it: every turn a `turn`, sent, and the log read to its end.
+            conn.execute("UPDATE events SET kind='turn', dirty=0")
+            conn.execute("UPDATE meta SET k='grok_file_v1:' || ? WHERE k GLOB 'grok_file_*'", (str(log),))
+            grok.ingest(conn, sessions_root=root)
+            again = rows()
+            self.assertEqual(again["several"], dict(first["several"], dirty=1))
+            self.assertEqual({k: r for k, r in again.items() if k != "several"},
+                             {k: dict(r, dirty=0) for k, r in first.items() if k != "several"})
+
+    def test_grok_a_record_without_a_time_is_counted_once(self):
+        root = self.root / "g"
+        log = root / "cwd/s/updates.jsonl"
+        log.parent.mkdir(parents=True)
+
+        def record(inp, prompt=None, stamp=None, ms=1000):
+            usage = {"modelUsage": {"grok-4.7": {"inputTokens": inp, "outputTokens": 10, "apiDurationMs": ms}}}
+            update = dict({"usage": usage}, **({"prompt_id": prompt} if prompt else {}))
+            said = {"timestamp": stamp} if stamp else {}
+            return json.dumps(dict(said, method="_x.ai/session/update", params={"update": update})) + "\n"
+
+        def write(text, at, mode="a"):
+            with log.open(mode, encoding="utf-8") as f:
+                f.write(text)
+            os.utime(log, (at, at))
+
+        def rows():
+            return {r["id"]: (r["time"], r["input"]) for r in conn.execute("SELECT * FROM events")}
+
+        first, other = 1_796_000_000, "x\n"
+        bare, named, stamped = record(100), record(200, prompt="p"), record(100, stamp=first - 60)
+        with closing(db.open_db(self.db_path)) as conn:
+            # As 2.9.1 left it: what says no time has the file's, and one that says no prompt either has it in its id.
+            write(bare + named + stamped, first, "w")
+            old = [("grok:s:%d:grok-4.7" % (first * 1000), first, 100), ("grok:s:p:grok-4.7", first, 200),
+                   ("grok:s:%d:grok-4.7" % ((first - 60) * 1000), first - 60, 100)]
+            db.insert_events(conn, [db.make_event(i, "grok", "s", "Grok", "xai", "grok-4.7", "turn", at * 1000, n, 0, 0,
+                                                  10, duration_ms=1000) for i, at, n in old])
+            booked = rows()
+            # A line more, and the upgrade reads the log from its start: the same rows.
+            write(other, first + 100)
+            grok.ingest(conn, sessions_root=root)
+            self.assertEqual(rows(), booked)
+            # Rewritten, so read from its start once more.
+            write(other + bare + named + stamped, first + 200, "w")
+            grok.ingest(conn, sessions_root=root)
+            self.assertEqual(rows(), booked)
+            # Appended: a call that is new is counted, the same one written again is not. Neither moves with the file.
+            write(record(300) + bare, first + 300)
+            grok.ingest(conn, sessions_root=root)
+            new = {k: v for k, v in rows().items() if k not in booked}
+            self.assertEqual(list(new.values()), [((first + 300) * 1000, 300)])
+            self.assertTrue(next(iter(new)).startswith("grok:s:line-"), new)
+            booked = rows()
+            for at in (first + 400, first + 500):
+                write(other, at)
+                conn.execute("DELETE FROM meta WHERE k GLOB 'grok_file_*'")
+                grok.ingest(conn, sessions_root=root)
+                self.assertEqual(rows(), booked)
+            # And the same log into an empty database comes to the same ids.
+            conn.execute("DELETE FROM events")
+            conn.execute("DELETE FROM meta")
+            grok.ingest(conn, sessions_root=root)
+            self.assertEqual(sorted(v[1] for v in rows().values()), [100, 100, 200, 300])
+            self.assertEqual(sum(k.startswith("grok:s:line-") for k in rows()), 2)
 
     def test_claude_reset_and_dedup(self):
         cl_root = self.root / ".claude" / "projects"
@@ -1535,7 +1627,7 @@ class TestIngestorsSynthetic(unittest.TestCase):
             self.assertEqual(by_src["vibe"]["model"], "devstral")
             self.assertEqual(by_src["goose"]["model"], "claude-sonnet-4-6")
             self.assertAlmostEqual(by_src["goose"]["reported_cost"], 0.05, places=6)
-            self.assertEqual(by_src["hermes"]["output"], 420)  # 300 + 120 reasoning
+            self.assertEqual(by_src["hermes"]["output"], 300)  # the 120 of reasoning are part of it
             self.assertAlmostEqual(by_src["hermes"]["reported_cost"], 0.019, places=6)
         finally:
             conn.close()

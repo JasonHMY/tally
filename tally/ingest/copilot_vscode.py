@@ -22,7 +22,8 @@ from .utils import (count, dedupe_paths, env_paths, file_signature, garbled, is_
 
 _APPS = ("Code", "Code - Insiders", "VSCodium")
 MAX_BYTES = 64 << 20
-_KEEP = ("requestId", "timestamp", "modelId", "promptTokens", "completionTokens", "modelTotals", "result")
+_KEEP = ("requestId", "timestamp", "modelId", "promptTokens", "completionTokens", "lastCallCompletionTokens",
+         "modelTotals", "result")
 
 
 def discover_roots(custom_roots=None):
@@ -133,6 +134,19 @@ def _read(path):
     return session
 
 
+def _several_calls(request, totals):
+    """Whether the totals of a turn are known to hold more than one call of their one model: input and output are both
+    larger than the last call's, which `promptTokens` and `lastCallCompletionTokens` say. Some hosts give the whole turn
+    as the last call, and after a compaction by hand it has no output and `promptTokens` is how small the chat became:
+    neither tells. With several models, nothing says which of them the last call was. (The agent hosts of commit ad79150:
+    Copilot's and Codex's give the last call, Claude's the turn.)
+    """
+    if len({str(total["model"]) for total in totals}) != 1:
+        return False
+    return all(0 < count(request.get(last)) < sum(count(total.get(key)) for total in totals)
+               for last, key in (("promptTokens", "inputTokens"), ("lastCallCompletionTokens", "outputTokens")))
+
+
 def _events(request_id, request, sid):
     meta = (request.get("result") or {}).get("metadata") or {}
     vendor, _, asked = str(request.get("modelId") or "").partition("/")
@@ -160,8 +174,9 @@ def _events(request_id, request, sid):
         found = [("", model,
                   count(request.get("promptTokens")) or count(meta.get("promptTokens")), 0,
                   count(request.get("completionTokens")) or count(meta.get("outputTokens")))]
+    kind = "session" if _several_calls(request, totals) else "turn"
     return [make_event("copilot_vscode:%s%s" % (request_id, suffix), "copilot_vscode", sid, "Copilot", provider,
-                       model, "turn", ms, fresh, cached, 0, output)
+                       model, kind, ms, fresh, cached, 0, output)
             for suffix, model, fresh, cached, output in found if model and ms and (fresh or cached or output)]
 
 
@@ -204,7 +219,7 @@ def ingest(conn, roots=None):
                     if path.suffix not in (".json", ".jsonl"):
                         continue
                     files += 1
-                    key = "copilot_vscode_v1:" + str(path)
+                    key = "copilot_vscode_v2:" + str(path)  # v2: every chat is read once more, for the kind
                     try:
                         signature = file_signature(path)
                         if meta_json(conn, key) == signature:

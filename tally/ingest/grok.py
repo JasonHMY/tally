@@ -1,5 +1,6 @@
 """Grok CLI ingestor: ~/.grok/sessions/<cwd>/<session>/updates.jsonl, one usage record per finished turn."""
 
+import hashlib
 import json
 
 from ..config import HOME
@@ -26,24 +27,34 @@ SOURCE_META = [
 
 
 def _turn_events(obj, session, fallback_ms):
+    """(model as the line says it, the line's own time or 0, its prompt id or None, row) for each model of a turn."""
     update = (obj.get("params") or {}).get("update") or {}
     usage = update.get("usage")
     if not isinstance(usage, dict):
         return
-    when = int(obj.get("timestamp_us") or 0) // 1000 or iso_ms(obj.get("timestamp")) or fallback_ms
+    stamped = int(obj.get("timestamp_us") or 0) // 1000 or iso_ms(obj.get("timestamp"))
+    prompt = update.get("prompt_id")
+    # A turn that says neither is known by what it says, so that it has one id wherever and whenever it is read.
+    name = prompt or stamped or "line-" + hashlib.blake2b(
+        json.dumps(update, sort_keys=True).encode(), digest_size=8).hexdigest()
+    when = stamped or fallback_ms
     for model, part in (usage.get("modelUsage") or {"unknown": usage}).items():
         total_in = int(part.get("inputTokens") or 0)
         cached = int(part.get("cachedReadTokens") or 0)
         written = int(part.get("cacheCreationTokens") or 0)
         ticks = part.get("costUsdTicks")
-        yield make_event(
-            "grok:%s:%s:%s" % (session, update.get("prompt_id") or when, model),
+        calls = part.get("modelCalls")
+        # Several calls in one record are a total: as `session` no version of the hub takes it for one long prompt or
+        # calls it one request. Their number is not kept, the row still counts as one.
+        kind = "session" if isinstance(calls, int) and calls > 1 else "turn"
+        yield model, stamped, prompt, make_event(
+            "grok:%s:%s:%s" % (session, name, model),
             "grok",
             session,
             "Grok",
             "xai",
             model,
-            "turn",
+            kind,
             when,
             total_in - cached - written,  # inputTokens includes both cache parts
             cached,
@@ -54,11 +65,38 @@ def _turn_events(obj, session, fallback_ms):
         )
 
 
+def _as_counted(conn, found, whole, known):
+    """The rows to store. A turn that says no time has the file's, which moves with every line written to it: what is
+    counted keeps the time it has. Up to 2.9.1 one that says no prompt either had that time in its id. Read from the
+    start of its log (`whole`), it is known by its numbers and keeps that id. `known`: the id by today's rule -> that
+    older one, kept with the log so that the same line written again is that row too.
+    """
+    taken = {row[0] for _, stamped, prompt, row in found if stamped or prompt}  # ids the log says itself
+    taken.update(known.values())
+    rows = []
+    for model, stamped, prompt, row in found:
+        if not stamped:
+            event_id = known.get(row[0], row[0])
+            if whole and not prompt and event_id == row[0] and not conn.execute(
+                    "SELECT 1 FROM events WHERE id=?", (event_id,)).fetchone():
+                for old, at in conn.execute(
+                        "SELECT id, time FROM events WHERE source='grok' AND session=? AND input=? AND cache_read=? "
+                        "AND cache_write=? AND output=? ORDER BY time, id", (row[2], *row[10:13], row[14])):
+                    if old == "grok:%s:%d:%s" % (row[2], at, model) and old not in taken:
+                        event_id = known[row[0]] = old
+                        taken.add(old)
+                        break
+            held = conn.execute("SELECT time FROM events WHERE id=?", (event_id,)).fetchone()
+            row = (event_id, *row[1:9], held[0] if held else row[9], *row[10:])
+        rows.append(row)
+    return rows
+
+
 def ingest(conn, sessions_root=None):
     files = [p for root in ([sessions_root] if sessions_root else _roots()) for p in sorted(root.glob("*/*/updates.jsonl"))]
     total = 0
     for path in files:
-        key = "grok_file_v1:" + str(path)
+        key = "grok_file_v2:" + str(path)  # v2: every log is read once more, for the kind
         state = meta_json(conn, key) or {"offset": 0}
         try:
             lines = LineScan(path, state)
@@ -68,14 +106,16 @@ def ingest(conn, sessions_root=None):
         if not lines.changed:
             continue
         session = path.parent.name
-        events = []
+        found, whole, known = [], not lines.offset, dict(state.get("ids") or {})
         for raw in lines:
             if b'"usage"' not in raw or b"_x.ai/session/update" not in raw:
                 continue
             try:
-                events.extend(filter(has_numbers, _turn_events(json.loads(raw), session, fallback_ms)))
+                turns = _turn_events(json.loads(raw), session, fallback_ms)
+                found.extend(turn for turn in turns if has_numbers(turn[3]))
             except ValueError:
                 continue
+        events = _as_counted(conn, found, whole, known)
         insert_events(conn, events)
         total += len(events)
         try:
@@ -84,5 +124,5 @@ def ingest(conn, sessions_root=None):
             summary = {}
         title = summary.get("generated_title") or ""
         upsert_sessions(conn, [("grok", session, title, (summary.get("info") or {}).get("cwd") or "")])
-        meta_set_json(conn, key, lines.mark)
+        meta_set_json(conn, key, dict(lines.mark, **({"ids": known} if known else {})))
     return {"files": len(files), "events": total}

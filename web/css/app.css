@@ -2,9 +2,10 @@
 
 *, ::before, ::after { box-sizing: border-box; }
 
-/* --hit: how tall a thing to press is */
+/* --hit: how tall a thing to press is. --in: from the edge of a card to what stands in it: titles, names and numbers begin and end there on every page. */
 :root {
   --hit: 44px;
+  --in: var(--space-16);
   --slide: calc(var(--motion-spring-quick-ms) * var(--motion-scale)) var(--motion-spring-quick-easing);
   --fade: calc(var(--motion-duration-fade) * var(--motion-scale)) var(--motion-easing-fade);
   --side: max(var(--space-16), env(safe-area-inset-left), env(safe-area-inset-right));
@@ -62,7 +63,7 @@ svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width:
 button, select, input { font: inherit; color: inherit; letter-spacing: inherit; }
 button { padding: 0; border: 0; background: none; text-align: inherit; cursor: pointer; touch-action: manipulation; }
 :focus-visible { outline: 2px solid var(--color-accent-text); outline-offset: 2px; }
-h2:focus { outline: none; }
+h1:focus, h2:focus { outline: none; }
 
 /* ---------- top: the way back, the machine, the time ---------- */
 
@@ -78,25 +79,29 @@ h2:focus { outline: none; }
 .pill svg { width: 20px; height: 20px; }
 
 .switch {
+  --round: calc(var(--hit) / 2);
   position: relative;
   display: grid;
   grid-template-columns: repeat(var(--n), minmax(0, 1fr));
   padding: 2px;
-  border-radius: var(--radius-full);
+  border-radius: calc(var(--round) + 2px);
   background: var(--glass);
 }
-.switch > button { position: relative; min-width: 0; min-height: var(--hit); padding: 0 var(--space-4); border: 0; border-radius: var(--radius-full); background: none; text-align: center; text-align-last: center; font: var(--typography-subhead-font); color: var(--color-text-aurora); white-space: nowrap; cursor: pointer; transition: color var(--fade); }
+.switch > button { position: relative; min-width: 0; min-height: var(--hit); padding: 0 2px; border-radius: var(--round); text-align: center; font: var(--typography-subhead-font); line-height: 1.15; color: var(--color-text-aurora); transition: color var(--fade); }
 .switch > [aria-checked="true"] { color: var(--color-text); }
 .thumb {
   position: absolute;
-  inset: 2px auto 2px 2px;
+  inset: 2px auto auto 2px;
   width: calc((100% - 4px) / var(--n));
-  border-radius: var(--radius-full);
+  height: calc((100% - 4px) / var(--rows));
+  border-radius: var(--round);
   background: var(--color-surface-raised);
   box-shadow: var(--shadow-sm);
-  transform: translateX(calc(var(--at) * 100%));
+  transform: translate(calc(var(--x) * 100%), calc(var(--y) * 100%));
   transition: transform var(--slide);
 }
+/* As many as there are figures: their names have the room of four on the narrowest phone. */
+.picks > button { font: var(--typography-footnote-font); line-height: 1.15; }
 
 /* Without room beside them the machine goes under the time. */
 .filters { grid-column-end: -1; display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; min-width: 0; }
@@ -140,15 +145,26 @@ h2:focus { outline: none; }
 /* Old numbers stay where they are and step back only when the answer takes a while. */
 .view[aria-busy="true"]:not(:has(.skeleton)) { opacity: 0.45; transition-delay: 200ms; }
 
-.card { padding: var(--space-6) var(--space-16) var(--space-8); border-radius: var(--component-card-radius); background: var(--color-surface); }
+/* What the page is. It begins where everything in the cards does. */
+#title:not(.sr) { padding: var(--space-8) var(--in) var(--space-12); font: var(--typography-figure-font); font-family: var(--font-family-sans); letter-spacing: -0.01em; overflow-wrap: anywhere; text-wrap: balance; }
+
+/* Two columns where there is room: what is read first, and what belongs to it. --side: as in parts.js */
+.columns, .columns > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: inherit; align-content: start; }
+.columns.both { grid-template-columns: minmax(0, 1fr) 380px; }
+/* In one column they follow each other by what matters: what is known of a thing before its price, and the ways on at the end. */
+.columns:not(.both) > div { display: contents; }
+.columns .facts { order: 1; }
+.columns .price { order: 2; }
+.columns .plain { order: 3; }
+.both > div > .card { order: 0; }
+
+.card { padding: var(--space-6) var(--in) var(--space-8); border-radius: var(--component-card-radius); background: var(--color-surface); }
 
 /* ---------- figures and the chart under them ---------- */
 
 .top-card { padding: var(--space-6) var(--space-6) var(--space-12); }
-.only { display: flex; align-items: center; min-height: var(--hit); padding-left: var(--space-8); }
-.only h2 { flex: 1; min-width: 0; font: var(--typography-headline-font); overflow-wrap: anywhere; }
 .link { min-height: var(--hit); font: var(--typography-subhead-font); color: var(--color-accent-text); }
-.figures { position: relative; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); grid-auto-rows: 1fr; }
+.top-card .figures { position: relative; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); grid-auto-rows: 1fr; }
 .mark { position: absolute; left: 0; top: 0; width: calc(100% / var(--n)); height: calc(100% / var(--rows)); border-radius: var(--radius-md); background: var(--color-surface-2); transform: translate(calc(var(--x) * 100%), calc(var(--y) * 100%)); transition: transform var(--slide), width var(--slide), height var(--slide); }
 .figures > :is(button, div) { position: relative; min-width: 0; min-height: 60px; padding: var(--space-8) var(--space-4) var(--space-8) var(--space-8); }
 .figures > button { border-radius: var(--radius-md); }
@@ -168,6 +184,25 @@ h2:focus { outline: none; }
 .two b, .two small { transition: color var(--fade); }
 .two [aria-checked="false"] :is(b, small) { color: var(--color-text-2); }
 
+/* One number by itself: over the chart of a page, and beside its name over the chart of all models. */
+:is(.hero, .trend, .large) b { font-family: var(--font-family-figure); font-variant-numeric: tabular-nums; white-space: nowrap; }
+:is(.hero, .trend, .large) small { margin-left: 3px; color: var(--color-text-2); }
+:is(.hero, .trend, .large) small i { display: none; }
+.hero { padding-block: var(--space-16); }
+.hero .figures b, .large b { display: block; font: var(--typography-display-font); font-family: var(--font-family-figure); font-size: 44px; line-height: 1.1; letter-spacing: -0.02em; }
+.large b { font-size: 34px; }
+:is(.hero, .large) small { font: var(--typography-body-font); letter-spacing: 0; }
+.hero .waits b { color: var(--color-text-2); }
+.hero .warn b { color: var(--color-warning-text); font-size: 28px; line-height: 48px; }
+.hero .note { padding: var(--space-4) 0 0; }
+.hero .plot { margin: var(--space-16) 0 0; }
+.trend { padding-bottom: var(--space-16); }
+.trend .figures { color: var(--color-text); }
+.trend .figures b { font: var(--typography-headline-font); font-family: var(--font-family-figure); }
+.trend small { font: var(--typography-footnote-font); }
+.trend .plot { margin: var(--space-4) 0 0; }
+.trend .key { padding: var(--space-12) 0 0; }
+
 .plot { position: relative; margin: var(--space-8) var(--space-6) 0; touch-action: pan-y; border-radius: var(--radius-xs); }
 .plot svg { display: block; width: 100%; height: auto; }
 .plot line { stroke: var(--color-hairline); stroke-width: 1; }
@@ -184,6 +219,9 @@ h2:focus { outline: none; }
 .key { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-16); padding: var(--space-8) var(--space-8) 0; font: var(--typography-footnote-font); color: var(--color-text-2); }
 .key span { display: flex; align-items: center; gap: var(--space-6); }
 .top-card .note { padding: var(--space-8) var(--space-8) 0; }
+#title .dot { display: inline-block; width: 13px; height: 13px; margin-right: var(--space-8); border-radius: 4px; vertical-align: 0.12em; }
+.app-panel #title .dot { width: 10px; height: 10px; border-radius: 3px; vertical-align: 0.08em; }
+.flying { position: fixed; z-index: 1; pointer-events: none; white-space: pre; transform-origin: 0 0; will-change: transform; }
 .dot { flex: none; width: 9px; height: 9px; border-radius: 3px; background: var(--c); }
 
 /* ---------- tables ---------- */
@@ -191,6 +229,7 @@ h2:focus { outline: none; }
 .head, .row { display: grid; grid-template-columns: minmax(0, 1fr) repeat(var(--n, 2), minmax(0, 88px)); column-gap: var(--space-8); }
 .head { align-items: center; min-height: var(--hit); font: var(--typography-footnote-font); color: var(--color-text-2); }
 .head h2 { font: var(--typography-headline-font); color: var(--color-text); }
+:is(.ranks, .trend, .price) .head { display: flex; justify-content: space-between; align-items: center; gap: var(--space-12); }
 .head > :is(span, button) { min-height: var(--hit); line-height: var(--hit); text-align: right; white-space: nowrap; }
 /* The arrow hangs beside the word, which stays over its numbers. */
 .head .sorted { position: relative; color: var(--color-text); }
@@ -216,9 +255,55 @@ button.row { border-radius: var(--radius-md); }
 .under-company .name { padding-left: 17px; }
 .fewer { display: block; color: var(--color-accent-text); }
 .fewer.under-company { padding-left: 17px; }
-.wide, .wider { display: none; }
+/* What only a page with room for it shows. */
+@media (max-width: 719px) { .wide { display: none !important; } }
+@media (max-width: 1079px) { .wider { display: none !important; } }
 button.row::before { content: ""; position: absolute; inset: 0 calc(var(--space-8) * -1); border-radius: var(--radius-md); background: var(--color-surface-2); opacity: 0; transition: opacity var(--fade); }
 button.row:active::before, button.row[aria-pressed="true"]::before { opacity: 1; }
+
+/* ---------- compared: a name, its number, its unit, and a bar ----------
+   The three stand in columns that all rows of a card share, however long the longest number is. */
+
+.ranks { display: grid; column-gap: 0; grid-template-columns: minmax(0, 1fr) max-content max-content; padding-block: var(--space-8); }
+.ranks > * { grid-column: 1 / -1; min-width: 0; }
+.ranks :is(.rows, li, .row, .num) { column-gap: 0; display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+.ranks .rows + .rows { margin: 0; padding: 0; border: 0; }
+.ranks .row { row-gap: var(--space-8); align-content: center; padding-block: var(--space-12); font: var(--typography-body-font); }
+.ranks .name { grid-column: 1; align-self: baseline; }
+.ranks .num { grid-column: 2 / 4; grid-row: 1; align-items: baseline; justify-items: end; padding-left: var(--space-12); font: var(--typography-headline-font); }
+.ranks .num b { display: contents; }
+.ranks .num small { margin-left: var(--space-4); justify-self: start; }
+.ranks .meter { grid-column: 1 / -1; }
+.ranks .meter.none { display: none; }
+.ranks .sub { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: var(--space-12); }
+.ranks .sub .warn { color: var(--color-warning-text); }
+.ranks .head { min-height: 36px; }
+/* A company over its models: quieter than they are. */
+.ranks .group .row { min-height: 0; padding-block: var(--space-16) 0; font: var(--typography-footnote-font); color: var(--color-text-2); }
+.ranks .group button.row { padding-bottom: var(--space-4); margin-bottom: calc(var(--space-4) * -1); }
+.ranks .group .num { font: var(--typography-footnote-font); font-family: var(--font-family-figure); font-variant-numeric: tabular-nums; }
+.ranks .num.word { display: flex; justify-content: flex-end; contain: inline-size; white-space: nowrap; } /* the numbers make the columns */
+.ranks .num.word b { display: block; font-weight: inherit; }
+.ranks > .rows:first-child .group:first-child .row { padding-top: var(--space-8); }
+.ranks .fewer { display: flex; min-height: var(--hit); font: var(--typography-subhead-font); }
+.order { display: flex; align-items: center; gap: 2px; min-height: 36px; }
+.order::after { content: ""; width: 14px; height: 14px; background: currentColor; mask: url("/chevron.svg") center / 100%; transition: transform var(--slide); }
+.order.up::after { transform: scaleY(-1); }
+/* In a sheet the bars stand beside the names. */
+.sheet .ranks { background: none; border-radius: 0; padding: 0; margin-block: var(--space-12); }
+.sheet .large { padding: var(--space-12) 0 var(--space-4); }
+.sheet .ranks .row { padding-block: var(--space-6); }
+
+/* ---------- what is known of one thing ---------- */
+
+.facts { padding-block: var(--space-8); }
+.facts .warn { color: var(--color-warning-text); }
+.facts .waits { color: var(--color-text-2); }
+.price .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-16); padding-block: var(--space-8); }
+.tiles > div { display: block; padding: 0; }
+.tiles dt { font: var(--typography-footnote-font); }
+.tiles dd { text-align: left; font: var(--typography-headline-font); font-family: var(--font-family-figure); }
+.price form { padding-bottom: var(--space-8); }
 
 /* Rows with one number at most, larger, and an arrow at their end: down for what opens in its place, right for what leads to a page. */
 .plain .row { grid-template-columns: minmax(0, auto) minmax(0, 1fr) 14px; min-height: 48px; font: var(--typography-body-font); }
@@ -251,12 +336,26 @@ button.row:active::before, button.row[aria-pressed="true"]::before { opacity: 1;
 .tall .num { text-align: left; }
 .tall .under-company .name, .tall .fewer.under-company { padding-left: 0; }
 
-/* Titles need the width: one number beside them on a phone. */
-.titles :is(.head, .row) { grid-template-columns: minmax(0, 1fr) minmax(104px, max-content); }
-.titles .row { min-height: 52px; align-items: start; }
+/* Titles need the width: beside them one number on a phone, and more where there is room. All of them stand in columns that
+   the rows of the card share, each number before its unit, and what is under it ends where the unit does. */
+.titles { display: grid; column-gap: 0; grid-template-columns: minmax(0, 1fr) repeat(var(--k, 1), max-content minmax(0, max-content)); }
+.titles > * { grid-column: 1 / -1; min-width: 0; }
+.titles :is(.head, .rows, li, .row, .num) { display: grid; column-gap: 0; grid-column: 1 / -1; grid-template-columns: subgrid; }
+.titles .head > :is(span, button) { grid-column: span 2; padding-left: var(--space-16); }
+/* The page has said already what they are. */
+.bare .head h2 { visibility: hidden; }
+@media (max-width: 719px) { .bare .head { display: none; } .bare { padding-top: var(--space-8); } }
+.titles .row { align-items: baseline; min-height: 52px; padding-block: var(--space-8); }
+.titles .num { grid-column: span 2; align-items: baseline; justify-items: end; padding-left: var(--space-16); }
+.titles .num b { display: contents; }
+.titles .num small { margin-left: var(--space-4); justify-self: start; }
+.titles .num em { grid-column: 1 / -1; }
+.titles .name { align-items: baseline; }
 .titles .name em { flex-wrap: nowrap; }
 .titles .name em span { flex: none; }
 .titles .name em span:first-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-key="rare"] .name em { flex-wrap: wrap; }
+@media (max-width: 359px) { .titles .name em { flex-wrap: wrap; } }
 [data-key="sessions"] .name b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 
 /* ---------- limits ---------- */
@@ -287,13 +386,13 @@ button.row:active::before, button.row[aria-pressed="true"]::before { opacity: 1;
 .btn:disabled { opacity: 0.5; }
 .more { border-radius: var(--radius-md); width: 100%; min-height: var(--hit); margin-top: var(--space-4); text-align: center; font: var(--typography-subhead-font); color: var(--color-accent-text); }
 .note { padding: var(--space-12) 0 var(--space-4); font: var(--typography-footnote-font); color: var(--color-text-2); }
-.note .link { min-height: 0; margin-left: var(--space-4); font: inherit; }
-
-.tabs { display: flex; gap: var(--space-8); margin-left: calc(var(--space-4) * -1); }
-.tabs button { min-width: var(--hit); min-height: var(--hit); padding: 0 var(--space-4); font: var(--typography-headline-font); color: var(--color-text-2); }
-.tabs [aria-checked="true"] { color: var(--color-text); }
+.note .link { min-height: 0; margin-right: var(--space-4); font: inherit; }
 
 .search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-8); margin-bottom: var(--space-12); }
+.search :is(.switch, input) { grid-column: 1 / -1; }
+/* On a phone the order stands beside the name of the page: what is looked for has the whole line. */
+@media (min-width: 360px) and (max-width: 719px) { main { position: relative; } .search .pick { position: absolute; top: 2px; right: 0; max-width: 55%; } }
+@media (max-width: 359px) { .search .pick { grid-column: 1 / -1; } }
 .search input { min-width: 0; height: var(--hit); padding: 0 var(--space-16); border: 0; border-radius: var(--radius-full); background: var(--color-surface); font-size: 16px; appearance: none; }
 .search input::placeholder { color: var(--color-text-2); opacity: 1; }
 
@@ -346,7 +445,7 @@ button.row:active::before, button.row[aria-pressed="true"]::before { opacity: 1;
 .efforts :is(.head, .row) { grid-template-columns: minmax(0, 1fr) repeat(3, minmax(0, 72px)); }
 .sheet .gear { flex: none; margin-right: -10px; }
 .sheet h3 { margin: var(--space-20) 0 var(--space-4); font: var(--typography-headline-font); }
-dl > div { display: flex; justify-content: space-between; gap: var(--space-20); padding: var(--space-8) 0; }
+dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-20); padding: var(--space-8) 0; }
 dt { flex: none; color: var(--color-text-2); }
 dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .actions { display: grid; gap: var(--space-8); margin-top: var(--space-20); }
@@ -360,7 +459,14 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 .price summary { display: flex; align-items: center; min-height: var(--hit); margin-top: var(--space-8); color: var(--color-accent-text); cursor: pointer; list-style: none; }
 .price summary::-webkit-details-marker { display: none; }
 .price summary::after { content: ""; width: 16px; height: 16px; margin-left: var(--space-4); background: currentColor; mask: url("/chevron.svg") center / 100%; transition: transform var(--slide); }
-.price[open] summary::after { transform: scaleY(-1); }
+.price [open] summary::after { transform: scaleY(-1); }
+/* Five beside each other, also in a language with long words and on the narrowest phone. */
+.many > button { padding: 0; font: var(--typography-footnote-font); line-height: 1.15; }
+.seconds { display: flex; align-items: center; gap: var(--space-8); min-height: var(--hit); margin-top: var(--space-8); padding: 0 var(--space-12); border-radius: var(--component-field-radius); background: var(--color-surface-2); color: var(--color-text-2); }
+.seconds input { flex: 1; min-width: 0; height: var(--hit); padding: 0; border: 0; background: none; font-size: 16px; color: var(--color-text); }
+.seconds:has(:focus-visible) { outline: 2px solid var(--color-accent-text); outline-offset: 2px; }
+.seconds input:focus-visible { outline: none; }
+[data-every] { padding: var(--space-8) 0 0; }
 .error { font: var(--typography-footnote-font); color: var(--color-danger-text); }
 .error:empty { display: none; }
 
@@ -389,18 +495,18 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 /* A veil in the colour of the text, over whatever the control stands on. There at once, and gone a little slower. */
 :is(.btn, .chip, .gear, .pick, .pill, .more, .figures > button) { transition: color var(--fade), box-shadow 150ms ease-out, scale 150ms ease-out; }
 .switch > button { transition: color var(--fade), box-shadow 150ms ease-out; }
-:is(.link, .head button, .tabs button, .price summary) { transition: color var(--fade), opacity 150ms ease-out; }
+:is(.link, .head button, .price summary) { transition: color var(--fade), opacity 150ms ease-out; }
 
 @media (hover: hover) and (pointer: fine) {
   :is(.btn, .chip, .gear, .pick, .pill, .more, .figures > button, .switch > button):not(:disabled):hover { box-shadow: inset 0 0 0 99vw color-mix(in srgb, currentColor 4%, transparent); }
   .link:hover { text-decoration: underline; text-underline-offset: 3px; }
   button.row:hover::before { opacity: 0.6; }
   button.row[aria-pressed="true"]:hover::before { opacity: 1; }
-  .head button:hover, .switch > :hover, .tabs button:hover, .gear:hover { color: var(--color-text); }
+  .head button:hover, .switch > :hover, .gear:hover { color: var(--color-text); }
 }
 
 .switch > button:active, :is(.btn, .chip, .gear, .pick, .pill, .more, .figures > button):not(:disabled):active { box-shadow: inset 0 0 0 99vw color-mix(in srgb, currentColor 9%, transparent); transition-duration: 80ms; }
-:is(.link, .head button, .tabs button, .price summary):active { opacity: 0.55; transition-duration: 80ms; }
+:is(.link, .head button, .price summary):active { opacity: 0.55; transition-duration: 80ms; }
 [role="switch"]:not(:disabled):active { background: color-mix(in srgb, var(--color-text) 10%, var(--color-surface-2)); transition-duration: 80ms; }
 [role="switch"]:checked:not(:disabled):active { background: color-mix(in srgb, var(--color-text) 14%, var(--color-accent)); }
 @media (prefers-reduced-motion: no-preference) { .gear:active { scale: 0.94; } }
@@ -414,13 +520,25 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
   .top:has(#back > button) .brand { display: block; }
   .dates { grid-template-columns: 1fr 1fr; justify-self: end; width: 440px; }
   .view { gap: var(--space-16); }
-  .card { padding: var(--space-8) var(--space-20) var(--space-12); }
+  :root { --in: var(--space-20); }
+  #title:not(.sr) { padding-block: 0 var(--space-16); }
+  .card { padding: var(--space-8) var(--in) var(--space-12); }
+  .hero { padding-block: var(--space-20); }
+  .price .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  /* The bar stands between the name and the number, and leads from the one to the other. */
+  .ranks { grid-template-columns: fit-content(45%) minmax(48px, 1fr) max-content max-content; padding-block: var(--space-8); }
+  .ranks .row { font: var(--typography-subhead-font); padding-block: var(--space-8); row-gap: 0; }
+  .ranks .num { grid-column: 3 / 5; font: var(--typography-card-title-font); }
+  .ranks .rank .name { padding-right: var(--space-16); }
+  .ranks .rank .meter { grid-area: 1 / 2; align-self: center; }
+  .ranks .group .name { grid-column: 1 / 3; }
+  .facts dl > div { padding-block: var(--space-6); font: var(--typography-subhead-font); }
   .top-card { padding: var(--space-8) var(--space-8) var(--space-16); }
   .only { padding-left: var(--space-12); }
   .figures > :is(button, div) { padding: var(--space-12); }
-  .figures b, .figures .long { font: var(--typography-figure-font); font-size: 30px; line-height: 36px; }
-  .figures small { font: var(--typography-subhead-font); line-height: 1; }
-  .figures small i { display: inline; margin-left: 4px; }
+  .top-card :is(.figures b, .long) { font: var(--typography-figure-font); font-size: 30px; line-height: 36px; }
+  .top-card .figures small { font: var(--typography-subhead-font); line-height: 1; }
+  .hero small i { display: inline; }
   .two { --most: 40px; max-width: 480px; }
   .skeleton { gap: var(--space-16); }
   .skeleton i:nth-child(1) { height: 336px; }
@@ -428,10 +546,14 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
   .two small { font: var(--typography-body-font); line-height: 1; }
   .plot { margin: var(--space-12) var(--space-8) 0; }
   .key, .top-card .note { padding-inline: var(--space-12); }
-  .wide { display: block; }
   .row { min-height: 42px; }
-  .titles :is(.head, .row) { grid-template-columns: minmax(0, 1fr) 110px 120px; column-gap: var(--space-16); }
+  .titles { --k: 2; }
+  .titles .num, .titles .head > :is(span, button) { padding-left: var(--space-32); }
+  .both .titles { --k: 1; }
   .search { grid-template-columns: minmax(0, 420px) auto; justify-content: space-between; }
+  .search:has(.switch) { grid-template-columns: 240px minmax(0, 420px) 1fr; }
+  .search :is(.switch, input) { grid-column: auto; }
+  .search .pick { justify-self: end; }
   .sheet { inset: 0; height: fit-content; max-height: calc(100dvh - 80px); margin: auto; border-radius: var(--component-sheet-radius); padding-bottom: var(--space-20); }
   .sheet:not([open]) { transform: translateY(var(--motion-distance-large)); opacity: 0; }
   @starting-style { .sheet[open] { transform: translateY(var(--motion-distance-large)); opacity: 0; } }
@@ -450,8 +572,7 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 
 @media (min-width: 1080px) {
   .head, .row { column-gap: var(--space-16); }
-  .wider { display: block; }
-  .calls :is(.head, .row) { grid-template-columns: minmax(0, 1fr) 90px 110px 110px 80px; }
+  .calls { --k: 4; }
 }
 
 /* ---------- the panel in the Mac's menu bar ----------
@@ -461,6 +582,7 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 :root.app-panel {
   --hit: 28px;
   --side: 12px;
+  --in: 12px;
   --typography-title-font: 600 15px/1.3 var(--font-family-sans);
   --typography-headline-font: 600 13px/1.3 var(--font-family-sans);
   --typography-body-font: 400 13px/1.4 var(--font-family-sans);
@@ -485,19 +607,23 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 .app-panel .dates { margin-left: -34px; }
 .app-panel .dates { grid-template-columns: 1fr 1fr; }
 .app-panel .pick { padding: 0 28px 0 var(--space-12); background-position: right 9px center; background-size: 14px; }
-.app-panel :is(.pick, .dates input, .search input, .price input) { font-size: 13px; }
+.app-panel :is(.pick, .dates input, .search input, .price input, .seconds input) { font-size: 13px; }
 
 .app-panel .view { gap: var(--space-8); }
-.app-panel .card { padding: var(--space-4) var(--space-12) var(--space-8); }
+.app-panel .card { padding: var(--space-4) var(--in) var(--space-8); }
+.app-panel #title:not(.sr) { padding: 0 var(--in) var(--space-8); font: var(--typography-title-font); }
+.app-panel .ranks .row { padding-block: var(--space-6); row-gap: var(--space-4); }
+.app-panel .ranks .head, .app-panel .order { min-height: 24px; }
+.app-panel :is(.hero, .large) b { font-size: 28px; }
 .app-panel .top-card { padding: var(--space-4) var(--space-4) var(--space-12); }
 .app-panel .figures > :is(button, div) { min-height: 0; padding: var(--space-6) 0 var(--space-6) var(--space-8); }
 .app-panel .mark { border-radius: var(--radius-sm); }
-.app-panel .figures b { font-size: 20px; }
+.app-panel .top-card .figures b { font-size: 20px; }
 .app-panel .two { --most: 26px; }
 .app-panel .two b { font-size: min(var(--most), var(--fit)); line-height: 32px; }
 .app-panel .figures .long { font-size: 16px; }
 .app-panel .plot { margin: var(--space-8) var(--space-8) 0; }
-.app-panel :is(.head, .row) { grid-template-columns: minmax(0, 1fr) repeat(var(--n, 2), var(--col, 56px)); column-gap: var(--space-6); }
+.app-panel .card:not(.ranks, .titles) :is(.head, .row) { grid-template-columns: minmax(0, 1fr) repeat(var(--n, 2), var(--col, 56px)); column-gap: var(--space-6); }
 .app-panel .head > :is(span, button):not(.wide, .wider) { display: flex; justify-content: flex-end; align-items: center; }
 .app-panel .tall .head > :is(span, button) { justify-content: flex-start; }
 .app-panel .tall .head > :is(span, button) { overflow: visible; }
@@ -508,9 +634,6 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 .app-panel .plain .row { grid-template-columns: minmax(0, auto) minmax(0, 1fr) 11px; min-height: 30px; }
 .app-panel .plain .row::after { width: 11px; height: 11px; }
 .app-panel .tall :is(.head, .row) { grid-template-columns: repeat(var(--n), minmax(0, 1fr)); }
-.app-panel .titles :is(.head, .row) { grid-template-columns: minmax(0, 1fr) max-content; column-gap: var(--space-16); }
-.app-panel [data-key="rare"] { --col: 66px; }
-.app-panel [data-key="rare"] :is(.head, .row) { column-gap: var(--space-12); }
 .app-panel .sheet { padding: 0 var(--space-24) var(--space-20); }
 .app-panel .sheet h2 { padding-top: var(--space-4); }
 .app-panel dl > div { padding: var(--space-4) 0; }
@@ -531,4 +654,4 @@ dd { min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-nume
 /* ---------- numbers ---------- */
 
 /* Round, as everywhere in the design system. */
-.figures :is(b, small), .plot text, .tip, .num, .num :is(small, em), dd, .price input, .dates input { font-family: var(--font-family-figure); }
+.figures :is(b, small), .plot text, .tip, .num, .num :is(small, em), dd, .price input, .dates input, .seconds input { font-family: var(--font-family-figure); }

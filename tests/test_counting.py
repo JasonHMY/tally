@@ -531,7 +531,7 @@ class TestCounting(unittest.TestCase):
         self.read_codex()
         self.added(1, 11)
         self.restored(11)
-        for n in range(100):  # progress is committed every 100 files
+        for n in range(100):  # what was read is committed on the way as well
             other = SID[:-3] + "%03d" % n
             self.codex_session(2, other, codex_meta(other) + codex_line(1, 1))
         kept = codex.meta_set_json
@@ -854,11 +854,11 @@ class TestCounting(unittest.TestCase):
             self.assertEqual(config.price_for("openai/gpt-5.5", 1), before)
             haiku = saved["claude-haiku-5-5"]
             said = config.save_model_price({"model": "claude-haiku-5-5", **{k: haiku[k] * 2 for k in ("input", "output", "cache_read", "cache_write")}})
-            now = config.get_prices()["models"]["claude-haiku-5-5"]
+            over, now = haiku["long"][0]["over"], config.price_for("claude-haiku-5-5")
             self.assertEqual(said["rates"]["cache_write_1h"], now["cache_write_1h"])
             self.assertAlmostEqual(now["cache_write_1h"], haiku["cache_write_1h"] * 2)
-            self.assertAlmostEqual(now["long"][0]["output"], haiku["long"][0]["output"] * 2)
-            self.assertEqual(now["long"][0]["over"], haiku["long"][0]["over"])
+            self.assertAlmostEqual(config.price_for("claude-haiku-5-5", over)["output"], haiku["output"] * 2)
+            self.assertAlmostEqual(config.price_for("claude-haiku-5-5", over + 1)["output"], haiku["long"][0]["output"] * 2)
         config._PRICES_SIG = None
         config._PRICE_CACHE.clear()
 

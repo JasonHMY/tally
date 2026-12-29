@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 import WidgetKit
 
@@ -9,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: Panel?
     private var strokes = Marks.full { didSet { drawIcon() } }
     private var slot = Panel.Slot.strokes { didSet { drawIcon() } }
+    private var hasIcon = true { didSet { if hasIcon != oldValue { drawIcon() } } } // without a figure to show there is one in any case
     private var window: NSWindow?
     private var settings: NSWindow?
     private var sights: (panel: Sight?, window: Sight?)
@@ -16,7 +18,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var left = Date.distantPast // when the widgets were left their numbers
     private var asking: Task<Void, Never>?
     private var clock: Timer?
+    private var rhythm = Rhythm()
+    private var steps = 0.0 // of the clock, since it was set
     private var counting: Timer?
+    private lazy var guide = Guide(desk: desk, used: Guide.hasHistory, isPhone: false, isExample: Preferences.example)
+    private lazy var flight = Flight()
+    private var starting: Date? // since when this Mac's own server is awaited
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let event = NSAppleEventManager.shared().currentAppleEvent
@@ -32,15 +39,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
 
         NSApp.mainMenu = mainMenu()
+        dress()
+        keepTime()
+        // Before the source: one who is new has no folder for a database yet.
+        Reports.shared.watch(desk) { Preferences.example ? "example" : Preferences.address != nil ? "other_page" : "this_mac" }
         source.changed = { [weak self] in self?.sourceChanged() }
-        source.start()
-        if source.state == .starting { sourceChanged() } // as it was before, so nobody has said so
+        prepareGuide()
+        if !guide.isWaiting { source.start() }
+        if guide.step == .counting { guide.count() } // it was ended on the way
+        if source.state == .starting, !guide.isWaiting { sourceChanged() } // as it was before, so nobody has said so
         wake()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(rest), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        #if DEBUG // so that the panel can be looked at without a hand on the mouse. "bar": only the item, for a script that has one
+        let word = ProcessInfo.processInfo.environment["TALLY_SHOW"]
+        if word == "bar" { return }
+        #endif
         if !atLogin { openWindow() }
-        #if DEBUG // so that the panel can be looked at without a hand on the mouse
-        if let word = ProcessInfo.processInfo.environment["TALLY_SHOW"] {
+        #if DEBUG
+        if let word {
             window?.close()
             Task {
                 try? await Task.sleep(for: .seconds(1))
@@ -68,10 +85,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Task { if window == nil { await desk.need(desk.overview(), as: Overview.self) } } // so that they are there when the panel opens
         } else { desk.page = nil }
         count(source.state == .starting)
+        timeStart()
         if Store.belongs(to: Preferences.address) { WidgetCenter.shared.reloadAllTimelines() }
         asking?.cancel()
         (today, left, asking) = (nil, .distantPast, nil)
         askToday()
+    }
+
+    // MARK: usage data (docs/privacy.md)
+
+    /// How long this Mac's own server took to answer.
+    private func timeStart() {
+        if source.state == .starting { return starting = .now }
+        guard let from = starting, case .ready = source.state, !Preferences.example, Preferences.address == nil else { return }
+        starting = nil
+        let seconds = Date.now.timeIntervalSince(from)
+        Reports.shared.note { $0.start = $0.start ?? seconds }
+    }
+
+    /// The app was looked at: which page, and how it is set up. What is waiting goes out now.
+    private func noteUse(_ sight: Sight?) {
+        let reports = Reports.shared
+        reports.opened()
+        reports.saw(path: sight?.path ?? [])
+        reports.looks(desk, ownLogs: Preferences.address == nil)
+        let bar = Preferences.bar.map(\.rawValue), isAtLogin = SMAppService.mainApp.status == .enabled
+        reports.note { ($0.menubar, $0.loginItem) = (bar, isAtLogin) }
+        let then = reports.moment
+        Task {
+            let widgets = await withCheckedContinuation { done in WidgetCenter.shared.getCurrentConfigurations { done.resume(returning: (try? $0.get().map(\.kind)) ?? []) } }
+            reports.note(since: then) { $0.widgets = widgets }
+            await reports.flush()
+        }
     }
 
     // MARK: menu bar
@@ -92,6 +137,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// The strokes are in the panel while it is open.
     private func drawIcon() {
+        guard hasIcon else {
+            item.button?.image = nil
+            return
+        }
         switch slot {
         case .strokes: item.button?.image = Marks.image(strokes)
         case .empty: item.button?.image = Marks.image(0)
@@ -107,18 +156,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func wake() {
+        setClock()
+        askToday()
+        Task { await desk.recheck() }
+        Task { await Reports.shared.flush() } // the Mac is awake anyway
+    }
+
+    private func setClock() {
         clock?.invalidate()
-        clock = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.askToday() } }
-        clock?.tolerance = 30
+        steps = 0
+        clock = Timer.scheduledTimer(withTimeInterval: rhythm.step, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.step() } }
+        clock?.tolerance = rhythm.slack
+    }
+
+    private func step() {
+        steps += 1
+        askToday(figure: steps.truncatingRemainder(dividingBy: rhythm.parts) == 0)
+    }
+
+    /// As often as the settings of the server say, from the moment they say so.
+    private func keepTime() {
+        let new = withObservationTracking { Rhythm(every: Double(desk.config?.refresh?.bar ?? 300)) } onChange: { [weak self] in Task { @MainActor in self?.keepTime() } }
+        guard new != rhythm else { return } // the settings come again each time the panel is opened
+        rhythm = new
+        guard clock != nil else { return } // nobody looks
+        setClock()
         askToday()
     }
 
-    private func askToday() {
+    /// The figure, and what the widgets show. In between it is only for those.
+    private func askToday(figure: Bool = true) {
         showToday()
         guard case .ready(let page) = source.state, !Preferences.example, asking == nil else { return }
         asking = Task {
             for pause in [2, 4, 4, 8, 8, 16, 0] { // just awake, there is no network yet
-                let (heard, left) = (await hearToday(), await leaveNumbers(from: page))
+                let (heard, left) = (figure ? await hearToday() : true, await leaveNumbers(from: page))
                 if Task.isCancelled { return }
                 if heard, left { break }
                 try? await Task.sleep(for: .seconds(pause))
@@ -129,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Whether today's figures are known. They are the page's own question, so that one answer does for both.
     private func hearToday() async -> Bool {
-        guard Preferences.figure != .none, (today?.at ?? .distantPast).timeIntervalSinceNow < -60 else { return true }
+        guard Preferences.bar != [.icon], (today?.at ?? .distantPast).timeIntervalSinceNow < -rhythm.fresh else { return true }
         let query = Query(path: "api/overview", items: Scope().items.merging(["range": Span.today.rawValue, "device": "", "lists": "0"]) { $1 })
         // An answer that came too late leaves an older one kept, which is not today's figure as of now.
         guard await desk.load(query, as: Overview.self), !Task.isCancelled, let data: Overview = desk.kept(query) else { return false }
@@ -144,22 +216,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard Store.folder != nil, left.timeIntervalSinceNow < -240 else { return true }
         let shown = await withCheckedContinuation { done in WidgetCenter.shared.getCurrentConfigurations { done.resume(returning: (try? $0.get().isEmpty) == false) } }
         guard shown || left.timeIntervalSinceNow < -3600 else { return true }
-        guard let data = await Store.ask(page), !Task.isCancelled, let new = Store.keep(data) else { return false }
+        let source = Store.source
+        guard let data = await Store.ask(page), !Task.isCancelled, let new = Store.keep(data, of: source) else { return false }
         left = .now
         if new { WidgetCenter.shared.reloadAllTimelines() }
         return true
     }
 
-    /// A figure from yesterday, or from an hour ago, is not today's, and one from the example is nobody's.
+    /// A figure from yesterday, or from hours ago, is not today's, and one from the example is nobody's.
     private func showToday() {
-        let fresh = !Preferences.example && today.map { Clock.split($0.at.timeIntervalSince1970 * 1000).day == Clock.today && $0.at.timeIntervalSinceNow > -3600 } ?? false
-        let text = fresh ? today!.data.text(Preferences.figure) : ""
-        item.button?.title = text.isEmpty ? "" : " " + text
+        let fresh = !Preferences.example && today.map { Clock.split($0.at.timeIntervalSince1970 * 1000).day == Clock.today && $0.at.timeIntervalSinceNow > -rhythm.old } ?? false
+        let text = fresh ? today!.data.text(Preferences.bar) : ""
+        hasIcon = text.isEmpty || Preferences.bar.contains(.icon)
+        item.button?.title = !hasIcon || text.isEmpty ? text : " " + text
+        NotificationCenter.default.post(name: .bar, object: text)
     }
 
     @objc private func pressed() {
         let event = NSApp.currentEvent
         if event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true { return showMenu() }
+        if guide.isOn, guide.step != .bar { return openWindow() }
         if panel == nil {
             let sight = Sight()
             let view = NSHostingView(rootView: PanelView(source: source, sight: sight, open: { [weak self] in self?.openWindow() }, settings: { [weak self] in self?.openSettings() }).environment(desk))
@@ -173,8 +249,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sight.watch(view.window)
             (panel, sights.panel) = (new, sight)
         }
+        flight.stop() // before the panel takes the strokes out of the icon
         panel?.toggle()
-        if panel?.isOpen == true { askToday() }
+        guard panel?.isOpen == true else { return }
+        guide.opened()
+        Welcome.reached(.panelOpened)
+        noteUse(sights.panel)
+        askToday()
+        Task { await desk.recheck() }
     }
 
     private func showMenu() {
@@ -189,16 +271,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.menu = nil
     }
 
+    // MARK: the first minutes
+
+    private func prepareGuide() {
+        if guide.isOn { item.isVisible = true } // it may have ended while it was not
+        guide.begin = { [weak self] example in
+            guard let self else { return false }
+            return source.begin(example: example, isFirst: guide.isFirst)
+        }
+        guide.renew = { [weak self] in self?.source.renew() == true }
+        guide.elsewhere = { !Preferences.example && Preferences.address != nil }
+        guide.source = { [weak self] in
+            guard let source = self?.source else { return .waiting(nil) }
+            return switch source.state {
+            case .ready(let page) where self?.desk.page == page: .there
+            case .failed(let why): .failed(why)
+            case .asking: .failed(t("Allow Tally to read your home folder."))
+            default: .waiting(source.progress)
+            }
+        }
+        guide.reach = { [weak self] page, _ in
+            (Preferences.address, Preferences.example) = (page, false)
+            self?.source.start()
+            NotificationCenter.default.post(name: .place, object: nil)
+        }
+        guide.fly = { [weak self] in self?.fly() }
+        guide.hide = { [weak self] in self?.window?.performClose(nil) }
+        guide.ended = { [weak self] in
+            guard let self else { return }
+            flight.stop()
+            if slot == .empty { slot = .strokes }
+            item.isVisible = true
+            if !source.hasStarted { source.start() }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(guideAgain), name: .guide, object: nil)
+    }
+
+    @objc private func guideAgain() {
+        flight.stop()
+        if let canvas = window?.contentView?.first(DotsCanvas.self) { // it was not over yet, and they had left this window
+            (canvas.isHidden, canvas.isResting) = (false, false)
+            canvas.take()
+        }
+        guide.again(isPhone: false, isExample: Preferences.example)
+        settings?.performClose(nil)
+        openWindow()
+    }
+
+    /// The dots become the icon. It is put there first, without its strokes, and the system takes a moment to give it a place.
+    private func fly() {
+        slot = .empty
+        item.isVisible = true
+        Task {
+            var last = NSRect.null, frame = NSRect.null, isSeen = false // one that the system puts away for want of room has a place too, but cannot be seen there
+            for _ in 0..<14 {
+                try? await Task.sleep(for: .milliseconds(40))
+                (last, frame, isSeen) = (frame, item.button?.window?.frame ?? .null, item.button?.window?.occlusionState.contains(.visible) == true)
+                if frame == last, isSeen, frame.width > 10 { break }
+            }
+            guard guide.step == .chart, let button = item.button, let window else { // closed or passed over meanwhile
+                slot = .strokes
+                return guide.leave(.there)
+            }
+            let screens = NSScreen.screens.map { screen in
+                (frame: screen.frame, visible: screen.visibleFrame, notch: screen.auxiliaryTopLeftArea.flatMap { left in
+                    screen.auxiliaryTopRightArea.map { NSRect(x: left.maxX, y: left.minY, width: $0.minX - left.maxX, height: left.height) } })
+            }
+            switch Flight.end(icon: isSeen ? frame : nil, on: screens, window: window.frame) {
+            case .spot(let place):
+                guide.leave(.there)
+                guard !Motion.isReduced, let canvas = window.contentView?.first(DotsCanvas.self) else {
+                    slot = .strokes
+                    window.contentView?.first(DotsCanvas.self)?.isHidden = true
+                    return flight.point(at: strokes(in: button, at: place))
+                }
+                var ink = NSColor.labelColor
+                button.effectiveAppearance.performAsCurrentDrawingAppearance { ink = NSColor.labelColor.usingColorSpace(.sRGB) ?? ink }
+                flight.start(guide.dots, from: canvas, to: strokes(in: button, at: place), colour: ink) { self.slot = .strokes }
+            case .away: stay(.away)
+            case .hidden: stay(.hidden)
+            case .crowded: stay(.crowded)
+            }
+        }
+    }
+
+    /// There is nowhere to fly to: they become the icon in the window.
+    private func stay(_ seat: Guide.Seat) {
+        slot = .strokes
+        guide.leave(seat)
+        guide.dots.gather()
+    }
+
+    /// Where the icon with its strokes is on the screen, as large as `Panel` takes it to be.
+    private func strokes(in button: NSStatusBarButton, at place: NSRect) -> NSRect {
+        let image = (button.cell as? NSButtonCell)?.imageRect(forBounds: button.bounds) ?? .zero, around = Marks.around
+        let small = button.convert(image, to: nil).offsetBy(dx: place.minX, dy: place.minY)
+        return NSRect(x: small.minX + around.minX * small.width, y: small.maxY - around.maxY * small.height, width: around.width * small.width, height: around.height * small.height)
+    }
+
+    /// Light or dark whatever the system says, if that is picked.
+    private func dress() {
+        withObservationTracking { NSApp.appearance = desk.look.shade.scheme.flatMap { NSAppearance(named: $0 == .dark ? .darkAqua : .aqua) } } onChange: { [weak self] in Task { @MainActor in self?.dress() } }
+    }
+
     // MARK: windows. The app is in the Dock while one is open.
 
     @objc private func openWindow() {
         panel?.close()
         if window == nil {
             let sight = Sight()
-            let new = NSWindow(contentViewController: bridged(WindowView(source: source, sight: sight, settings: { [weak self] in self?.openSettings() })))
+            let new = NSWindow(contentViewController: bridged(FrontView(guide: guide, pages: WindowView(source: source, sight: sight, settings: { [weak self] in self?.openSettings() }))))
             new.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             new.title = "Tally"
             new.contentMinSize = NSSize(width: 720, height: 480)
+            (new.isOpaque, new.backgroundColor) = (false, .clear)
             sight.watch(new)
             new.setContentSize(NSSize(width: 900, height: 800))
             new.center()
@@ -206,10 +392,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             (window, sights.window) = (new, sight)
         }
         show(window)
+        if guide.isFirst, [.hello, .counting, .empty, .connect, .chart].contains(guide.step) { item.isVisible = false } // it is put there later on the way
+        noteUse(sights.window)
+        Task { await desk.recheck() }
     }
 
     @objc private func openSettings() {
         panel?.close()
+        Reports.shared.note { _ in } // so that there is today's report to look at there
         if settings == nil {
             let general = General(source: source, figureChanged: { [weak self] in self?.askToday() })
             let new = NSWindow(contentViewController: bridged(SettingsView { general }))
@@ -248,7 +438,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ note: Notification) {
         let closed = note.object as? NSWindow
-        if closed === window { window = nil }
+        if closed === window {
+            window = nil
+            flight.stop()
+            item.isVisible = true // or there would be no way back
+        }
         if closed === settings {
             settings?.makeFirstResponder(nil) // an address that was only typed counts too
             settings = nil

@@ -1,12 +1,22 @@
 /* Chrome without a window, for the pictures and the film. Node 22 or newer. */
 import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 
 export const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
+/** The program. The small one of Playwright where it is installed: the whole app reports to macOS each time it starts, and many starts keep that busy for hours. */
+export function chromeAt() {
+  const cache = homedir() + "/Library/Caches/ms-playwright";
+  const shells = (existsSync(cache) ? readdirSync(cache) : []).filter((name) => name.startsWith("chromium_headless_shell-"))
+    .sort((a, b) => b.localeCompare(a, "en", { numeric: true })).map((name) => `${cache}/${name}/chrome-headless-shell-mac-arm64/chrome-headless-shell`);
+  return process.env.CHROME || shells.find(existsSync) || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+}
+
 export async function startChrome() {
-  const chrome = spawn(process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless", "--remote-debugging-port=0", "--hide-scrollbars", `--user-data-dir=${mkdtempSync(tmpdir() + "/tally-pictures-")}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  const own = mkdtempSync(tmpdir() + "/tally-pictures-");
+  const chrome = spawn(chromeAt(), ["--headless", "--remote-debugging-port=0", "--hide-scrollbars", `--user-data-dir=${own}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  process.on("exit", () => { chrome.kill("SIGKILL"); rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }); // 30 MB each time, which nobody would clear away
   const address = await new Promise((ok) => { let said = ""; chrome.stderr.on("data", (d) => { said += d; const found = /ws:\/\/\S+/.exec(said); if (found) ok(found[0]); }); });
   const socket = new WebSocket(address);
   await new Promise((ok) => socket.addEventListener("open", ok));

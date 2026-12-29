@@ -1,12 +1,17 @@
 """Claude Code ingestor: ~/.claude/projects/**/*.jsonl (incl. subagents), reset-safe, 5m/1h cache."""
 
+import itertools
 import json
+import os
 import re
 from pathlib import Path
 
 from ..config import EFFORTS, HOME
 from ..db import EVENT_COLUMNS, insert_events, make_event, meta_get, meta_json, meta_set, meta_set_json, upsert_sessions
-from .utils import LineScan, dedupe_paths, env_paths, is_dsbot_temp_dir, iso_ms, openbot_account_paths, xdg_config_home
+from .utils import (
+    LineScan, Pace, dedupe_paths, env_paths, is_dsbot_temp_dir, iso_ms, json_object, name_of, nested, one_record,
+    openbot_account_paths, text_of, timed, token_count, xdg_config_home,
+)
 
 CLAUDE_PROJECTS = HOME / ".claude/projects"
 T3_COMPACTION = "T3 Code (background compaction)"  # what T3 Code calls the fork it compacts a session in, and goes on with
@@ -70,26 +75,26 @@ def asked_for(obj, model, speed):
 def parse_claude_usage(obj, session, fallback_ms, duration_ms=None, ttft_ms=None):
     if obj.get("type") != "assistant" or obj.get("isApiErrorMessage"):
         return None
-    message = obj.get("message") or {}
+    message = nested(obj.get("message"))
     usage = message.get("usage")
-    model = message.get("model") or ""
+    model = name_of(message.get("model"))
     if not isinstance(usage, dict) or not model or model.startswith("<"):
         return None
-    input_tokens = int(usage.get("input_tokens") or 0)
-    cache_read = int(usage.get("cache_read_input_tokens") or 0)
-    cache_write = int(usage.get("cache_creation_input_tokens") or 0)
-    output = int(usage.get("output_tokens") or 0)
+    input_tokens = token_count(usage.get("input_tokens"))
+    cache_read = token_count(usage.get("cache_read_input_tokens"))
+    cache_write = token_count(usage.get("cache_creation_input_tokens"))
+    output = token_count(usage.get("output_tokens"))
     if not (input_tokens or cache_read or cache_write or output):
         return None
     cache_creation = usage.get("cache_creation")
     cache_write_1h = (
-        int(cache_creation.get("ephemeral_1h_input_tokens") or 0)
+        token_count(cache_creation.get("ephemeral_1h_input_tokens"))
         if isinstance(cache_creation, dict)
         else 0
     )
     # Claude Code writes one line per content block of the same API response; dedup by response id. In the
     # logs this was checked with no id stood for two requests, so a second request under one id is not told apart.
-    call_id = message.get("id") or obj.get("requestId") or obj.get("uuid")
+    call_id = name_of(message.get("id") or obj.get("requestId") or obj.get("uuid"))
     if not call_id:
         return None
     return make_event(
@@ -127,8 +132,9 @@ _SESSION, _RAW, _ANSWERED, _TIME, _INPUT, _OUTPUT, _DURATION = (EVENT_COLUMNS.sp
     "session", "raw_model", "fingerprint", "time", "input", "output", "duration_ms"))
 
 
-def extra_runs(obj, event):
-    """Events for the runs a response made besides its own, such as asking the advisor model."""
+def extra_runs(conn, obj, event):
+    """Events for the runs a response made besides its own, such as asking the advisor model. Each stands alone: a bad
+    one leaves out itself."""
     message = obj.get("message") or {}
     parts = (message.get("usage") or {}).get("iterations")
     for index, part in enumerate(parts if isinstance(parts, list) else []):
@@ -137,9 +143,10 @@ def extra_runs(obj, event):
         inner = dict(message, model=part.get("model") or message.get("model"), id="%s:%d" % (event[0][7:], index), usage=part)
         # Another model was asked by the server itself, and nobody knows how hard it thought.
         own = {} if inner["model"] == message.get("model") else {"requestedModel": None, "effort": None}
-        run = parse_claude_usage(dict(obj, message=inner, **own), event[2], event[_TIME])
-        if run:
-            yield run
+        with one_record(conn, "claude"):
+            run = parse_claude_usage(dict(obj, message=inner, **own), event[2], event[_TIME])
+            if run:
+                yield timed(run)
 
 
 def title_of(conn, session):
@@ -162,6 +169,7 @@ def with_request(event, known):
 # `forkedFrom` and without the "api-request" line. How well a line shows whose call it is; 0 is a row from before this.
 COPY, UNMARKED, ASKED = 1, 2, 3
 FORK = "claude_fork:"  # and the session: which one it goes on from
+UNNAMED = "claude_unnamed"  # the forks among what a run has read, until it comes to their names at its end
 
 
 def claim(event, proof):
@@ -220,25 +228,38 @@ def store(conn, found, forks):
 
 
 def _discover_claude_files(projects_root):
+    """[(path, its real path)] of every *.jsonl, in the order and with the names of `sorted(root.rglob("*.jsonl"))`: a
+    link to a file is one, a link to a folder is not looked into. A folder is listed once and only a link is resolved,
+    as there may be thousands of files and this runs often."""
     if not projects_root.exists():
         return [], 0
     excluded_dirs = 0
-    try:
-        for entry in projects_root.iterdir():
-            if entry.is_dir() and is_dsbot_temp_dir(entry.name):
-                excluded_dirs += 1
-    except OSError:
-        pass
-    files = []
-    for p in sorted(projects_root.rglob("*.jsonl")):
+    found = []
+    top = str(projects_root)
+    stack = [("" if top == "." else top, os.path.realpath(top), "")]
+    while stack:
+        folder, real, below = stack.pop()
         try:
-            rel = str(p.relative_to(projects_root))
-        except ValueError:
-            rel = str(p)
-        if is_dsbot_temp_dir(rel):
+            with os.scandir(folder or ".") as entries:
+                entries = list(entries)
+        except OSError:
             continue
-        files.append(p)
-    return files, excluded_dirs
+        for entry in entries:
+            name = entry.name
+            try:
+                link = entry.is_symlink()
+                if not below and is_dsbot_temp_dir(name) and entry.is_dir():
+                    excluded_dirs += 1
+                inside = not link and entry.is_dir(follow_symlinks=False)
+            except OSError:
+                link = inside = False
+            path, rel = os.path.join(folder, name), os.path.join(below, name)
+            if os.path.normcase(name).endswith(".jsonl") and not is_dsbot_temp_dir(rel):
+                found.append((path, os.path.realpath(path) if link else os.path.join(real, name)))
+            if inside:
+                stack.append((path, os.path.join(real, name), rel))
+    found.sort(key=lambda one: os.path.normcase(one[0]).split(os.sep))
+    return found, excluded_dirs
 
 
 def ingest(conn, projects_root=None):
@@ -253,14 +274,10 @@ def ingest(conn, projects_root=None):
     for root in roots:
         root_files, root_excl = _discover_claude_files(root)
         excluded_dirs += root_excl
-        for p in root_files:
-            try:
-                key = str(p.resolve())
-            except OSError:
-                key = str(p)
-            if key not in seen_real:
-                seen_real.add(key)
-                files.append(p)
+        for name, real in root_files:
+            if real not in seen_real:
+                seen_real.add(real)
+                files.append(name)
     meta_set(conn, "claude_excluded_dsbot", excluded_dirs)
 
     # A version from before `proof` keeps its place under v3 and lets the copy it reads last win. If it ran since, all is
@@ -272,20 +289,26 @@ def ingest(conn, projects_root=None):
         meta_set(conn, "claude_v3_seen", older)
     forks = {row[0][len(FORK):]: row[1] for row in conn.execute("SELECT k, v FROM meta WHERE k GLOB ?", (FORK + "*",))}
 
+    states = dict(conn.execute("SELECT k, v FROM meta WHERE k GLOB 'claude_file_v4:*'"))  # all at once
     total_events = 0
     seen_sessions = set()
-    parents = {}
-    done = 0
-    for path in files:
-        key = "claude_file_v4:" + str(path)  # the marks of v3 stay, for a version that is taken back
-        state = meta_json(conn, key) or {"offset": 0}
+    kept = meta_json(conn, UNNAMED)  # of a run that was ended on the way
+    parents = dict(kept or {})
+    pace = Pace()
+    for name in files:
+        key = "claude_file_v4:" + name  # the marks of v3 stay, for a version that is taken back
+        try:
+            state = json.loads(states[key]) or {"offset": 0}
+        except (KeyError, TypeError, ValueError):
+            state = {"offset": 0}
+        path = Path(name)
         try:
             # A rewritten (shrunk) file is simply read again: call ids are stable, so nothing is counted twice.
             lines = LineScan(path, state)
+            if not lines.changed:
+                continue
             fallback_ms = int(path.stat().st_mtime * 1000)
         except OSError:
-            continue
-        if not lines.changed:
             continue
         if lines.reset:
             state = {"offset": 0}
@@ -299,9 +322,8 @@ def ingest(conn, projects_root=None):
             has_req_hint = b'"api-request"' in raw
             if not has_title_hint and not has_req_hint and b'"usage"' not in raw:
                 continue
-            try:
-                obj = json.loads(raw)
-            except ValueError:
+            obj = json_object(raw)
+            if obj is None:
                 continue
             typ = obj.get("type")
             if typ == "api-request":
@@ -310,15 +332,20 @@ def ingest(conn, projects_root=None):
                 if rid and start_ms:
                     req_starts[str(rid)] = start_ms
                 continue
-            session = obj.get("sessionId") or path.stem
+            session = origin = None
+            with one_record(conn, "claude"):
+                fork = obj.get("forkedFrom")
+                origin = name_of(fork.get("sessionId")) if isinstance(fork, dict) else ""
+                session = name_of(obj.get("sessionId")) or path.stem
+            if session is None:
+                continue
             slot = info.setdefault(session, {"title": "", "cwd": "", "parent": ""})
             if typ in ("custom-title", "ai-title"):
-                title = obj.get("customTitle") or obj.get("aiTitle") or obj.get("title")
+                title = text_of(obj.get("customTitle") or obj.get("aiTitle") or obj.get("title"))
                 if title and title != T3_COMPACTION:
                     slot["title"] = title
                 continue
-            slot["cwd"] = obj.get("cwd") or slot["cwd"]
-            origin = obj["forkedFrom"].get("sessionId") if isinstance(obj.get("forkedFrom"), dict) else None
+            slot["cwd"] = text_of(obj.get("cwd")) or slot["cwd"]
             slot["parent"] = origin or slot["parent"]
             if origin and forks.get(session) != origin:
                 forks[session] = origin
@@ -334,22 +361,25 @@ def ingest(conn, projects_root=None):
                     if first_ms and first_ms > start_ms:
                         waits[str(req_ref)] = first_ms - start_ms
                 wait_ms = waits.get(str(req_ref))
-            event = parse_claude_usage(obj, origin or session, fallback_ms, duration_ms=dur_ms, ttft_ms=wait_ms)
-            if event:
-                proof = COPY if origin else ASKED if req_ref and str(req_ref) in req_starts else UNMARKED
-                for one in (event, *extra_runs(obj, event)):
-                    events[one[0]] = merged((one, proof), events[one[0]], forks) if one[0] in events else (one, proof)
+            with one_record(conn, "claude"):
+                event = parse_claude_usage(obj, origin or session, fallback_ms, duration_ms=dur_ms, ttft_ms=wait_ms)
+                if event:
+                    proof = COPY if origin else ASKED if req_ref and str(req_ref) in req_starts else UNMARKED
+                    for one in itertools.chain((timed(event),), extra_runs(conn, obj, event)):
+                        events[one[0]] = merged((one, proof), events[one[0]], forks) if one[0] in events else (one, proof)
 
         store(conn, events, forks)
         upsert_sessions(conn, [("claude", sid, v["title"], v["cwd"]) for sid, v in info.items()])
         tail_starts, tail_waits = (dict(list(d.items())[-64:]) for d in (req_starts, waits))
         meta_set_json(conn, key, dict(lines.mark, req_starts=tail_starts, waits=tail_waits))
-        done += 1
-        if done % 100 == 0:
-            conn.commit()
         total_events += len(events)
         seen_sessions.update(info.keys())
         parents.update((sid, v["parent"]) for sid, v in info.items() if v["parent"])
+        if pace.due(events):
+            if parents != (kept or {}):
+                kept = dict(parents)
+                meta_set_json(conn, UNNAMED, kept)
+            conn.commit()
 
     # A fork is called what the session it comes from is called. That one may be a fork itself, and read after it.
     while True:
@@ -358,6 +388,8 @@ def ingest(conn, projects_root=None):
         if not named:
             break
         upsert_sessions(conn, named)
+    if kept is not None:
+        conn.execute("DELETE FROM meta WHERE k=?", (UNNAMED,))
 
     return {
         "files": len(files),

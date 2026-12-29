@@ -6,7 +6,7 @@ import { isUsed, order, sumOf } from "../figures.js";
 import { fmtInt, fmtPct } from "../format.js";
 import { t } from "../i18n.js";
 import { limitsShort } from "../limits.js";
-import { colour, empty, isSilent, machineName, machinesOf, num, plain, row } from "../parts.js";
+import { colour, empty, isSilent, machineName, machinesOf, num, plain, row, waitsNote } from "../parts.js";
 import { shown } from "../prefs.js";
 
 const MOST = 4; // companies
@@ -32,7 +32,7 @@ function companiesCard(ctx, by) {
   const all = companies(ctx.d).map((c) => ({ ...c, title: c.name, dot: colour(c.id), sum: sumOf(c.models) })).sort(best);
   const [first, rest] = split(all, MOST);
   const others = rest.length ? line({ val: "others", title: t("companies.more", { n: rest.length }), dot: colour("other"), sum: sumOf(rest.flatMap((c) => c.models)), open: open.has("others") }) : "";
-  return plain({ id: "companies", title: t("names.company"), rows: [...first.map(company), others, ...(open.has("others") ? rest.map(company) : [])] });
+  return plain({ id: "companies", title: t("names.company"), rows: [...first.map(company), others, ...(open.has("others") ? rest.map(company) : [])], note: (html) => waitsNote(html, by) });
 }
 
 /** Where the full pages are, each with what can be said of it in a word. parts: what is on this page already. */
@@ -59,5 +59,5 @@ export function renderOverview(ctx) {
   const [figures, parts] = [shown("figures"), shown("parts")];
   const more = moreCard(ctx, parts);
   if (!isUsed(ctx.d.totals)) return empty(ctx) + tables(ctx, "overview", figures, parts.filter((x) => x === "limits" || x === "machines")) + more;
-  return board(ctx, "overview", figures, parts, parts.includes("models") ? "" : companiesCard(ctx, figureOf("overview", figures))) + more;
+  return board(ctx, figures, parts, parts.includes("models") ? "" : companiesCard(ctx, figureOf("overview", figures))) + more;
 }

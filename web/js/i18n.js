@@ -32,18 +32,20 @@ const browsers = asked.map(langOf).find(Boolean) ?? "en";
 let first = read(LS_FIRST) ?? browsers; // where nobody has picked one
 let picking = "";
 let turn = 0;
+let latest; // the one asked for last
 let lang, words, locale;
 
-/** Of several asked for at once, the last one is shown. */
-async function show(id) {
-  const mine = ++turn;
+/** Of several asked for at once, the last one is shown. Whoever waits for an earlier one waits until that one is there. */
+const show = (id) => (latest = fetched(id, ++turn));
+
+async function fetched(id, mine) {
   let file;
   try {
     file = await import(`./lang/${id}.js`);
   } catch (error) {
     if (mine === turn) throw error;
   }
-  if (mine !== turn) return;
+  if (mine !== turn) return latest;
   [words, lang] = [file.default, id];
   locale = asked.find((tag) => tag.includes("-") && langOf(tag) === id) ?? LANGS[id].locale;
 }

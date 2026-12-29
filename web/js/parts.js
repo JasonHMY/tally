@@ -1,6 +1,7 @@
 /* Tally: the pieces the views share. */
 
 import { UNNAMED } from "./api.js";
+import { inPanel } from "./app.js";
 import { esc, fmtCost, fmtInt, fmtPct, fmtSince, tokenParts } from "./format.js";
 import { getLang, listed, t } from "./i18n.js";
 import { isUsed } from "./figures.js";
@@ -45,6 +46,11 @@ export const lacksPrice = (m) => !m.priced || m.unpriced > 0;
 /** And somebody can set one. */
 export const wantsPrice = (m) => m.id !== UNNAMED && lacksPrice(m);
 
+export const link = (act, val, text) => `<button type="button" class="link" data-act="${act}" data-val="${esc(val)}">${esc(text)}</button>`;
+
+/** What the "+" behind an amount says. pick: whose models can be looked at, "" for all of them. */
+export const plusNote = (x, pick) => (x.cost && x.unpriced > 0 ? `<p class="note">${esc(t("unpriced.note"))}${pick === undefined ? "" : " " + link("unpriced", pick, t("unpriced.which"))}</p>` : "");
+
 export const usage = (n, more) => {
   const [text, unit] = tokenParts(n);
   return num(text, { name: t("fig.tokens"), unit, ...more });
@@ -53,8 +59,53 @@ export const usage = (n, more) => {
 export const share = (part, whole) => (whole ? fmtPct(part / whole) : "");
 
 /** One number of a row. name: its column, for those who only hear the row. */
+/** For those who only hear a number: that a speed has the waiting in it is seen by its grey. */
+export const heardWaits = (cls) => (/\bwaits\b/.test(cls) ? `<span class="sr">, ${esc(t("times.whole"))}</span>` : "");
+/** And under the rows that have such numbers in them. by: the figure they are in the order of. Only in that of the speed do these come after the others. */
+export const waitsNote = (html, by = "", cls = "") => (/class="num waits\b/.test(html) ? `<p class="note ${cls}">${esc(t(by === "speed" ? "speed.waits" : "speed.grey"))}</p>` : "");
+
 export const num = (text, { name = "", unit = "", under = "", cls = "" } = {}) =>
-  `<span class="num ${cls}${text ? "" : " none"}">${name && `<span class="sr">${esc(name)} </span>`}<b>${text ? esc(text) + (unit ? `<small>${esc(unit)}</small>` : "") : "–"}</b>${under ? `<em>${esc(under)}</em>` : ""}</span>`;
+  `<span class="num ${cls}${text ? "" : " none"}">${name && `<span class="sr">${esc(name)} </span>`}<b>${text ? esc(text) + (unit ? `<small>${esc(unit)}</small>` : "") : "–"}</b>${text ? heardWaits(cls) : ""}${under ? `<em>${esc(under)}</em>` : ""}</span>`;
+
+/** One of a few, beside each other, and what is picked slides from one to the next. options: [value, word]. across: how many stand in a line. */
+export function segments({ key = "segments", act, label, options, on, across = options.length, cls = "" }) {
+  const at = Math.max(0, options.findIndex(([val]) => val === on));
+  return `<div class="switch ${cls}" data-key="${key}" role="radiogroup" aria-label="${esc(label)}" style="--n:${across};--rows:${Math.ceil(options.length / across)};--x:${at % across};--y:${Math.floor(at / across)}"><i class="thumb"></i>${options.map(([val, word], i) =>
+    `<button type="button" role="radio" aria-checked="${i === at}" tabindex="${i === at ? 0 : -1}" data-act="${act}" data-val="${esc(val)}">${esc(word)}</button>`).join("")}</div>`;
+}
+
+/** What is measured, as a bar: how much of the longest one, or of all there is. Nothing where nobody knows. */
+const meter = (part, c = "var(--color-text-2)") => `<i class="meter${part === null ? " none" : ""}" aria-hidden="true" style="--c:${c};--left:${part === null ? 0 : Number((part * 100).toFixed(2))}%"><i></i></i>`;
+
+/** A row that is compared with the others: its name, one number with the unit in a column of its own, and a bar. part: how long, from 0 to 1. sub: what else is to be said, under them. */
+export function rank({ key, act, val, title, mark = "", sub = "", warn, colour: c, value: { text, unit = "", cls = "" }, name = "", part = null, pressed }) {
+  const tag = act ? "button" : "div";
+  return `<li data-key="${esc(key ?? val)}"><${tag} class="row rank"${act ? ` type="button" data-act="${act}" data-val="${esc(val)}"${pressed === undefined ? "" : ` aria-pressed="${pressed}"`}` : ""}>
+    <span class="name"><span><b>${esc(title)}${mark ? ` <small class="tag">${esc(mark)}</small>` : ""}</b></span></span>${num(text, { name, unit, cls })}${meter(part, c)}${sub ? `<em class="sub${warn ? " warn" : ""}">${sub}</em>` : ""}
+  </${tag}></li>`;
+}
+
+/** What the next rows have in common, with their sum where it says more than they do. */
+export function group({ key, act, val, title, dot, value, name = "" }) {
+  const tag = act ? "button" : "div";
+  return `<li class="group" data-key="${esc(key)}"><${tag} class="row"${act ? ` type="button" data-act="${act}" data-val="${esc(val)}"` : ""}><span class="name">${dot ? `<i class="dot" style="--c:${dot}"></i>` : ""}<span><b>${esc(title)}</b></span></span>${value ? num(value.text, { name, ...value }) : ""}</${tag}></li>`;
+}
+
+/** Rows whose names, numbers and units stand under each other. head: what is over them. inline: the bars beside the names also on a phone. */
+export const ranks = ({ id, title, rows, head = "", after = "", inline = false }) => `<section class="card ranks${inline ? " inline" : ""}" data-key="${id}" aria-label="${esc(title)}">${head}<ul class="rows">${rows.join("")}</ul>${after}</section>`;
+
+/** What is known of one thing: names and values. Nothing where there is nothing to say. */
+export const known = (...pairs) => pairs.filter(([, value]) => value).map(([word, value]) => `<div><dt>${esc(t(word))}</dt><dd>${esc(value)}</dd></div>`).join("");
+
+/** Rows that lead to other pages. */
+export const doors = (id, title, rows) => plain({ id, title, rows: rows.map(([act, val, word]) => row({ act, val, key: act, title: t(word), cells: [], cls: "leads" })) });
+
+/** What is read first, and beside it, where there is room for two columns, what belongs to it. */
+export const columns = (ctx, main, side) => `<div class="columns${isWide(ctx) ? " both" : ""}" data-key="columns"><div data-key="main">${main}</div><div data-key="side">${side}</div></div>`;
+export const isWide = (ctx) => ctx.width >= 840;
+const SIDE = 380; // px, as in app.css
+/** How wide a chart is in one of them. */
+export const roomIn = (ctx, part) => (!isWide(ctx) ? ctx.width : part === "side" ? SIDE : ctx.width - SIDE - 16) - (inPanel ? 24 : ctx.width < 688 ? 32 : 40);
 
 /** A row of a table. cells: what num() gives, in the columns of the table's head. open: whether what is in it is shown. */
 export function row({ key, act, val, title, mark = "", sub = "", warn, dot, cells, pressed, open, cls = "" }) {
@@ -80,7 +131,7 @@ export function card({ id, title, heads = [], cls = "", rows, body, after = "", 
 }
 
 /** Only rows, without a head: what they are is clear to the eye. */
-export const plain = ({ id, title, rows }) => `<section class="card plain" data-key="${id}" aria-label="${esc(title)}"><ul class="rows">${rows.join("")}</ul></section>`;
+export const plain = ({ id, title, rows, note = () => "" }) => `<section class="card plain" data-key="${id}" aria-label="${esc(title)}"><ul class="rows">${rows.join("")}</ul>${note(rows.join(""))}</section>`;
 
 /** The first n rows, and a button for the next lot. */
 export function paged(ctx, id, rows, first, step = first) {

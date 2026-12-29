@@ -46,6 +46,8 @@ class TwoMachines(Case):
             return central.execute(sql).fetchone()[0]
 
     def check(self, run, source, old_id):
+        # `hub.init_storage` turns this process into the hub: its prices, its time zone. Back to this machine's after.
+        self.addCleanup(config.set_data_dir, config.DATA)
         old = self.released(run, source, old_id)
         for order in (("b", "a"), ("a", "b")):
             with self.subTest(order=order), mock.patch.object(config, "SENDERS", ("a", "b")), \
@@ -76,6 +78,16 @@ class TwoMachines(Case):
             {"sessionId": "abcd-1234", "startTime": "2026-12-01T10:00:00.000Z"}, gem("m1", 100), gem("m2", 35)])
         self.check(lambda conn: gemini_cli.ingest(conn, gemini_root=root, qwen_root=self.tmp / "none"), "gemini_cli",
                    lambda n, row: "gemini_cli:session-old-abcd:m%d" % (n + 1))
+
+
+class NothingLeft(unittest.TestCase):
+    def test_the_hub_of_two_machines_leaves_the_prices_to_the_next_test(self):
+        # A hub holds its own prices for as long as its process runs: a price saved by a later test was not read.
+        result = unittest.TestResult()
+        TwoMachines("test_cline_keeps_the_released_ids").run(result)
+        self.assertEqual((result.errors, result.failures), ([], []))
+        self.assertIsNone(config._HUB_PRICES)
+        self.assertFalse(config.CONFIG.get("collected"))
 
 
 def gem(mid, inp, **extra):

@@ -32,8 +32,8 @@ def _dict(value):
     return value if isinstance(value, dict) else {}
 
 
-def _row(ev_id, sid, spec, usage, provider_meta, ms, **extra):
-    """One call. `spec` is Mux's "provider:model"."""
+def _row(ev_id, sid, spec, usage, provider_meta, ms, kind="turn", **extra):
+    """One record of usage. `spec` is Mux's "provider:model"."""
     if not isinstance(usage, dict) or not spec or not ms:
         return None
     anthropic, openai = _dict(provider_meta.get("anthropic")), _dict(provider_meta.get("openai"))
@@ -53,8 +53,17 @@ def _row(ev_id, sid, spec, usage, provider_meta, ms, **extra):
     provider, found, model = str(spec).partition(":")
     if not found:
         provider, model = "mux", provider
-    return make_event(ev_id, "mux", sid, "Mux", provider, model, "turn", ms, fresh, read, write, output,
+    return make_event(ev_id, "mux", sid, "Mux", provider, model, kind, ms, fresh, read, write, output,
                       cache_write_1h=count(anthropic.get("cacheCreation1hInputTokens")), **extra)
+
+
+def _several_calls(meta):
+    """Whether an answer's `usage`, the sum of all its steps, is known to hold more than one call: it says more went in
+    than `contextUsage`, which is the last step's. After a compaction `contextUsage` is how small the chat became instead
+    (compactionHandler.ts, commit 07f3daa), which says nothing of the calls.
+    """
+    last = count(_dict(meta.get("contextUsage")).get("inputTokens"))
+    return not meta.get("compacted") and 0 < last < count(_dict(meta.get("usage")).get("inputTokens"))
 
 
 def _message(entry, sid):
@@ -64,6 +73,7 @@ def _message(entry, sid):
         return
     ms = count(meta.get("timestamp")) or iso_ms(entry.get("createdAt"))
     yield _row("mux:%s" % mid, sid, meta.get("model"), meta.get("usage"), _dict(meta.get("providerMetadata")), ms,
+               "session" if _several_calls(meta) else "turn",
                duration_ms=meta.get("duration"), ttft_ms=meta.get("ttftMs"))
     for index, tool in enumerate(meta.get("toolModelUsages") or []):
         tool = _dict(tool)
@@ -94,7 +104,7 @@ def _workspaces(root):
 
 
 def _ingest_log(conn, path, sid, parse, project):
-    key = "mux_file_v1:" + str(path)
+    key = "mux_file_v2:" + str(path)  # v2: every log is read once more, for the kind
     state, lines = open_log(path, meta_json(conn, key), {})
     if not lines.changed or is_dsbot_temp_dir(project):
         return 0

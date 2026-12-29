@@ -17,18 +17,19 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import config as _cfg
 from . import demo
-from .analytics import arg, build_calls, build_glance, build_names, build_overview, build_session
+from .analytics import arg, build_calls, build_glance, build_names, build_overview, build_progress, build_session
 from .config import (
     LOCAL_HOSTS,
     VERSION,
     WEB,
     config_payload,
+    refresh_payload,
     save_model_price,
-    save_timezone,
+    save_config,
     set_data_dir,
 )
-from .db import init_db, open_db
-from .ingest import ensure_fresh, known_tools, plans, set_allow_ingest
+from .db import init_db, meta_get, meta_set, open_db
+from .ingest import ensure_fresh, known_tools, plans, reading as reading_now, set_allow_ingest
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -90,6 +91,7 @@ class TallyHTTPServer(ThreadingHTTPServer):
         self.db_path = db_path
         self.allow_ingest = allow_ingest
         self.reading = None  # the thread that reads the logs after a start
+        self.tied = False  # started by the Mac app, which shows how far the reading is
         super().__init__(server_address, handler_cls)
 
 
@@ -196,7 +198,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ValueError("JSON object required")
             if parsed.path == "/api/config":
-                payload = save_timezone(body.get("timezone"))
+                payload = save_config(body)
             else:
                 payload = save_model_price(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -237,6 +239,14 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/tools":
                 with closing(open_db(db_path=db_path)) as conn:
                     payload = known_tools(conn)
+            elif parsed.path == "/api/progress" and getattr(self.server, "tied", False) and getattr(self.server, "local_only", False):
+                reading = getattr(self.server, "reading", None)
+                busy = bool(reading and reading.is_alive())  # asked first: what is counted afterwards is all of it then
+                with closing(open_db(db_path=db_path)) as conn:
+                    first = is_first(conn)  # after that the pages have the numbers, and nothing has to be added up here
+                    payload = {"reading": busy, "first": first, **(build_progress(conn) if first else {"calls": 0, "tools": []})}
+                    if first and busy and not payload["calls"]:  # then the app says what is being done
+                        payload["tool"] = reading_now()
             elif parsed.path in ("/api/overview", "/api/glance", "/api/calls", "/api/names", "/api/session"):
                 reading = getattr(self.server, "reading", None)
                 if allow_ingest and not (reading and reading.is_alive()):  # what is kept is shown meanwhile
@@ -249,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     if parsed.path in ("/api/overview", "/api/glance"):
                         payload = build_overview(conn, query) if parsed.path == "/api/overview" else build_glance(conn)
+                        if parsed.path == "/api/overview":
+                            payload["refresh"] = refresh_payload()  # a page that stays open hears of another choice
                         if getattr(self.server, "demo", False):
                             payload["limits"] = demo.limits()
                         elif allow_ingest:
@@ -286,6 +298,11 @@ def make_server(host="127.0.0.1", port=8787, db_path=None, allow_ingest=True):
     )
 
 
+def is_first(conn):
+    """Whether the logs have never been read to their end, also when somebody ended the app on the way."""
+    return meta_get(conn, "first_read") == "begun"
+
+
 def stop_with_parent():
     """End when standard input closes: however the program that started this one ends, this one does not stay behind."""
     def wait():
@@ -318,7 +335,17 @@ def main(argv=None):
         ensure_fresh(force=True, db_path=db_target)
         print("Tally ingest finished in %.1fs" % (time.time() - started), flush=True)
 
-    behind = False  # whether the logs are still to be read once the page is there
+    def read_first():
+        try:
+            read_logs()
+            with closing(open_db(db_path=db_target)) as conn:
+                meta_set(conn, "first_read", "done")
+                conn.commit()
+        except BaseException:  # there is nothing to show without it: the app hears that this has ended, and says so
+            traceback.print_exc()
+            os._exit(1)
+
+    behind = first = False  # whether the logs are still to be read once the page is there, and never were before
     try:
         if args.demo:
             signal.signal(signal.SIGTERM, lambda *_: (demo_ctx and demo_ctx.cleanup(), os._exit(0)))
@@ -340,7 +367,12 @@ def main(argv=None):
                 # A page with what was read before is worth more than none. Only the first time there is nothing to show.
                 with closing(open_db(db_path=db_target)) as conn:
                     behind = conn.execute("SELECT 1 FROM events LIMIT 1").fetchone() is not None
-                if not behind:
+                    if args.tied:  # the app shows how far it is, and an end on the way is no end: the next start goes on from there
+                        if not behind:
+                            meta_set(conn, "first_read", "begun")
+                            conn.commit()
+                        first = is_first(conn)
+                if not behind and not first:
                     read_logs()
 
         set_allow_ingest(allow_ingest)
@@ -350,11 +382,11 @@ def main(argv=None):
             db_path=db_target,
             allow_ingest=allow_ingest,
         )
-        server.demo = args.demo
-        print("Tally %s listening on http://%s:%d" % (VERSION, args.host, args.port), flush=True)
-        if behind:
-            server.reading = threading.Thread(target=read_logs, daemon=True)
+        server.demo, server.tied = args.demo, args.tied
+        if behind or first:
+            server.reading = threading.Thread(target=read_first if first else read_logs, daemon=True)
             server.reading.start()
+        print("Tally %s listening on http://%s:%d" % (VERSION, args.host, args.port), flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

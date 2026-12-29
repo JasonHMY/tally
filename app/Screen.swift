@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Where a row leads to.
 enum Place: Hashable {
-    case page(Page), company(String, Scope), model(String, Scope), tool(String), project(String, String), session(String, String), call(Calls.Call, Scope), name(String, Scope), names(Scope), calls(Scope)
+    case page(Page), company(String, Scope), model(String, Scope), tool(String), project(String, String), session(String, String, [String: String] = [:]), call(Calls.Call, Scope), name(String, Scope), names(Scope), calls(Scope, String = ""), unpriced(Scope, String)
 
     /// A widget, or whoever else has the address of a page: tally://limits. The first one has no way before it.
     static func way(to url: URL) -> [Place]? { url.scheme == "tally" ? Page(rawValue: url.host() ?? "").map { way(to: $0) } : nil }
@@ -16,18 +16,20 @@ enum Place: Hashable {
         }
     }
 
-    @ViewBuilder var view: some View {
+    var view: some View { content.environment(\.place, self) }
+    @ViewBuilder private var content: some View {
         switch self {
         case .page(let page): page.view
         case .company(let id, let scope): CompanyPage(id: id, scope: scope)
         case .model(let id, let scope): ModelPage(id: id, scope: scope)
         case .tool(let id): ToolPage(id: id)
         case .project(let id, let name): ProjectPage(id: id, name: name)
-        case .session(let source, let id): SessionPage(source: source, id: id)
+        case .session(let source, let id, let search): SessionPage(source: source, id: id, search: search)
         case .call(let call, let scope): CallPage(call: call, scope: scope)
         case .name(let id, let scope): NamePage(id: id, scope: scope)
         case .names(let scope): NamesPage(scope: scope)
-        case .calls(let scope): CallsPage(scope: scope)
+        case .calls(let scope, let search): CallsPage(scope: scope, search: search)
+        case .unpriced(let scope, let company): UnpricedPage(scope: scope, company: company)
         }
     }
 }
@@ -109,6 +111,7 @@ struct MachineChip: View {
 
 /// The stretch of time that every page is about.
 struct TimeMenu: View {
+    var isLate = false // the page under it, in this window
     @Environment(Desk.self) private var desk
     @Environment(\.dynamicTypeSize) private var type
     @State private var picksDays = false
@@ -124,11 +127,23 @@ struct TimeMenu: View {
             #if os(macOS)
             Text(name).font(.round(.body, .medium))
             #else
-            HStack(spacing: 4) { Text(name).lineLimit(1).font(.round(.body, .medium)); Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.secondary) }
+            HStack(spacing: 4) { Text(name).lineLimit(1).font(.round(.body, .medium)); Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.secondary).modifier(Waiting(isLate: isLate)) }
             #endif
         }
         .tint(.primary).fixedSize().accessibilityLabel(say("range")).accessibilityValue(name)
+        #if os(macOS)
+        .menuIndicator(isLate ? .hidden : .automatic).padding(.trailing, isLate ? 14 : 0).overlay(alignment: .trailing) { Color.clear.frame(width: 10, height: 10).modifier(Waiting(isLate: isLate)).offset(x: -6) } // where the arrow was
+        #endif
         .popover(isPresented: $picksDays) { DaysView().dynamicTypeSize(type) }
+        .onOpenURL { _ in picksDays = false } // a widget leads to a page, which it would cover
+    }
+}
+
+/// The arrow of the menu turns into this while the answer takes its time.
+private struct Waiting: ViewModifier {
+    var isLate: Bool
+    func body(content: Content) -> some View {
+        content.opacity(isLate ? 0 : 1).overlay { if isLate { ProgressView().controlSize(.mini).scaleEffect(0.8).transition(.opacity) } }.animation(Motion.fade, value: isLate)
     }
 }
 
@@ -208,45 +223,75 @@ extension Color {
     static let picked = Color(light: 0xFFFFFF, dark: 0x636366)
 }
 
+private struct ShownQuery: EnvironmentKey { static let defaultValue: Query? = nil }
 private struct ToSettings: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+private struct OwnPlace: EnvironmentKey { static let defaultValue: Place? = nil }
 
 extension EnvironmentValues {
+    /// The question whose answer a page shows, which can still be the one before.
+    var shownQuery: Query? { get { self[ShownQuery.self] } set { self[ShownQuery.self] = newValue } }
+    /// The page this is a part of. Nothing on the first one.
+    var place: Place? { get { self[OwnPlace.self] } set { self[OwnPlace.self] = newValue } }
     /// Opens the settings, for a page that cannot reach its server.
     var toSettings: (() -> Void)? { get { self[ToSettings.self] } set { self[ToSettings.self] = newValue } }
 }
 
-/// A page over one answer of the server. It is asked for again every minute, and when it is pulled down.
+/// A page over one answer of the server. It is asked for again as often as the settings say, and when it is pulled down.
 struct Screen<Answer: Decodable & Sendable, Rows: View>: View {
     var query: Query
     var title: String
     var isFirst = false
     var hasTime = true
+    var isLong = false // a list of so many rows is there at once: nobody can follow where each of them goes
+    var isNamed = false // by somebody, at any length: the system's large title has one line, and cuts off the rest
+    var search = "" // with another one the rows begin at the top: the best ones are there
     @ViewBuilder var rows: (Answer) -> Rows
     @Environment(Desk.self) private var desk
     @Environment(\.isOnShow) private var isOnShow
     @Environment(\.toSettings) private var toSettings
+    @Environment(\.place) private var place
+    @Environment(\.dynamicTypeSize) private var type
     @State private var last: (query: Query, answer: Answer)?
     @State private var isRoomy = true
+    @State private var settled: Query? // whose numbers have come to rest
+    @State private var late: Query? // what this page, in this window, has waited for long enough that it has to be said
 
-    private struct Turn: Hashable { var query: Query, turn: Int, isShown: Bool }
+    @State private var top = 0 // counts the other lists that came: a long one is read from its beginning
+
+    private struct Top: Hashable { var search: String, turn: Int }
+    private struct Seen: Equatable { var query: Query?, time: Double? }
+    private struct Turn: Hashable { var query: Query, turn: Int, isShown: Bool, pause: Int }
 
     var body: some View {
         let exact: Answer? = desk.kept(query), failure = desk.failure(query)
         let answer = exact ?? (failure == nil ? last?.answer : nil) // the numbers of another question would not say that this one failed
-        let isOld = exact == nil && last.map { $0.query.isMore(of: query) } == false // more rows of the same are no other numbers
+        let shown = exact != nil ? query : last?.query
+        let moves = settled != nil && settled != shown // new numbers of the same question are just there, but do not cut off what still moves
+        let isLate = exact == nil && late == query // under the name of another stretch of time these numbers would be taken for its own
         Form {
+            #if os(iOS)
+            if isInRows { Text(title).font(.title.bold()).lineLimit(5).accessibilityAddTraits(.isHeader).listRowInsets(.init(top: 8, leading: 8, bottom: 4, trailing: 8)).listRowBackground(Color.clear) } // the corners of the row would cut into it
+            #endif
             if let answer {
                 if let failure {
                     LabeledContent { Button(say("retry")) { desk.retry(query) } } label: { Text(failure).font(.subheadline) }
                 }
-                rows(answer)
+                Group { rows(answer) }.modifier(Card())
             }
         }
+        .id(Top(search: search, turn: top))
+        .animation(Motion.fade) { $0.opacity(isLate ? 0.5 : 1) } // not what is behind
         .modifier(Cards())
         .environment(\.isRoomy, isRoomy)
         .onGeometryChange(for: Bool.self) { $0.size.width >= 730 } action: { isRoomy = $0 }
-        .opacity(isOld ? 0.5 : 1)
-        .animation(Motion.fade.delay(isOld ? 0.2 : 0), value: isOld) // most answers are there before
+        .environment(\.shownQuery, shown)
+        .animation(moves && !isLong ? Motion.standard : nil, value: Seen(query: shown, time: shown.flatMap(desk.time)))
+        .onChange(of: shown) { if isLong, let old = $0, $1?.isMore(of: old) == false { top += 1 } }
+        .task(id: shown) { if (try? await Task.sleep(for: .milliseconds(600))) != nil { settled = shown } }
+        .task(id: query) {
+            late = nil
+            if last?.query.isMore(of: query) == false, exact == nil, (try? await Task.sleep(for: .milliseconds(400))) != nil { late = query }
+        }
         .overlay {
             if answer == nil {
                 if let failure {
@@ -258,36 +303,55 @@ struct Screen<Answer: Decodable & Sendable, Rows: View>: View {
             }
         }
         #if os(iOS)
-        .toolbar { bar }
+        .toolbar { bar(isLate && failure == nil) }
         #endif
         .refreshable { await desk.load(query, as: Answer.self) }
-        .task(id: Turn(query: query, turn: desk.turn, isShown: isOnShow)) {
+        .task(id: Turn(query: query, turn: desk.turn, isShown: isOnShow, pause: desk.pause)) {
             guard isOnShow else { return }
+            if let kept: Answer = desk.kept(query) { last = (query, kept) } // what is seen stays until there is something else
             while !Task.isCancelled {
                 await desk.need(query, as: Answer.self)
                 guard !Task.isCancelled else { return }
                 last = desk.kept(query).map { (query, $0) }
-                try? await Task.sleep(for: .seconds(desk.failure(query) == nil ? 60 : 15))
+                try? await Task.sleep(for: .seconds(desk.failure(query) == nil ? desk.pause : min(15, desk.pause)))
             }
         }
-        .navigationTitle(title).smallTitle()
+        .navigationTitle(barTitle).title(isLarge: !isFirst && !isInRows && desk.machine == nil) // with a machine picked, both names stand in the bar
         .preference(key: Title.self, value: title)
+        .preference(key: Late.self, value: isLate && failure == nil ? [place] : [])
+    }
+
+    /// Whether the title stands in the first row. Also where the letters are very large, and on an iPad, where the large title of the system would not be over the cards.
+    private var isInRows: Bool {
+        #if os(iOS)
+        !isFirst && (isNamed || type.isAccessibilitySize || UIDevice.current.userInterfaceIdiom == .pad)
+        #else
+        isNamed
+        #endif
+    }
+
+    private var barTitle: String {
+        #if os(iOS)
+        isInRows ? "" : title
+        #else
+        title
+        #endif
     }
 
     #if os(iOS)
     /// On a Mac it is in the shells, which have a bar of their own.
-    @ToolbarContentBuilder private var bar: some ToolbarContent {
+    @ToolbarContentBuilder private func bar(_ isLate: Bool) -> some ToolbarContent {
         if isFirst {
-            ToolbarItem(placement: .topBarLeading) { TimeMenu() }
+            ToolbarItem(placement: .topBarLeading) { TimeMenu(isLate: isLate) }
             if desk.machine != nil { ToolbarItem(placement: .topBarLeading) { MachineChip() } }
             ToolbarItem(placement: .topBarTrailing) { if let toSettings { MoreMenu(settings: toSettings) } }
         } else {
             if let machine = desk.machine {
                 ToolbarItem(placement: .principal) {
-                    VStack(spacing: 0) { Text(title).font(.headline); Text(machine).font(.caption).foregroundStyle(.secondary) }.lineLimit(1).accessibilityElement(children: .combine)
+                    VStack(spacing: 0) { if !isInRows { Text(title).font(.headline) }; Text(machine).font(.caption).foregroundStyle(.secondary) }.lineLimit(1).accessibilityElement(children: .combine)
                 }
             }
-            if hasTime { ToolbarItem(placement: .topBarTrailing) { TimeMenu() } }
+            if hasTime { ToolbarItem(placement: .topBarTrailing) { TimeMenu(isLate: isLate) } }
         }
     }
     #endif
@@ -299,6 +363,25 @@ struct Title: PreferenceKey {
     static func reduce(value: inout String, nextValue: () -> String) { let next = nextValue(); if !next.isEmpty { value = next } }
 }
 
+/// The pages that show older numbers while they wait, for a menu that is not in them. One that another page lies on is there too.
+struct Late: PreferenceKey {
+    static let defaultValue: Set<Place?> = []
+    static func reduce(value: inout Set<Place?>, nextValue: () -> Set<Place?>) { value.formUnion(nextValue()) }
+}
+
+/// Over glass a card is no more than a little light. On a Mac the system has it so.
+struct Card: ViewModifier {
+    @Environment(Desk.self) private var desk
+    @Environment(\.accessibilityReduceTransparency) private var isSolid
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if desk.look.ground == .glass, !isSolid { content.listRowBackground(Color(light: 0xFFFFFF, dark: 0xFFFFFF, 0.5, 0.09)) } else { content }
+        #else
+        content
+        #endif
+    }
+}
+
 /// The system's cards over our colours, no wider than a line can be read. On a Mac the system sees to that itself.
 struct Cards: ViewModifier {
     @Environment(\.isInPanel) private var isInPanel
@@ -307,6 +390,7 @@ struct Cards: ViewModifier {
     func body(content: Content) -> some View {
         content.formStyle(.grouped).scrollContentBackground(.hidden)
             #if os(iOS)
+            .foregroundStyle(.primary, Tint.quiet) // the system's own grey is too pale over our colours. On a Mac the lines between the rows would turn black as well
             .contentMargins(.horizontal, side, for: .scrollContent)
             .onGeometryChange(for: CGFloat?.self) { $0.size.width > 760 ? (($0.size.width - 720) / 2).rounded() : nil } action: { side = $0 }
             .listSectionSpacing(12)
@@ -315,18 +399,6 @@ struct Cards: ViewModifier {
             #else
             .contentMargins(.top, isInPanel ? -12 : 0, for: .scrollContent)
             #endif
-            .background { if !isInPanel { Aurora() } }
-    }
-}
-
-/// The colours behind every page: they stay put while it scrolls.
-struct Aurora: View {
-    var body: some View {
-        ZStack {
-            LinearGradient(colors: [Color(light: 0xD6BDFA, dark: 0x290F61), Color(light: 0xFAB8E0, dark: 0x470D33), Color(light: 0xFFC794, dark: 0x451705)], startPoint: .leading, endPoint: .trailing)
-            let foot = Color(light: 0xF5F3FA, dark: 0x05020C)
-            LinearGradient(stops: [.init(color: foot.opacity(0), location: 0), .init(color: foot, location: 0.7)], startPoint: .top, endPoint: .bottom)
-        }
-        .ignoresSafeArea()
+            .background { if !isInPanel { Backdrop() } }
     }
 }

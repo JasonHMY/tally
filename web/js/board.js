@@ -1,14 +1,13 @@
-/* Tally: figures over a chart, and tables of the models, machines and tools under them. The overview and the full pages are made of these. */
+/* Tally: what the pages are made of. On the overview figures over a chart, and tables. On the others one figure at a time, by which the models, machines and tools are compared. */
 
 import { inPanel } from "./app.js";
 import { fold } from "./buckets.js";
 import { esc, fmtBucket, fmtRound } from "./format.js";
 import { shows } from "./flow.js";
 import { limitsCard } from "./limits.js";
-import { FIGURES, figureName, figureText, fitting, isUsed, order, overTime, shortName, sumOf, waitsInSpeed } from "./figures.js";
+import { FIGURES, figureName, figureText, fitting, isUsed, order, overTime, partOf, shortName, sumOf, waitsInSpeed } from "./figures.js";
 import { t } from "./i18n.js";
-import { icon } from "./icons.js";
-import { card, colour, isSilent, machineName, money, num, row, syncText, wantsPrice } from "./parts.js";
+import { card, colour, group, heardWaits, isSilent, link, machineName, money, num, paged, plusNote, rank, ranks, roomIn, row, segments, syncText, waitsNote, wantsPrice } from "./parts.js";
 import { COLOURED, prefs } from "./prefs.js";
 
 /* Where a colour stands in a bar, from the bottom. */
@@ -34,15 +33,13 @@ function seriesOf(models) {
   }).filter((x) => x.ids.length);
 }
 
-/** The model or the company picked, when it is there at all in this stretch of time. */
-export function picked(ctx) {
-  const [kind, id] = [ctx.s.pick.slice(0, 1), ctx.s.pick.slice(2)];
-  if (kind === "m") {
-    const m = ctx.d.by_model.find((x) => x.id === id);
-    return m && { key: ctx.s.pick, name: m.label, models: [m], model: m };
-  }
-  const c = kind === "c" && companies(ctx.d).find((x) => x.id === id);
-  return c ? { key: ctx.s.pick, name: c.name, models: c.models } : null;
+/** The model ("m:") or the company ("c:") of a page, when it is there at all in this stretch of time. */
+export function picked(d, pick) {
+  const [kind, id] = [pick.slice(0, 1), pick.slice(2)];
+  const m = kind === "m" && d.by_model.find((x) => x.id === id);
+  if (m) return { name: m.label, models: [m], model: m };
+  const c = kind === "c" && companies(d).find((x) => x.id === id);
+  return c ? { name: c.name, models: c.models } : null;
 }
 
 function figure(id, x) {
@@ -51,10 +48,15 @@ function figure(id, x) {
   return n === null ? ["", ""] : FIGURES[id].show(n);
 }
 
-export const cells = (ids, x) => ids.map((id) => {
+/** One figure of one thing, and how it is to be seen. */
+export function valueOf(id, x) {
   const [text, unit] = figure(id, x);
   const lacks = id === "cost" && x.unpriced && !x.cost;
-  return num(text, { name: figureName(id), unit, cls: lacks ? (x.unpriced > (x.nameless || 0) ? "warn" : "quiet") : id === "speed" && waitsInSpeed(x) ? "waits" : "" });
+  return { text, unit, cls: lacks ? (x.unpriced > (x.nameless || 0) ? "warn" : "quiet") : id === "speed" && waitsInSpeed(x) ? "waits" : "" };
+}
+export const cells = (ids, x) => ids.map((id) => {
+  const { text, ...more } = valueOf(id, x);
+  return num(text, { name: figureName(id), ...more });
 });
 
 /** More than four in a row of a small phone run into each other. */
@@ -159,32 +161,104 @@ function chart(ctx, id, models, width, quiet) {
 /** What stands in the large figure. On its way to another one its unit can come and go: 100 K, 500. */
 export const inside = (id, [text, unit]) => esc(text || "–") + (unit ? `<small>${id === "speed" ? `<i>${esc(t("unit.tokens"))}</i>` : ""}${esc(unit)}</small>` : "");
 
-function head(ctx, view, ids, by, pick, withChart, withKey, follows) {
-  const quiet = view === "overview";
-  const models = pick ? pick.models : ctx.d.by_model;
-  const sum = pick ? sumOf(models) : ctx.d.totals;
+/** What moves from one drawing to the next: the figures as they are written, and the chart under them. */
+const moving = (plot, ids, sum) => shows({ plot, figures: ids.map((id) => ({
+  id, n: !isUsed(sum) || (id === "cost" && !sum.cost) ? null : FIGURES[id].of(sum),
+  html: (n) => inside(id, id === "cost" ? [money({ ...sum, cost: n }), ""] : FIGURES[id].show(n)),
+})) });
+const keyOf = (models) => `<p class="key">${seriesOf(models).map((x) => `<span><i class="dot" style="--c:${x.colour}"></i>${esc(x.name)}</span>`).join("")}</p>`;
+
+/** The figures of the overview, and the chart of the one that is picked. */
+function head(ctx, ids, by, withChart, withKey, follows) {
+  const sum = ctx.d.totals;
   const across = Math.min(ids.length, Math.max(least(ctx, ids.length), Math.floor(ctx.width / 150)));
   const at = ids.indexOf(by);
   const choice = (withChart || follows) && ids.length > 1;
-  const lack = pick && ids.some((id) => id === "speed" || id === "first") && !sum.times[3] && sum.tokens
-    ? `<p class="note">${esc(t(waitsInSpeed(sum) ? "times.whole" : "times.none"))}</p>` : "";
-  const key = withKey ? `<p class="key">${seriesOf(models).map((x) => `<span><i class="dot" style="--c:${x.colour}"></i>${esc(x.name)}</span>`).join("")}</p>` : "";
-  const { html, plot } = withChart ? chart(ctx, by, models, ctx.width - (ctx.width < 560 ? 24 : 32), quiet) : { html: "" };
-  shows({ plot, figures: ids.map((id) => ({
-    id, n: !isUsed(sum) || (id === "cost" && !sum.cost) ? null : FIGURES[id].of(sum),
-    html: (n) => inside(id, id === "cost" ? [money({ ...sum, cost: n }), ""] : FIGURES[id].show(n)),
-  })) });
+  const { html, plot } = withChart ? chart(ctx, by, ctx.d.by_model, ctx.width - (ctx.width < 560 ? 24 : 32), true) : { html: "" };
+  moving(plot, ids, sum);
   const all = ids.map((id) => figure(id, sum));
-  const two = quiet && ids.length < 3;
+  const two = ids.length < 3;
   return `<section class="card top-card" data-key="figures">
-    ${pick ? `<div class="only" data-key="only"><h2>${esc(pick.name)}</h2>${pick.model ? `<button type="button" class="link" data-act="model" data-val="${esc(pick.model.id)}">${esc(t("act.details"))}</button>` : ""}<button type="button" class="gear" data-act="pick" data-val="" aria-label="${esc(t("filter.clear", { name: pick.name }))}">${icon("close")}</button></div>` : ""}
     <div class="figures${two ? " two" : ""}" data-key="row"${choice ? ` role="radiogroup" aria-label="${esc(t("figures"))}"` : ""} style="--n:${across};--rows:${Math.ceil(ids.length / across)};--x:${at % across};--y:${Math.floor(at / across)}${two ? `;--fit:${fitting(all, ctx.width)}px` : ""}">${choice ? '<i class="mark"></i>' : ""}${ids.map((id, i) => {
       const parts = all[i];
-      const inner = `<span>${esc(shortName(id, view))}</span><b${!two && parts[0].length > 7 ? ' class="long"' : ""}>${inside(id, parts)}</b>`;
+      const inner = `<span>${esc(figureName(id))}</span><b${!two && parts[0].length > 7 ? ' class="long"' : ""}>${inside(id, parts)}</b>${heardWaits(valueOf(id, sum).cls)}`;
       return choice ? `<button type="button" role="radio" aria-checked="${id === by}" tabindex="${id === by ? 0 : -1}" data-act="by" data-val="${id}">${inner}</button>` : `<div>${inner}</div>`;
     }).join("")}</div>
-    ${withChart ? html + key : ""}${lack}
+    ${withChart ? html + (withKey ? keyOf(ctx.d.by_model) : "") : ""}${ids.includes("cost") ? plusNote(sum, "") : ""}${ids.includes("speed") && waitsInSpeed(sum) ? `<p class="note">${esc(t("times.whole"))}</p>` : ""}
   </section>`;
+}
+
+/* ------------------------------------------------------------- one figure at a time */
+
+/** Whose choice of figure and order a page follows. */
+export const choiceOf = (s) => (s.view === "cache" || (s.of === "cache" && ["model", "company"].includes(s.view)) ? "cache" : ["overview", "names"].includes(s.view) ? s.view : "models");
+
+/** Which figure. No more than four in a line of a phone, or their names have no room. */
+export const picks = (ctx, ids) => (ids.length < 2 ? "" : segments({
+  act: "by", label: t("figures"), on: figureOf(choiceOf(ctx.s), ids), across: ctx.width < 720 && ids.length > 4 ? 4 : ids.length, cls: "picks",
+  options: ids.map((id) => [id, shortName(id, choiceOf(ctx.s))]),
+}));
+
+/** Over the rows: which of them come first. A tap turns them round. */
+function orderHead(view, by) {
+  const up = prefs.flipped[view] === !FIGURES[by].least;
+  const word = FIGURES[by].pace ? (prefs.flipped[view] ? "sorted.slow" : "sorted.fast") : up ? "sorted.up" : "sorted.down";
+  return `<header class="head"><button type="button" class="order${prefs.flipped[view] ? " up" : ""}" data-act="flip">${esc(t(word))}</button></header>`;
+}
+
+/** The rows of a page by one figure: name, number, unit and bar, the best first. most: how many of them at first, and step: how many more each time. */
+export function compared(ctx, { id, title, by, rows, after = "", most = rows.length, step }) {
+  const view = choiceOf(ctx.s);
+  const best = order(by, prefs.flipped[view]);
+  const all = rows.map((x) => ({ ...x, sum: x.sum || x })).sort(best);
+  const part = partOf(by, all.map((x) => x.sum));
+  const body = paged(ctx, id, all.map(({ sum, ...x }) => rank({ value: valueOf(by, sum), name: figureName(by), part: part(sum), ...x })), most, step);
+  return ranks({ id, title, rows: body.rows, head: rows.length > 1 ? orderHead(view, by) : "", after: body.after + waitsNote(body.rows.join(""), by) + after });
+}
+
+/** The models by one figure, under their companies or all in one list, as the settings say. models: only these. */
+export function modelRanks(ctx, by, models = ctx.d.by_model) {
+  const { d, ui } = ctx;
+  const view = choiceOf(ctx.s);
+  const best = order(by, prefs.flipped[view]);
+  const part = partOf(by, models);
+  const line = (m) => rank({ act: "model", val: m.id, title: m.label, colour: colour(m.provider), value: valueOf(by, m), name: figureName(by), part: part(m) });
+  const list = (key, all) => {
+    const rows = all.map((m) => ({ m, sum: m })).sort(best).map((x) => x.m);
+    const small = rows.filter((m) => m.cost < SMALL * d.totals.cost && m.tokens < SMALL * d.totals.tokens && !wantsPrice(m));
+    const some = rows.length > 3 && small.length > 1;
+    const open = ui.open.has(key);
+    return (some && !open ? rows.filter((m) => !small.includes(m)) : rows).map(line).join("")
+      + (some ? `<li data-key="more:${esc(key)}"><button type="button" class="row fewer" data-act="fold" data-val="${esc(key)}" aria-expanded="${open}">${esc(open ? t("less") : t("models.more", { n: small.length }))}</button></li>` : "");
+  };
+  const grouped = prefs.grouped && models === d.by_model;
+  const rows = !grouped ? [list("all", models)] : companies(d).map((c) => ({ ...c, sum: sumOf(c.models) })).sort(best).map((c) => group({
+    key: "c:" + c.id, title: c.name, dot: colour(c.id), ...(c.models.length > 1 ? { act: "company", val: c.id, value: FIGURES[by].of(c.sum) === null ? null : valueOf(by, c.sum), name: figureName(by) } : {}),
+  }) + list(c.id, c.models));
+  const missing = by === "cost" ? models.filter(wantsPrice) : [];
+  const note = missing.length ? `<p class="note">${esc(t("price.missing"))} ${missing.map((m) => link("model", m.id, m.label)).join(" ")}</p>` : "";
+  return ranks({
+    id: "models", title: t("by.model"), rows, head: models.length > 1 ? orderHead(view, by) : "",
+    after: waitsNote(rows.join(""), by) + (by === "cost" && models === d.by_model ? plusNote(d.totals, "") : "") + note,
+  });
+}
+
+/** The same figure of all of them together, and how it went. */
+export function trend(ctx, by, part) {
+  const { by_model: models, totals } = ctx.d;
+  const { html, plot } = chart(ctx, by, models, roomIn(ctx, part), false);
+  moving(plot, [by], totals);
+  return `<section class="card trend" data-key="figures"><header class="head"><h2>${esc(t("part.chart"))}</h2><p class="figures"><span class="sr">${esc(figureName(by))}</span><b>${inside(by, figure(by, totals))}</b>${heardWaits(valueOf(by, totals).cls)}</p></header>${html}${prefs.grouped ? "" : keyOf(models)}</section>`;
+}
+
+/** What a page about one model or company is about: a large number, and how it came to be. pick: whose, for what lacks a price. note: what has to be said of the number. */
+export function hero(ctx, by, models, pick) {
+  const sum = sumOf(models);
+  const { html, plot } = chart(ctx, by, models, roomIn(ctx, "main"), false);
+  moving(plot, [by], sum);
+  const { cls } = valueOf(by, sum);
+  const lack = ["speed", "first"].includes(by) && !sum.times[3] ? t(waitsInSpeed(sum) ? "times.whole" : "times.none") : "";
+  return `<section class="card hero" data-key="figures"><p class="figures ${cls}"><span class="sr">${esc(figureName(by))}</span><b>${inside(by, figure(by, sum))}</b></p>${lack ? `<p class="note">${esc(lack)}</p>` : ""}${html}${by === "cost" ? plusNote(sum, models.length > 1 ? pick : undefined) : ""}</section>`;
 }
 
 /* ------------------------------------------------------------- tables */
@@ -200,11 +274,10 @@ function modelTable(ctx, ids, view) {
   const { d, ui } = ctx;
   const by = ids.includes(prefs.sort[view]) ? prefs.sort[view] : ids[0];
   const best = order(by, prefs.flipped[view]);
-  const pick = picked(ctx)?.key;
-  const line = (m, dot) => row({ act: "pick", val: "m:" + m.id, title: m.label, dot: dot && colour(m.provider), pressed: pick === "m:" + m.id, cells: cells(ids, m), cls: dot ? "" : "under-company" });
+  const line = (m, dot) => row({ act: "model", val: m.id, title: m.label, dot: dot && colour(m.provider), cells: cells(ids, m), cls: dot ? "" : "under-company" });
   const list = (key, models, dot) => {
     const rows = models.map((m) => ({ m, sum: m })).sort(best).map((x) => x.m);
-    const small = rows.filter((m) => m.cost < SMALL * d.totals.cost && m.tokens < SMALL * d.totals.tokens && pick !== "m:" + m.id && !wantsPrice(m));
+    const small = rows.filter((m) => m.cost < SMALL * d.totals.cost && m.tokens < SMALL * d.totals.tokens && !wantsPrice(m));
     const some = rows.length > 3 && small.length > 1;
     const open = ui.open.has(key);
     const more = some ? `<li data-key="more:${esc(key)}"><button type="button" class="row fewer ${dot ? "" : "under-company"}" data-act="fold" data-val="${esc(key)}" aria-expanded="${open}">${esc(open ? t("less") : t("models.more", { n: small.length }))}</button></li>` : "";
@@ -212,33 +285,28 @@ function modelTable(ctx, ids, view) {
   };
   const body = prefs.grouped
     ? companies(d).map((c) => ({ ...c, sum: sumOf(c.models) })).sort(best).map((c) => `<ul class="rows" data-key="c:${esc(c.id)}">${c.models.length === 1 ? line(c.models[0], true)
-      : row({ act: "pick", val: "c:" + c.id, title: c.name, dot: colour(c.id), pressed: pick === "c:" + c.id, cells: cells(ids, c.sum), cls: "company" }) + list(c.id, c.models, false)}</ul>`).join("")
+      : row({ act: "company", val: c.id, title: c.name, dot: colour(c.id), cells: cells(ids, c.sum), cls: "company" }) + list(c.id, c.models, false)}</ul>`).join("")
     : `<ul class="rows" data-key="all">${list("all", d.by_model, true)}</ul>`;
   const missing = ids.includes("cost") ? d.by_model.filter(wantsPrice) : [];
-  const note = missing.length ? `<p class="note">${esc(t("price.missing"))} ${missing.map((m) => `<button type="button" class="link" data-act="model" data-val="${esc(m.id)}">${esc(m.label)}</button>`).join(" ")}</p>` : "";
-  const waits = body.includes('"num waits"') ? `<p class="note">${esc(t("speed.waits"))}</p>` : "";
+  const note = missing.length ? `<p class="note">${esc(t("price.missing"))} ${missing.map((m) => link("model", m.id, m.label)).join(" ")}</p>` : "";
   return card({
-    id: "models", title: t("by.model"), ...layout(ctx, ids.length), body, after: waits + note,
-    heads: ids.map((id) => ({ word: shortName(id, view), act: "sort", val: id, sort: id === by && (prefs.flipped[view] === !FIGURES[id].least ? "up" : "down") })),
+    id: "models", title: t("by.model"), ...layout(ctx, ids.length), body, after: waitsNote(body, by) + note,
+    heads: ids.map((id) => ({ word: figureName(id), act: "sort", val: id, sort: id === by && (prefs.flipped[view] === !FIGURES[id].least ? "up" : "down") })),
   });
 }
 
 function machineTable(ctx, ids) {
   const machines = ctx.d.by_device.filter((x) => isUsed(x) || isSilent(x));
-  return !machines.length ? "" : card({
-    id: "machines", title: t("part.machines"), heads: ids.map(figureName), ...layout(ctx, ids.length),
-    rows: machines.map((x) => row({
-      ...(x.id && x.state !== "account" ? { act: "device", pressed: ctx.s.device === x.id } : {}), val: x.id, title: machineName(x),
-      sub: x.state === "account" ? esc(t("account.note")) : isSilent(x) ? esc(syncText(x)) : "", warn: isSilent(x), cells: cells(ids, x),
-    })),
-  });
+  const rows = machines.map((x) => row({
+    ...(x.id && x.state !== "account" ? { act: "device", pressed: ctx.s.device === x.id } : {}), val: x.id, title: machineName(x),
+    sub: x.state === "account" ? esc(t("account.note")) : isSilent(x) ? esc(syncText(x)) : "", warn: isSilent(x), cells: cells(ids, x),
+  }));
+  return !rows.length ? "" : card({ id: "machines", title: t("part.machines"), heads: ids.map(figureName), ...layout(ctx, ids.length), rows, after: waitsNote(rows.join("")) });
 }
 
 function toolTable(ctx, ids) {
-  return !ctx.d.by_agent.length ? "" : card({
-    id: "tools", title: t("part.tools"), heads: ids.map(figureName), ...layout(ctx, ids.length),
-    rows: ctx.d.by_agent.map((x) => row({ act: "agent", val: x.id, key: x.id + x.source, title: x.label, pressed: ctx.s.agent === x.id, cells: cells(ids, x) })),
-  });
+  const rows = ctx.d.by_agent.map((x) => row({ act: "agent", val: x.id, key: x.id + x.source, title: x.label, pressed: ctx.s.agent === x.id, cells: cells(ids, x) }));
+  return !rows.length ? "" : card({ id: "tools", title: t("part.tools"), heads: ids.map(figureName), ...layout(ctx, ids.length), rows, after: waitsNote(rows.join("")) });
 }
 
 const TABLES = { limits: limitsCard, models: modelTable, machines: machineTable, tools: toolTable };
@@ -246,10 +314,10 @@ const TABLES = { limits: limitsCard, models: modelTable, machines: machineTable,
 /** The figure that is picked, for the chart and what stands under it. */
 export const figureOf = (view, ids) => (ids.includes(prefs.by[view]) ? prefs.by[view] : ids[0]);
 
-/** view: whose choice of figure and order this is. ids: figures, in order. parts: what stands on the page, in order. between: under the chart, and in the figure picked there. */
-export function board(ctx, view, ids, parts, between = "") {
+/** The overview. ids: figures, in order. parts: what stands on the page, in order. between: under the chart, and in the figure picked there. */
+export function board(ctx, ids, parts, between = "") {
   const key = parts.includes("chart") && parts.includes("models") && !prefs.grouped;
-  return head(ctx, view, ids, figureOf(view, ids), picked(ctx), parts.includes("chart"), key, !!between) + between + tables(ctx, view, ids, parts);
+  return head(ctx, ids, figureOf("overview", ids), parts.includes("chart"), key, !!between) + between + tables(ctx, "overview", ids, parts);
 }
 
 export const tables = (ctx, view, ids, parts) => parts.filter((x) => TABLES[x]).map((x) => TABLES[x](ctx, ids, view)).join("");

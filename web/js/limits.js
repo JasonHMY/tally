@@ -2,7 +2,7 @@
 
 import { esc, fmtClock, fmtPct, fmtSince, fmtSpan, spanParts } from "./format.js";
 import { t } from "./i18n.js";
-import { card, colour, facts, num, row } from "./parts.js";
+import { card, colour, facts, group, num, rank, ranks, row } from "./parts.js";
 
 const MINUTE = 60_000;
 const AHEAD = 10; // points over an even pace before anything is said
@@ -23,6 +23,7 @@ function pace({ minutes, used, resets, at }) {
 const isOld = (at) => Date.now() - at > OLD;
 const span = (ms) => fmtSpan(Math.max(MINUTE, ms));
 const lengthOf = (w) => fmtSpan(w.minutes * MINUTE);
+const named = (w) => [lengthOf(w), w.scope].filter(Boolean).join(" · ");
 /** What is left, as everywhere: the numbers of the tools say what is used. */
 const share = (used) => fmtPct((100 - used) / 100);
 
@@ -77,6 +78,24 @@ export function limitsCard(ctx) {
   });
 }
 
+/** Every window of every plan: the page has room for all of them. */
+export function limitsPage(ctx) {
+  const plans = plansOf(ctx).filter((plan) => plan.windows.length);
+  if (!plans.length) return "";
+  return ranks({
+    id: "limits", title: t("limits"),
+    rows: plans.flatMap((plan) => [group({ key: "in:" + plan.id, title: plan.whole, dot: colour(plan.provider), value: { text: t("limit.left"), cls: "word" } }), ...plan.windows.map((w, i) => {
+      const { out } = pace(w);
+      const note = out ? `<span class="warn">${esc(t("limit.out", { in: span(out - Date.now()) }))}</span>` : isOld(w.at) ? `<span>${esc(t("limit.old", { ago: fmtSince(w.at) }))}</span>` : "";
+      return rank({
+        key: plan.id + i, act: "limit", val: plan.id, title: named(w), colour: colour(plan.provider), part: (100 - w.used) / 100, name: t("limit.left"),
+        value: { text: share(w.used).replace(/\s?%/, ""), unit: "%", cls: w.used >= 100 ? "full" : "" },
+        sub: `<span>${esc(w.resets ? `${t("limit.resets")} ${span(w.resets - Date.now())}` : t("limit.idle"))}</span>${note}`,
+      });
+    })]),
+  });
+}
+
 /** Everything known about one plan. */
 export function limitSheet(ctx, id) {
   const plan = plansOf(ctx).find((x) => x.id === id);
@@ -86,7 +105,7 @@ export function limitSheet(ctx, id) {
     title: plan.whole,
     html: plan.windows.map((w) => {
       const { even, out } = pace(w);
-      return `<h3>${esc([w.scope, lengthOf(w)].filter(Boolean).join(" · "))}</h3><dl>${line("limit.left", share(w.used))}${
+      return `<h3>${esc(named(w))}</h3><dl>${line("limit.left", share(w.used))}${
         w.resets ? line("limit.even", share(even)) + (out ? line("limit.outAt", fmtClock(out)) : "") + line("limit.at", fmtClock(w.resets)) : line("limit.at", t("limit.idle"))}${isOld(w.at) && w.at < plan.at ? line("limit.seen", fmtClock(w.at)) : ""}</dl>`;
     }).join("") + `<dl class="seen">${line("limit.seen", fmtClock(plan.at))}</dl>`,
   };

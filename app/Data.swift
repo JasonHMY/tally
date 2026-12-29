@@ -21,6 +21,8 @@ nonisolated struct Sum: Sendable, Hashable {
     var times = [0.0, 0, 0, 0, 0, 0]
     /// The cost by kind of token. Only the total of an answer has it.
     var cost_parts: [String: Double] = [:]
+    /// Whether that split is worked out, not told: a tool's own price is one sum.
+    var cost_parts_estimated = false
     /// Some calls are paid for without a token.
     var isEmpty: Bool { tokens == 0 && cost == 0 }
 
@@ -36,13 +38,14 @@ nonisolated struct Sum: Sendable, Hashable {
 }
 
 nonisolated extension Sum: Decodable {
-    private enum Key: String, CodingKey { case cost, tokens, unpriced, calls, input, cache_read, cache_write, output, times, cost_parts }
+    private enum Key: String, CodingKey { case cost, tokens, unpriced, calls, input, cache_read, cache_write, output, times, cost_parts, cost_parts_estimated }
 
     init(from decoder: any Decoder) throws {
         let said = try decoder.container(keyedBy: Key.self), n = { try said.decode(Double.self, forKey: $0) }
         self.init(cost: try n(.cost), tokens: try n(.tokens), unpriced: try n(.unpriced), calls: try n(.calls), input: try n(.input), cache_read: try n(.cache_read),
                   cache_write: try n(.cache_write), output: try n(.output), times: Self.whole(try? said.decode([Double].self, forKey: .times)),
-                  cost_parts: (try? said.decode([String: Double].self, forKey: .cost_parts)) ?? [:])
+                  cost_parts: (try? said.decode([String: Double].self, forKey: .cost_parts)) ?? [:],
+                  cost_parts_estimated: (try? said.decode(Bool.self, forKey: .cost_parts_estimated)) ?? false)
     }
 }
 
@@ -79,13 +82,17 @@ nonisolated struct Overview: Decodable, Sendable {
     }
     /// A price, or whether it is a guess.
     enum Rate: Decodable, Sendable {
-        case price(Double), other
-        init(from decoder: any Decoder) throws { self = (try? decoder.singleValueContainer().decode(Double.self)).map(Rate.price) ?? .other }
+        case price(Double), guess, other
+        init(from decoder: any Decoder) throws {
+            let value = try? decoder.singleValueContainer()
+            self = (try? value?.decode(Bool.self)) == true ? .guess : (try? value?.decode(Double.self)).map(Rate.price) ?? .other
+        }
         var price: Double { if case .price(let n) = self { n } else { 0 } }
     }
     struct Agent: Decodable, Sendable { var id: String, label: String, source: String }
     struct Machine: Decodable, Sendable {
         var id: String, label: String, label_en: String?, state: String?, last_sync: Double?
+        var agents: [String]? // the tools whose account it is, if it is one. A server up to 2.7.1 does not say
         var silent: Bool { state == "stale" || state == "never" }
     }
     struct Session: Decodable, Sendable {
@@ -96,9 +103,56 @@ nonisolated struct Overview: Decodable, Sendable {
     struct Zone: Decodable, Sendable { var id: String }
 
     var generated_at: Double, unit: String, totals: Sum, timezone: Zone?, sessions_truncated: Bool?
+    var sessions_matched: Double? // of all of them, how many matched what was to be searched and sorted. A server up to 2.9.1 does not say
     var buckets: [Bucket], by_model: [Of<Model>], by_agent: [Of<Agent>], by_device: [Of<Machine>], by_session: [Of<Session>], by_project: [Of<Project>]
     var limits: [Snapshot.Plan]?
+    var refresh: Config.Refresh? // a server from 2.8 says it here too: another device may pick how often
 }
+
+extension Overview {
+    /// The sessions as their page shows them. A server that searches has searched and sorted them; of any other it is done
+    /// here. `sort` "": as they came.
+    func sessions(search: String, sort: String) -> [Of<Session>] {
+        sessions_matched != nil ? by_session : found(by_session, search, sort, last: \.last) {
+            [$0.label, projectName($0.project_raw, $0.project), $0.project_path ?? "", $0.agent] + $0.models.map(\.wrappedValue)
+        }
+    }
+
+    func projects(search: String, sort: String) -> [Of<Project>] {
+        sessions_matched != nil ? by_project : found(by_project, search, sort, last: \.last) { [projectName($0.id, $0.label), $0.project_path ?? ""] }
+    }
+
+    private func found<Who>(_ rows: [Of<Who>], _ search: String, _ sort: String, last: (Of<Who>) -> Double?, _ texts: (Of<Who>) -> [String]) -> [Of<Who>] {
+        let words = plain(search.trimmingCharacters(in: .whitespaces))
+        let rows = words.isEmpty ? rows : rows.filter { (plain(texts($0).joined(separator: " ")) as NSString).range(of: words, options: .literal).location != NSNotFound }
+        return sort.isEmpty ? rows : rows.sorted { sort == "cost" ? $0.sum.cost > $1.sum.cost : sort == "last" ? (last($0) ?? 0) > (last($1) ?? 0) : $0.sum.tokens > $1.sum.tokens }
+    }
+
+    /// What has to be said of a list that the server cut off. With one that searches, all of them were looked at.
+    func capped(search: String) -> String? {
+        guard sessions_truncated == true else { return nil }
+        let n = numbers.whole(Double(by_session.count))
+        if let sessions_matched { return say("sessions.first", ["n": n, "total": numbers.whole(sessions_matched)]) }
+        return say(search.trimmingCharacters(in: .whitespaces).isEmpty ? "sessions.capped" : "sessions.searched", ["n": n])
+    }
+}
+
+/// Letters as the server compares them for the apps (`loose` in tally/analytics.py), so that a list finds the same before and
+/// after it is cut off: taken apart, without the accents of Latin, Greek and Cyrillic letters, and folded. It is compared by
+/// code points, so that か is found in が. tests/test_app.py puts one table of words to both.
+nonisolated func plain(_ text: String) -> String {
+    var kept = String.UnicodeScalarView()
+    for scalar in text.decomposedStringWithCompatibilityMapping.unicodeScalars where !(0x300...0x36F).contains(scalar.value) { kept.append(scalar) }
+    var folded = ""
+    for scalar in String(kept).folding(options: .caseInsensitive, locale: nil).unicodeScalars {
+        // the old forms of some Cyrillic letters, which the system does not fold
+        if (0x1C80...0x1C88).contains(scalar.value) { folded += scalar.properties.uppercaseMapping.lowercased() } else { folded.unicodeScalars.append(scalar) }
+    }
+    return folded
+}
+
+/// The folder is the project; where none was recorded, words for that.
+nonisolated func projectName(_ id: String, _ label: String) -> String { id == "-" ? say("project.none") : label }
 
 nonisolated struct Calls: Decodable, Sendable {
     struct Call: Decodable, Sendable, Identifiable, Hashable {
@@ -127,7 +181,20 @@ nonisolated struct Names: Decodable, Sendable {
 
 nonisolated struct Config: Decodable, Sendable {
     struct Zone: Decodable, Sendable, Identifiable { var id: String, label: String, label_en: String }
+    /// How often the numbers are to be new, in seconds. `seconds` counts now; `page` and `bar` are how often a page that is open and a menu bar ask.
+    struct Refresh: Decodable, Sendable, Equatable {
+        static let picks = [60, 180, 300, 600]
+        var seconds: Int, usual: Int, least: Int, most: Int, page: Int, bar: Int
+
+        /// What was typed: whole seconds within the bounds, also in the digits of other keyboards.
+        func read(_ text: String) -> Int? {
+            let typed = text.trimmingCharacters(in: .whitespaces)
+            guard typed.allSatisfy(\.isWholeNumber), let n = Int(typed.compactMap { $0.wholeNumberValue.map(String.init) }.joined()), n >= least, n <= most else { return nil }
+            return n
+        }
+    }
     var timezone: String, offset: String, zone: String?, zones: [Zone], all_zones: [String], demo: Bool?
+    var refresh: Refresh? // an older server does not know of it
     /// What the server's own clock shows: the name of its zone, which knows summer from winter, or else how far ahead it is now.
     var clock: String { zone.flatMap { $0.isEmpty ? nil : $0 } ?? offset }
 }

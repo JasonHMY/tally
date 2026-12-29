@@ -13,17 +13,14 @@
     <string>@HUB_URL@</string>
     <string>--device</string>
     <string>@DEVICE@</string>
+    <string>--when-due</string>
   </array>
   <key>StartInterval</key>
-  <integer>600</integer>
+  <integer>60</integer>
   <key>RunAtLoad</key>
   <true/>
-  <key>ProcessType</key>
-  <string>Background</string>
   <key>Nice</key>
   <integer>10</integer>
-  <key>LowPriorityIO</key>
-  <true/>
   <key>StandardOutPath</key>
   <string>@HOME@/.local/share/tally/logs/collect.log</string>
   <key>StandardErrorPath</key>

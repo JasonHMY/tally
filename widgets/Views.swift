@@ -193,7 +193,7 @@ struct AllLimits: View {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
                 each(plans) { plan, window in
                     GridRow {
-                        name(plan, 15)
+                        name(plan, 15).layoutPriority(1) // the bar has what is left
                         Meter(left: window.left, colour: Tint.of(plan.provider))
                         Share(window: window, size: 18).gridColumnAlignment(.trailing)
                         if resets { until(window).gridColumnAlignment(.trailing) }
@@ -247,8 +247,8 @@ struct AllLimits: View {
                 ForEach(plans, id: \.self) { plan in
                     let window = plan.first
                     Filled(left: window.left, provider: plan.provider, edge: .leading) { on in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(plan.name).font(.system(size: alone ? 17 : 13, weight: .medium)).lineLimit(1).minimumScaleFactor(0.7).foregroundStyle(on ?? .primary)
+                        HStack(alignment: .firstTextBaseline, spacing: wide ? 6 : 3) {
+                            Text(plan.name).font(.system(size: alone ? 17 : 13, weight: .medium)).lineLimit(1).allowsTightening(true).minimumScaleFactor(0.65).foregroundStyle(on ?? .primary)
                             Spacer(minLength: 0)
                             if wide, resets { Text(window.resets.map { numbers.span($0 - now, short: true) } ?? "").font(.figure(alone ? 15 : 12, .regular)).foregroundStyle(on ?? Tint.quiet).accessibilityLabel(when(window)) }
                             Share(window: window, size: alone ? 34 : 16, colour: on)
@@ -266,7 +266,7 @@ struct AllLimits: View {
                     VStack(alignment: .leading, spacing: 8) {
                         VStack(alignment: .leading, spacing: 0) {
                             Share(window: plan.first, size: 22)
-                            name(plan, 12).foregroundStyle(Tint.quiet)
+                            name(plan, wide ? 12 : 11).foregroundStyle(Tint.quiet)
                         }
                         Strokes(left: plan.first.left, colour: Tint.of(plan.provider))
                     }
@@ -300,7 +300,7 @@ struct AllLimits: View {
         }
         .aspectRatio(1, contentMode: .fit)
     }
-    private func name(_ plan: Snapshot.Plan, _ size: CGFloat) -> some View { Text(plan.name).font(.system(size: size, weight: size > 13 ? .medium : .regular)).lineLimit(1).minimumScaleFactor(0.75) }
+    private func name(_ plan: Snapshot.Plan, _ size: CGFloat) -> some View { Text(plan.name).font(.system(size: size, weight: size > 13 ? .medium : .regular)).lineLimit(1).allowsTightening(true).minimumScaleFactor(0.7) }
     private func until(_ window: Snapshot.Window) -> some View { Text(window.resets.map { numbers.span($0 - now, short: true) } ?? "").font(.figure(12, .regular)).foregroundStyle(Tint.quiet).fixedSize().accessibilityLabel(when(window)) }
     private func when(_ window: Snapshot.Window) -> String { window.resets.map { t("resets in %@", numbers.span($0 - now)) } ?? "" }
     /// The light grey of all the others is too pale to be read.
@@ -325,6 +325,12 @@ extension [Snapshot.Plan] {
 
 // MARK: usage
 
+/// As large as there is room for, and never without its end: a sum that is not all has a plus there.
+struct Total: View {
+    var text: String, size: CGFloat
+    var body: some View { Text(text).font(.figure(size)).lineLimit(1).minimumScaleFactor(12 / size) }
+}
+
 struct Usage: View {
     var days: [Snapshot.Day] // all there are, the last one is today
     var isOver = false // or was, when nobody has answered since
@@ -344,8 +350,10 @@ struct Usage: View {
         case .thisMonth: days.filter { $0.key.prefix(7) == days.last?.key.prefix(7) }[...]
         }
         let sum = shown.reduce(0) { $0 + $1.all(measure) }
-        let total = measure == .cost ? numbers.money(sum) : numbers.tokens(sum)
-        let figure = Text(total).font(.figure(style == .number ? (wide ? 72 : 46) : 32)).lineLimit(1).minimumScaleFactor(0.6)
+        let unpriced = measure == .cost ? shown.reduce(0) { $0 + $1.unpriced } : 0
+        let total = measure == .cost ? Words.cost(sum, unpriced: unpriced) : numbers.tokens(sum)
+        let isWord = unpriced > 0 && sum == 0 // longer than a number
+        let figure = Total(text: total, size: isWord ? 28 : style == .number ? (wide ? 72 : 46) : 32)
         let last = days.last?.key ?? ""
         let time = isOver && period == .today ? numbers.day(last) : isOver && period == .thisMonth ? numbers.month(last) : period.word
         let caption = Text(time).font(.system(size: 13)).foregroundStyle(Tint.quiet)

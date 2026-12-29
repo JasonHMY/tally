@@ -9,7 +9,10 @@ from pathlib import Path
 
 from ..config import HOME
 from ..db import make_event, meta_json, meta_set_json, upsert_sessions
-from .utils import call_key, count_session, dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms
+from .utils import (
+    call_key, count_session, dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, json_object, moment, name_of, one_record,
+    text_of, timed, token_count,
+)
 
 
 def discover_roots(custom_roots=None):
@@ -41,11 +44,11 @@ SOURCE_META = [
 def _extract_usage(obj):
     if not isinstance(obj, dict):
         return None
-    inp = max(0, int(obj.get("inputTokens") or obj.get("input_tokens") or 0))
-    out_base = max(0, int(obj.get("outputTokens") or obj.get("output_tokens") or 0))
-    thinking = max(0, int(obj.get("thinking") or obj.get("thinkingTokens") or obj.get("reasoningTokens") or 0))
-    cw = max(0, int(obj.get("cacheCreation") or obj.get("cacheCreationInputTokens") or obj.get("cache_creation_input_tokens") or 0))
-    cr = max(0, int(obj.get("cacheRead") or obj.get("cacheReadInputTokens") or obj.get("cache_read_input_tokens") or 0))
+    inp = token_count(obj.get("inputTokens") or obj.get("input_tokens"))
+    out_base = token_count(obj.get("outputTokens") or obj.get("output_tokens"))
+    thinking = token_count(obj.get("thinking") or obj.get("thinkingTokens") or obj.get("reasoningTokens"))
+    cw = token_count(obj.get("cacheCreation") or obj.get("cacheCreationInputTokens") or obj.get("cache_creation_input_tokens"))
+    cr = token_count(obj.get("cacheRead") or obj.get("cacheReadInputTokens") or obj.get("cache_read_input_tokens"))
     out = out_base + thinking
     if not (inp or out or cw or cr):
         return None
@@ -101,11 +104,12 @@ def ingest(conn, roots=None):
         if settings_p:
             try:
                 sobj = json.loads(settings_p.read_text(encoding="utf-8", errors="ignore"))
-                if isinstance(sobj, dict):
-                    model = str(sobj.get("model") or "").strip()
+            except (OSError, ValueError, RecursionError):
+                sobj = None
+            if isinstance(sobj, dict):
+                model = text_of(sobj.get("model")).strip()
+                with one_record(conn, "droid"):
                     settings_usage = _extract_usage(sobj.get("tokenUsage"))
-            except (OSError, ValueError):
-                pass
 
         turn_events = []
         unnamed, seen = {}, {}
@@ -119,42 +123,39 @@ def ingest(conn, roots=None):
             for line in lines:
                 if not line.strip():
                     continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
+                obj = json_object(line)
+                if obj is None:
                     continue
                 typ = obj.get("type")
                 if typ == "session_start":
-                    if obj.get("id"):
-                        sid = str(obj["id"])
-                    if obj.get("title"):
-                        title = str(obj["title"]).strip()
-                    if obj.get("cwd"):
-                        cwd = str(obj["cwd"]).strip()
-                    created_ms = iso_ms(obj.get("created_at") or obj.get("timestamp")) or created_ms
+                    sid = text_of(obj.get("id")) or sid
+                    title = text_of(obj.get("title")).strip() or title
+                    cwd = text_of(obj.get("cwd")).strip() or cwd
+                    with one_record(conn, "droid"):
+                        created_ms = moment(obj.get("created_at") or obj.get("timestamp")) or created_ms
                 elif typ == "message":
                     msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-                    if msg.get("model"):
-                        model = str(msg["model"]).strip() or model
-                    if msg.get("role") == "assistant":
+                    model = text_of(msg.get("model")).strip() or model
+                    if msg.get("role") != "assistant":
+                        continue
+                    with one_record(conn, "droid"):
+                        name_of(msg.get("model"))  # a call whose model is no name is not the model's before it
                         parsed = _extract_usage(msg.get("usage") or obj.get("usage"))
-                        if parsed:
-                            inp, cr, cw, out = parsed
-                            logged = iso_ms(obj.get("timestamp"))
-                            ts_ms = logged or created_ms or fallback_ms
-                            if obj.get("id"):
-                                ev_id = "droid:%s:%s" % (sid, obj["id"])
-                            else:
-                                ev_id = call_key("droid:" + sid, logged, parsed, seen)
-                                unnamed[ev_id] = logged
-                            turn_events.append(
-                                make_event(
-                                    ev_id, "droid", sid, "Factory Droid", "anthropic",
-                                    model or "unknown", "turn", ts_ms, inp, cr, cw, out,
-                                )
-                            )
+                        if not parsed:
+                            continue
+                        inp, cr, cw, out = parsed
+                        logged = moment(obj.get("timestamp"))
+                        ts_ms = logged or created_ms or fallback_ms
+                        entry = name_of(obj.get("id"))
+                        if entry:
+                            ev_id = "droid:%s:%s" % (sid, entry)
+                        else:
+                            ev_id = call_key("droid:" + sid, logged, parsed, seen)
+                            unnamed[ev_id] = logged
+                        turn_events.append(timed(make_event(
+                            ev_id, "droid", sid, "Factory Droid", "anthropic",
+                            model or "unknown", "turn", ts_ms, inp, cr, cw, out,
+                        )))
 
         if is_dsbot_temp_dir(cwd):
             meta_set_json(conn, meta_key, sig)

@@ -1,6 +1,7 @@
 // node contrib/icon/render.mjs: makes web/icon.svg, the PNGs and the layers of the Mac icon from icon.svg. Needs Chrome.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chromeAt } from "../chrome.mjs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -11,7 +12,9 @@ const small = source.replace(/>\s+</g, "><");
 const rounded = small.replace(/<defs>/, '<defs><clipPath id="corners"><rect width="1024" height="1024" rx="230"/></clipPath>').replace("</defs>", '</defs><g clip-path="url(#corners)">').replace(/<\/svg>\s*$/, "</g></svg>\n");
 writeFileSync(at("../../web/icon.svg"), rounded);
 
-const chrome = spawn(process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless", "--remote-debugging-port=0", "--hide-scrollbars", `--user-data-dir=${mkdtempSync(tmpdir() + "/tally-icon-")}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const own = mkdtempSync(tmpdir() + "/tally-icon-");
+const chrome = spawn(chromeAt(), ["--headless", "--remote-debugging-port=0", "--hide-scrollbars", `--user-data-dir=${own}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+process.on("exit", () => { chrome.kill("SIGKILL"); rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }); // 30 MB each time, which nobody would clear away
 const address = await new Promise((ok) => { let said = ""; chrome.stderr.on("data", (d) => { said += d; const found = /ws:\/\/\S+/.exec(said); if (found) ok(found[0]); }); });
 const socket = new WebSocket(address);
 await new Promise((ok) => socket.addEventListener("open", ok));

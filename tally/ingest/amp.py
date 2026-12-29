@@ -9,8 +9,11 @@ import json
 from pathlib import Path
 
 from ..config import HOME
-from ..db import insert_events, make_event, meta_json, meta_set_json, upsert_sessions
-from .utils import dedupe_paths, env_paths, file_signature, iso_ms, platform_data_candidates, xdg_config_home
+from ..db import amount, insert_events, make_event, meta_json, meta_set_json, upsert_sessions
+from .utils import (
+    dedupe_paths, env_paths, file_signature, moment, name_of, one_record, platform_data_candidates, stated_total, text_of,
+    timed, token_count, xdg_config_home,
+)
 
 
 def discover_roots(custom_roots=None):
@@ -45,23 +48,19 @@ SOURCE_META = [
 def _parse_amp_usage(obj):
     if not isinstance(obj, dict):
         return None
-    inp = max(0, int(obj.get("inputTokens") or obj.get("input_tokens") or 0))
-    out = max(0, int(obj.get("outputTokens") or obj.get("output_tokens") or 0))
-    cw = max(0, int(obj.get("cacheCreationInputTokens") or obj.get("cache_creation_input_tokens") or 0))
-    cr = max(0, int(obj.get("cacheReadInputTokens") or obj.get("cache_read_input_tokens") or 0))
-    total = max(0, int(obj.get("totalTokens") or obj.get("total_tokens") or 0))
+    inp = token_count(obj.get("inputTokens") or obj.get("input_tokens"))
+    out = token_count(obj.get("outputTokens") or obj.get("output_tokens"))
+    cw = token_count(obj.get("cacheCreationInputTokens") or obj.get("cache_creation_input_tokens"))
+    cr = token_count(obj.get("cacheReadInputTokens") or obj.get("cache_read_input_tokens"))
+    total = stated_total(obj.get("totalTokens") or obj.get("total_tokens"))
     if (cr or cw) and total > 0 and (inp + out) == total:
         inp = max(0, inp - cr - cw)
     cost = None
     for ck in ("costUsd", "cost_usd", "cost"):
-        if obj.get(ck) is not None:
-            try:
-                cv = float(obj[ck])
-                if cv > 0:
-                    cost = cv
-                    break
-            except (TypeError, ValueError):
-                pass
+        cv = amount(obj.get(ck))
+        if cv:
+            cost = cv
+            break
     if not (inp or out or cw or cr or cost is not None):
         return None
     return inp, cr, cw, out, cost
@@ -70,7 +69,7 @@ def _parse_amp_usage(obj):
 def _extract_project(data):
     for key in ("cwd", "workspacePath", "workingDirectory"):
         val = data.get(key)
-        if isinstance(val, str) and val.strip():
+        if isinstance(val, str) and text_of(val).strip():
             return val.strip()
     env = data.get("env")
     if isinstance(env, dict):
@@ -82,7 +81,7 @@ def _extract_project(data):
                 if isinstance(first, dict) and isinstance(first.get("uri"), str):
                     from .utils import parse_file_uri
 
-                    return parse_file_uri(first["uri"])
+                    return text_of(parse_file_uri(first["uri"]))
     return ""
 
 
@@ -160,20 +159,23 @@ def ingest(conn, roots=None):
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(data, dict):
             meta_set_json(conn, meta_key, sig)
             continue
 
-        sid = str(data.get("id") or path.stem)
-        title = str(data.get("title") or "").strip()
+        sid = text_of(data.get("id")) or path.stem
+        title = text_of(data.get("title")).strip()
         project = _extract_project(data)
         try:
             fallback_ms = int(path.stat().st_mtime * 1000)
         except OSError:
             fallback_ms = 0
-        default_ms = iso_ms(data.get("created") or data.get("createdAt") or data.get("updatedAt")) or fallback_ms
+        default_ms = 0
+        with one_record(conn, "amp"):
+            default_ms = moment(data.get("created") or data.get("createdAt") or data.get("updatedAt"))
+        default_ms = default_ms or fallback_ms
 
         events, in_ledger, in_messages = [], [], []
         ledger = data.get("usageLedger")
@@ -182,21 +184,20 @@ def ingest(conn, roots=None):
             for idx, ev in enumerate(ledger_events):
                 if not isinstance(ev, dict):
                     continue
-                parsed = _parse_amp_usage(ev)
-                if parsed is None:
-                    continue
-                inp, cr, cw, out, cost = parsed
-                model = str(ev.get("model") or "unknown").strip() or "unknown"
-                ts_ms = iso_ms(ev.get("timestamp")) or default_ms
-                ev_id = "amp:%s:l:%s" % (sid, str(ev.get("id") or idx))
-                links = _ids(ev.get("id"), ev.get("toMessageId"), ev.get("messageId"))
-                in_ledger.append((ev_id, (inp, out), links))
-                events.append(
-                    make_event(
+                with one_record(conn, "amp"):
+                    parsed = _parse_amp_usage(ev)
+                    if parsed is None:
+                        continue
+                    inp, cr, cw, out, cost = parsed
+                    model = name_of(ev.get("model")).strip() or "unknown"
+                    ts_ms = moment(ev.get("timestamp")) or default_ms
+                    ev_id = "amp:%s:l:%s" % (sid, name_of(ev.get("id")) or idx)
+                    events.append(timed(make_event(
                         ev_id, "amp", sid, "Amp", "anthropic", model, "turn",
                         ts_ms, inp, cr, cw, out, reported_cost=cost,
-                    )
-                )
+                    )))
+                    links = _ids(ev.get("id"), ev.get("toMessageId"), ev.get("messageId"))
+                    in_ledger.append((ev_id, (inp, out), links))
         messages = data.get("messages")
         if isinstance(messages, list):
             for idx, msg in enumerate(messages):
@@ -207,31 +208,28 @@ def ingest(conn, roots=None):
                 if role and role != "assistant":
                     continue
                 usage = inner.get("usage") or msg.get("usage")
-                parsed = _parse_amp_usage(usage)
-                if parsed is None:
-                    continue
-                inp, cr, cw, out, cost = parsed
-                model = str(
-                    (usage.get("model") if isinstance(usage, dict) else "")
-                    or inner.get("model")
-                    or msg.get("model")
-                    or "unknown"
-                ).strip() or "unknown"
-                ts_ms = (
-                    iso_ms(usage.get("timestamp") if isinstance(usage, dict) else None)
-                    or iso_ms(msg.get("timestamp"))
-                    or default_ms
-                )
-                ev_id = "amp:%s:m:%s" % (sid, str(msg.get("id") or inner.get("id") or idx))
-                ids = _ids(msg.get("id"), inner.get("id"), msg.get("messageId"), inner.get("messageId"))
-                in_messages.append((ev_id, (inp, out), ids))
-                events.append(
-                    make_event(
+                with one_record(conn, "amp"):
+                    parsed = _parse_amp_usage(usage)
+                    if parsed is None:
+                        continue
+                    inp, cr, cw, out, cost = parsed
+                    model = name_of(
+                        (usage.get("model") if isinstance(usage, dict) else "")
+                        or inner.get("model")
+                        or msg.get("model")
+                    ).strip() or "unknown"
+                    ts_ms = (
+                        moment(usage.get("timestamp") if isinstance(usage, dict) else None)
+                        or moment(msg.get("timestamp"))
+                        or default_ms
+                    )
+                    ev_id = "amp:%s:m:%s" % (sid, name_of(msg.get("id") or inner.get("id")) or idx)
+                    events.append(timed(make_event(
                         ev_id, "amp", sid, "Amp", "anthropic", model, "turn",
                         ts_ms, inp, cr, cw, out, reported_cost=cost,
-                    )
-                )
-
+                    )))
+                    ids = _ids(msg.get("id"), inner.get("id"), msg.get("messageId"), inner.get("messageId"))
+                    in_messages.append((ev_id, (inp, out), ids))
         if events:
             _store(conn, sid, events, in_messages, in_ledger)
             upsert_sessions(conn, [("amp", sid, title, project)])

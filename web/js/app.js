@@ -1,6 +1,6 @@
 /* Tally: the app around this page, when there is one. On a Mac the panel in the menu bar and the window both show it, on an iPhone the app has the pages at the bottom. */
 
-const app = window.webkit?.messageHandlers?.tally;
+const app = globalThis.webkit?.messageHandlers?.tally;
 
 export const inApp = Boolean(app);
 export const inPanel = inApp && document.documentElement.classList.contains("app-panel");

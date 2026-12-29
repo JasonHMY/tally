@@ -16,9 +16,12 @@ enum Folder {
     static func open() -> Bool {
         if !isAsked || url != nil { return true }
         var old = false
-        guard let kept = Preferences.folder,
-              let found = try? URL(resolvingBookmarkData: kept, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &old),
-              isHome(found), found.startAccessingSecurityScopedResource() else { return false }
+        guard let kept = Preferences.folder else { return false }
+        guard let found = try? URL(resolvingBookmarkData: kept, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &old),
+              isHome(found), found.startAccessingSecurityScopedResource() else {
+            Reports.shared.problem(.folderLost)
+            return false
+        }
         url = found
         if old { keep(found) }
         return true

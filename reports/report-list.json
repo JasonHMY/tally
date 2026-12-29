@@ -1,0 +1,39 @@
+{
+  "v": 1,
+  "versions": ["2.9.0", "2.9.1", "2.9.2"],
+  "always": {
+    "device": ["mac", "iphone", "ipad"],
+    "lang": ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt-BR", "ru", "other"]
+  },
+  "formats": {
+    "version": "[0-9]{1,2}(\\.[0-9]{1,2}){0,2}",
+    "os": "[0-9]{1,2}"
+  },
+  "events": {
+    "setup": {
+      "step": ["first_screen", "start_tapped", "folder_ok", "folder_cancel", "first_numbers", "no_tool_found", "example", "menubar_added", "panel_opened", "hub_chosen", "skipped", "address_shown", "address_ok", "address_fail"]
+    },
+    "problem": {
+      "kind": ["folder_denied", "folder_lost", "server_no_start", "server_exit", "reader_error", "page_load_failed", "hub_unreachable", "hub_old", "login_item_failed"]
+    },
+    "day": {
+      "new_week": "bool",
+      "new_month": "bool",
+      "age": ["0", "1", "2-6", "7-29", "30-89", "90+"],
+      "opens": ["0", "1", "2-5", "6-20", "21+"],
+      "pages": { "some": ["overview", "models", "sessions", "cache", "calls", "limits", "machines", "tools", "names", "company", "model", "tool", "project", "session", "call", "name", "settings"] },
+      "spans": { "some": ["today", "24h", "7d", "30d", "all", "custom"] },
+      "source": ["this_mac", "other_page"],
+      "menubar": { "some": ["icon", "cost", "tokens", "limit"] },
+      "login_item": "bool",
+      "widgets": { "some": ["usage", "limits"] },
+      "theme": ["aurora", "blue", "teal", "orange", "pink", "graphite", "custom"],
+      "shade": ["system", "light", "dark"],
+      "refresh": ["usual", "1m", "3m", "5m", "10m", "own"],
+      "tool_count": ["0", "1", "2", "3-5", "6+"],
+      "models": { "some": "prices" },
+      "unknown_models": ["0", "1-3", "4+"],
+      "start": ["<1s", "1-3s", "3-10s", "10-60s", "60s+"]
+    }
+  }
+}

@@ -1,6 +1,9 @@
 """The money: what the official price list would charge for each call. Every number here is worked out by hand."""
 
 import datetime as dt
+import importlib.util
+import io
+import itertools
 import json
 import tempfile
 import unittest
@@ -73,13 +76,14 @@ class TestSteps(Money):
         )
 
     def test_three_steps_in_yuan(self):
-        ms, yuan = at(2026, 12, 1), 6.7017  # CFETS central parity of 2026-12-28
+        ms, yuan = at(2026, 12, 28, 2), 6.7017  # what was announced for that day, which stays its rate
         self.check(
             (event("first", "doubao-seed-2.0-pro", ms, 32_000), 32_000 * 3.2 / M / yuan),
             (event("second", "doubao-seed-2.0-pro", ms + 1, 32_001), 32_001 * 4.8 / M / yuan),
             (event("third", "doubao-seed-2.0-pro", ms + 2, 128_001, output=M), (128_001 * 9.6 + 48 * M) / M / yuan),
         )
-        rates = config.model_rates("doubao-seed-2.0-pro")
+        with mock.patch("time.time", return_value=ms / 1000):
+            rates = config.model_rates("doubao-seed-2.0-pro")
         self.assertAlmostEqual(rates["input"], 3.2 / yuan, places=6)
         self.assertEqual((rates["fx"]["currency"], rates["fx"]["per_usd"], rates["fx"]["date"]), ("CNY", yuan, "2026-12-28"))
         self.assertNotIn("fx", config.model_rates("claude-opus-5-5"))
@@ -276,7 +280,7 @@ class TestMakers(Money):
 
 class TestHistory(Money):
     def test_kimi_writes_for_an_hour_cost_twice_the_input(self):
-        ms = at(2026, 12, 29)
+        ms = at(2026, 12, 28, 2)
         self.check(
             (event("flash", "kimi-k3.2-flash", ms, cache_write=M, write_1h=M), 0.6),
             (event("fast", "kimi-k3.1-pro-highspeed", ms + 1, cache_write=M, write_1h=M), 8.0),
@@ -415,6 +419,44 @@ class TestLastRound(Money):
         )
 
 
+class TestSortByCost(Money):
+    def test_a_price_is_written_only_where_it_differs(self):
+        """Every other model's thresholds and days of change made each model a copy of its own: so much for SQLite to
+        compile that every sort by cost waited for that alone."""
+        db.insert_events(self.conn, [event("e", "gpt-6.2-sol", at(2026, 12, 1), M)])
+        params = analytics.cost_order_sql(self.conn)[1]
+        # before and after its one change, four speeds, a short and a long prompt, five rates each, and what tells them apart
+        self.assertLess(len(params), 2 * 4 * 2 * 6)
+
+    def test_the_order_is_that_of_the_costs_shown(self):
+        """Every way a price can differ: long prompts, days of change, speeds, off peak, two caches, another currency,
+        a tool's own price and none."""
+        models = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-4-6", "gpt-6.2-sol", "gpt-5.5", "gpt-5",
+                  "qwen3.7-flash", "deepseek-v4.1-flash", "gemini-3.1-pro", "grok-4.5", "doubao-seed-2.0-pro", "nobody-9")
+        times = (at(2026, 9, 25, 2), at(2026, 12, 21, 2), at(2026, 12, 27, 14), at(2027, 3, 5, 2))
+        calls = []
+        for n, (model, ms, prompt, write, speed) in enumerate(itertools.product(
+                models, times, (1_000, 100_001, 300_000, 600_000), (0, 700), ("", " [fast]", "-ultrafast"))):
+            calls.append(event("c%04d" % n, model, ms + n, prompt, n % 3 * 500, write, 900 + n % 7, raw=model + speed))
+        calls.append(db.make_event("own", "cursor", "s", "Tool", "openai", "gpt-5", "turn", times[0], 1, 0, 0, 1,
+                                   reported_cost=1.25))
+        for name, value in (("time.time", at(2027, 6, 1) / 1000), ("tally.analytics.zone_now", dt.datetime(2027, 6, 1))):
+            later = mock.patch(name, return_value=value)
+            later.start()
+            self.addCleanup(later.stop)
+        db.insert_events(self.conn, calls)
+        for way, down in (("desc", True), ("asc", False)):
+            query = {"range": ["all"], "sort": ["cost"], "dir": [way], "limit": ["500"]}
+            rows = [row for offset in range(0, len(calls), 500)
+                    for row in analytics.build_calls(self.conn, dict(query, offset=[str(offset)]))["rows"]]
+            self.assertEqual(sorted(row["id"] for row in rows), sorted(call[0] for call in calls))
+            for first, second in zip(rows, rows[1:]):
+                high, low = (first, second) if down else (second, first)
+                self.assertGreaterEqual(high["cost"], low["cost"] - 1e-9, (way, high["id"], low["id"]))
+                if first["cost"] == second["cost"]:  # the newest first, whichever way the costs go
+                    self.assertGreaterEqual(first["time"], second["time"], (way, first["id"], second["id"]))
+
+
 class TestNameTable(unittest.TestCase):
     """A name gets the price of exactly that model, after the decorations tools put around it, or none."""
 
@@ -475,7 +517,7 @@ class TestPriceList(unittest.TestCase):
                     self.assertRegex(price.get("source", ""), r"^https://")
                 else:
                     self.assertTrue(price.get("source") or price.get("note"))
-                self.assertRegex(price.get("read", ""), r"^2026-\d\d-\d\d$")
+                self.assertGreaterEqual(dt.date.fromisoformat(price.get("read", "")), dt.date(2026, 1, 1))
                 self.assertIn(price.get("currency", "USD"), {"USD", *data["fx"]})
                 for part in (price, *price.get("changes", [])):
                     steps = [step["over"] for step in config.long_steps_of(part)]
@@ -485,7 +527,19 @@ class TestPriceList(unittest.TestCase):
                 self.assertEqual([ms % 3_600_000 for ms in froms], [0] * len(froms))  # the hub adds up whole hours
         for alias, target in data["aliases"].items():
             self.assertIn(target, models, alias)
-        self.assertRegex(data["fx"]["CNY"]["source"], r"^https://www\.pbc\.gov\.cn/")
+
+    def test_the_rates_of_the_yuan_are_days_in_order_with_their_source(self):
+        fx = json.loads(config.PRICES_PATH.read_text(encoding="utf-8"))["fx"]["CNY"]
+        self.assertRegex(fx["source"], r"^https://www\.safe\.gov\.cn/")
+        self.assertRegex(fx["announced"], r"^https://www\.pbc\.gov\.cn/")
+        days = [dt.date.fromisoformat("%s-%s" % (month, day)) for month, found in fx["days"].items() for day in found]
+        self.assertEqual(days, sorted(set(days)))
+        self.assertEqual((days[0], len(days) >= 484), (dt.date(2024, 12, 31), True))
+        read = dt.date.fromisoformat(fx["read"])
+        self.assertTrue(dt.timedelta(0) <= read - days[-1] <= dt.timedelta(days=10))  # fetched up to when it was read
+        rates = [rate for found in fx["days"].values() for rate in found.values()]
+        self.assertTrue(all(5 < rate < 9 for rate in rates))
+        self.assertLess(max(abs(b / a - 1) for a, b in zip(rates, rates[1:])), 0.015)
 
 
 class TestOwnPrices(Money):
@@ -577,10 +631,501 @@ class TestOwnPrices(Money):
             for model, _ in calls:
                 rates = config.model_rates(model)
                 config.save_model_price({"model": model, **{k: rates[k] * 2 for k in ("input", "output", "cache_read", "cache_write")}})
-            for got, want in zip(costs(), before):
-                self.assertAlmostEqual(got, want * 2, places=4)
+            # One typed for a price in yuan is in dollars: the rate of each day is no longer in it. That of the day it
+            # was saved is 6.7017, those of the three days are 6.7489, 6.7083 and the last that is known, 6.7002.
+            rates_then = [rate for model, _ in calls for rate in
+                          ((6.7489 / 6.7017, 6.7083 / 6.7017, 6.7002 / 6.7017) if model.startswith("doubao") else (1, 1, 1))]
+            for got, want, rate in zip(costs(), before, rates_then):
+                self.assertAlmostEqual(got, want * 2 * rate, places=4)
         config._PRICES_SIG = None
         config._PRICE_CACHE.clear()
+
+
+class Scratch(Money):
+    """With a data folder of its own, as a fresh install: what is saved goes to a file there."""
+
+    def setUp(self):
+        super().setUp()
+        data = config.DATA
+        config.set_data_dir(self.root)
+        self.addCleanup(config.set_data_dir, data)
+        utc = mock.patch.dict(config.CONFIG, {"timezone": "UTC"})  # with the machine's own zone no hours are taken
+        utc.start()
+        self.addCleanup(utc.stop)
+
+    def today(self, *day):
+        later = mock.patch("time.time", return_value=at(*day) / 1000)
+        later.start()
+        self.addCleanup(later.stop)
+
+    def everywhere(self, *calls):
+        """check(), and the same sum from the hours of a hub and from the widgets."""
+        self.check(*calls)
+        self.conn.execute("CREATE TABLE hourly AS " + hub.hourly_sql(), (0, at(2030, 1, 1)))
+        self.assertTrue(analytics.hours_fit(0))
+        total = sum(money for _, money in calls)
+        overview = analytics.build_overview(self.conn, {"range": ["all"]}, hourly=True)
+        self.assertAlmostEqual(overview["totals"]["cost"], total, places=6)
+        self.assertAlmostEqual(analytics.build_calls(self.conn, {"range": ["all"]}, hourly=True)["totals"]["cost"], total, places=6)
+
+
+# doubao-seed-2.0-pro up to 32,000 input tokens: 3.2 yuan a million, and no change of its own
+def yuan(rate, tokens=30_000):
+    return tokens * 3.2 / M / rate
+
+
+class TestYuanByTheDay(Scratch):
+    def call(self, name, ms):
+        return event(name, "doubao-seed-2.0-pro", ms, 30_000)
+
+    def test_a_call_in_yuan_takes_the_rate_of_its_day_in_beijing(self):
+        self.everywhere(
+            (self.call("monday", at(2026, 1, 5, 3)), yuan(7.0230)),
+            # Beijing is 8 hours ahead: its 5 January begins at 16:00 UTC the day before
+            (self.call("sunday", at(2026, 1, 4, 15, 59)), yuan(7.0288)),
+            (self.call("midnight", at(2026, 1, 4, 16)), yuan(7.0230)),
+            (self.call("saturday", at(2026, 12, 26, 12)), yuan(6.7004)),  # that of Friday the 25th
+            (self.call("holiday", at(2026, 10, 5, 12)), yuan(6.7351)),
+            (self.call("not-yet", at(2027, 3, 1)), yuan(6.7002)),
+            (self.call("new-year", at(2025, 1, 1, 3)), yuan(7.1884)),  # that of 31 December, the last before it
+            (self.call("before-all", at(2024, 6, 1)), yuan(7.1884)),  # older than the rates that are kept
+        )
+        marks = {r["id"] for r in analytics.build_calls(self.conn, {"range": ["all"]})["rows"] if r["estimated"]}
+        self.assertEqual(marks, {"before-all"})
+        turns = {t["id"] for t in analytics.build_session(self.conn, {"id": ["s"]})["turns"] if t["estimated"]}
+        self.assertEqual(turns, {"before-all"})
+
+    def test_the_widgets_take_the_rate_of_each_day_too(self):
+        db.insert_events(self.conn, [self.call("a", at(2026, 8, 3, 2)), self.call("b", at(2026, 12, 28, 2))])
+        with mock.patch("tally.analytics.zone_now", return_value=dt.datetime(2026, 12, 29, 12)):
+            days = analytics.build_glance(self.conn)["days"]
+        self.assertAlmostEqual(sum(sum(d["cost"].values()) for d in days), yuan(6.7898) + yuan(6.7017), places=9)
+
+    def test_dollars_stay_dollars(self):
+        """What a tool was billed in dollars, and a price set on the page, are not converted again."""
+        told = db.make_event("told", "claude", "s", "Tool", "bytedance", "doubao-seed-2.0-pro", "turn", at(2026, 1, 5),
+                             30_000, 0, 0, 0, reported_cost=0.5)
+        config.save_model_price({"model": "doubao-seed-2.0-mini", "input": 2.0, "output": 4.0})
+        self.everywhere(
+            (told, 0.5),
+            (event("mine-jan", "doubao-seed-2.0-mini", at(2026, 1, 5), 10_000), 0.02),
+            (event("mine-dec", "doubao-seed-2.0-mini", at(2026, 12, 28), 10_000), 0.02),
+        )
+
+    def test_the_window_of_a_price_says_the_day_of_its_rate(self):
+        self.today(2026, 12, 27, 4)  # a Sunday
+        fx = config.model_rates("kimi-k3")["fx"]
+        self.assertEqual((fx["currency"], fx["per_usd"], fx["date"]), ("CNY", 6.7004, "2026-12-25"))
+        self.assertAlmostEqual(config.model_rates("kimi-k3")["input"], 20 / 6.7004)
+
+    def test_only_the_models_in_yuan_are_cut_by_the_day(self):
+        self.assertEqual(analytics.since_sql(["claude-opus-5-5", "gpt-5"]), "0")
+        sql = analytics.since_sql(["claude-opus-5-5", "doubao-seed-2.0-pro", "kimi-k3"])
+        self.assertIn("86400000", sql)  # reckoned, not spelled out
+        self.assertLess(len(sql), 300)
+
+    def test_a_rate_of_ones_own_in_the_file_holds_for_every_day(self):
+        config.USER_PRICES_PATH.write_text(json.dumps({"fx": {"CNY": {"per_usd": 8.0, "date": "2026-01-01"}}}))
+        self.everywhere((self.call("a", at(2026, 1, 5)), yuan(8.0)), (self.call("b", at(2026, 12, 28)), yuan(8.0)))
+
+
+class TestPastPrices(Scratch):
+    def test_gpt_56_before_its_cuts(self):
+        before, after = at(2026, 7, 30, 6, 59), at(2026, 7, 30, 7)  # 30 July, Pacific time
+        self.everywhere(
+            (event("luna-old", "gpt-5.6-luna", before, 100_000, output=10_000), 0.16),
+            (event("luna-new", "gpt-5.6-luna", after, 100_000, output=10_000), 0.032),
+            (event("luna-old-all", "gpt-5.6-luna", at(2026, 7, 10), 100_000, 50_000, 10_000, 10_000), 0.1 + 0.005 + 0.0125 + 0.06),
+            (event("terra-old", "gpt-5.6-terra", at(2026, 7, 28), 100_000, output=10_000), 0.4),
+            (event("terra-old-long", "gpt-5.6-terra", at(2026, 7, 28, 1), 300_000, output=10_000), 1.5 + 0.225),
+            (event("terra-long", "gpt-5.6-terra", at(2026, 9, 1), 300_000, output=10_000), 1.2 + 0.18),
+            (event("terra-old-fast", "gpt-5.6-terra", at(2026, 7, 28, 2), 100_000, raw="gpt-5.6-terra [fast]"), 0.5),
+        )
+
+    def test_gpt_56_sol_while_it_was_cheaper(self):
+        promo, promo_end = at(2026, 10, 1), at(2026, 11, 30, 8)  # midnight of 30 November, Pacific time
+        self.everywhere(
+            (event("before", "gpt-5.6-sol", at(2026, 8, 21, 6, 59), 100_000, 50_000, 10_000, 10_000), 0.8875),
+            (event("in", "gpt-5.6-sol", promo, 100_000, 50_000, 10_000, 10_000), 0.67),
+            (event("long-fast", "gpt-5.6-sol", promo + 1, 300_000, output=10_000, raw="gpt-5.6-sol [fast]"), 5.4),
+            (event("long-flex", "gpt-5.6-sol", promo + 2, 300_000, output=10_000, raw="gpt-5.6-sol [flex]"), 1.35),
+            (event("last", "gpt-5.6-sol", promo_end - 1, 100_000), 0.4),
+            (event("after", "gpt-5.6-sol", promo_end, 100_000), 0.5),
+        )
+
+    def test_deepseek_in_2025(self):
+        small = dict(inp=20_000, output=10_000)
+        self.everywhere(
+            # V2's price went on for V3 until 8 February 2025, 16:00 UTC
+            (event("v2", "deepseek-chat", at(2025, 1, 10), **small), 0.0056),
+            (event("v2-read", "deepseek-chat", at(2025, 2, 8, 15, 59), cache_read=M), 0.014),
+            (event("v3-first", "deepseek-chat", at(2025, 2, 8, 16), cache_read=M), 0.07),
+            (event("r1", "deepseek-reasoner", at(2025, 1, 25), **small), 0.0329),
+            (event("r1-read", "deepseek-reasoner", at(2025, 1, 26), cache_read=M), 0.14),
+            (event("v3", "deepseek-chat", at(2025, 2, 12), **small), 0.0164),
+            (event("v3-read", "deepseek-chat", at(2025, 2, 13), cache_read=M), 0.07),
+            (event("v31", "deepseek-chat", at(2025, 9, 19), **small), 0.028),
+            (event("v31-r", "deepseek-reasoner", at(2025, 9, 20), **small), 0.028),
+            (event("v31-last", "deepseek-chat", at(2025, 9, 29, 9, 59), cache_read=M), 0.07),
+            (event("v32", "deepseek-chat", at(2025, 9, 29, 10), cache_read=M), 0.028),
+            (event("v32-r", "deepseek-reasoner", at(2025, 10, 2), **small), 0.0098),
+        )
+
+    def test_what_a_cached_token_of_nova_and_qwen_costs(self):
+        ms = at(2026, 12, 1)
+        self.everywhere(
+            (event("pro", "amazon.nova-pro-v1:0", ms, cache_read=10_000), 0.002),
+            (event("lite", "amazon.nova-lite-v1:0", ms + 1, cache_read=M), 0.015),
+            (event("micro", "amazon.nova-micro-v1:0", ms + 2, cache_read=M), 0.00875),
+            (event("premier", "amazon.nova-premier-v1:0", ms + 3, cache_read=M), 2.5),  # not confirmed: as before
+            (event("implicit", "qwen3.8-max", ms + 4, cache_read=100_000), 0.025),
+            (event("explicit", "qwen3.8-max-0902", ms + 5, cache_read=100_000, cache_write=10_000), 0.042),
+            (event("plain", "qwen3.8-max", ms + 6, 100_000), 0.2),
+        )
+        marks = {r["id"] for r in analytics.build_calls(self.conn, {"range": ["all"]})["rows"] if r["estimated"]}
+        self.assertEqual(marks, {"implicit"})  # without a write nobody knows which cache was read
+
+
+FOUR = ("input", "output", "cache_read", "cache_write")
+
+
+class TestSavingAPrice(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.today(2026, 12, 28, 2)
+
+    def own(self):
+        return (config.price_overrides() or {}).get("models", {})
+
+    def shown(self, model, **change):
+        """What a page sends that sends every field, as it was shown, with what was typed over."""
+        rates = config.model_rates(model)
+        return config.save_model_price(dict({k: rates[k] for k in FOUR}, model=model, **change))
+
+    def rates(self, model, ms=None, prompt=0):
+        price = config.price_for(model, prompt, ms)
+        return tuple(round(price[k], 9) for k in FOUR)
+
+    def test_saved_as_it_was_is_no_price_of_ones_own(self):
+        for model in ("hy4", "kimi-k3", "qwen4-max", "gpt-6.3-astra", "gpt-5.6-sol", "openai/gpt-5.5"):
+            with self.subTest(model):
+                before = config.model_rates(model)
+                self.shown(model)
+                config.save_model_price({"model": model})  # nothing was typed
+                self.assertEqual(config.model_rates(model), before)
+                self.assertNotIn(model, self.own())
+        self.assertFalse(config.USER_PRICES_PATH.exists())
+        self.assertTrue(config.model_rates("qwen4-max")["assumed"])
+
+    def test_an_empty_field_keeps_what_it_was_and_zero_is_free(self):
+        config.save_model_price({"model": "gpt-6.3-astra", "input": 9, "output": "", "cache_read": "", "cache_write": None})
+        self.assertEqual(self.rates("gpt-6.3-astra"), (9, 40, 0.4, 10))
+        self.assertEqual(self.rates("gpt-6.3-astra", prompt=300_000), (18, 60, 0.8, 20))  # the long prompt follows
+        config.save_model_price({"model": "gpt-6.3-astra", "cache_read": 0})
+        self.assertEqual(self.rates("gpt-6.3-astra"), (9, 40, 0, 10))
+        self.assertEqual(self.rates("gpt-6.3-astra", prompt=300_000), (18, 60, 0, 20))
+
+    def test_a_new_model_with_empty_cache_fields_is_not_free_there(self):
+        with self.assertRaises(ValueError):
+            config.save_model_price({"model": "brand-new", "output": 2})
+        config.save_model_price({"model": "brand-new", "input": 1, "output": 2, "cache_read": "", "cache_write": ""})
+        self.assertEqual(self.rates("brand-new"), (1, 2, 1, 1))
+        config.save_model_price({"model": "brand-new", "cache_read": 0})
+        self.assertEqual(self.rates("brand-new"), (1, 2, 0, 1))
+
+    def test_only_what_was_typed_is_ones_own(self):
+        """kimi-k3 is priced in yuan: the input goes on following the list and the rate of each day."""
+        self.shown("kimi-k3", output=12.0)
+        for ms, rate in ((at(2026, 1, 5, 3), 7.0230), (at(2026, 12, 28, 3), 6.7017)):
+            self.assertEqual(self.rates("kimi-k3", ms), (round(20 / rate, 9), 12, round(2 / rate, 9), round(20 / rate, 9)))
+        fx = config.model_rates("kimi-k3")["fx"]
+        self.assertEqual((fx["per_usd"], fx["date"]), (6.7017, "2026-12-28"))
+        # and a later list is taken over for the rest
+        table = json.loads(config.PRICES_PATH.read_text(encoding="utf-8"))
+        table["models"]["kimi-k3"]["input"] = 30.0
+        later = self.root / "later.json"
+        later.write_text(json.dumps(table))
+        with mock.patch.object(config, "PRICES_PATH", later), mock.patch.object(config, "_PRICES_SIG", None):
+            config._PRICE_CACHE.clear()
+            self.assertEqual(self.rates("kimi-k3")[:2], (round(30 / 6.7017, 9), 12))
+        config._PRICE_CACHE.clear()
+
+    def test_a_later_change_of_ones_own_leaves_the_earlier_one(self):
+        self.shown("gemini-3.8-flash", output=7.5)  # twice the 3.75 of 2026
+        config.save_model_price({"model": "gemini-3.8-flash", "input": 1.5})
+        self.assertEqual(self.rates("gemini-3.8-flash", at(2026, 12, 1))[:2], (1.5, 7.5))
+        self.assertEqual(self.rates("gemini-3.8-flash", at(2027, 2, 1))[:2], (3.0, 15.0))  # as the list doubles then
+
+    def test_a_change_the_list_learns_of_later_does_not_touch_ones_own_number(self):
+        """The maker halved the input, the user was first to type that, and then the list says so too."""
+        config.save_model_price({"model": "gpt-6.3-astra", "input": 4})
+        table = json.loads(config.PRICES_PATH.read_text(encoding="utf-8"))
+        table["models"]["gpt-6.3-astra"]["changes"] = [{"from": "2026-12-29T00:00:00+00:00", "input": 4.0, "output": 20.0,
+                                                        "long": [{"over": 272000, "input": 8.0, "output": 30.0}]}]
+        later = self.root / "later.json"
+        later.write_text(json.dumps(table))
+        with mock.patch.object(config, "PRICES_PATH", later), mock.patch.object(config, "_PRICES_SIG", None):
+            config._PRICE_CACHE.clear()
+            after = at(2027, 1, 5)
+            self.assertEqual(self.rates("gpt-6.3-astra", after)[:2], (4, 20))  # not halved twice; the output is the list's
+            self.assertEqual(self.rates("gpt-6.3-astra", after, 300_000)[0], 8)
+            # typing another number later moves nothing that was typed before
+            config.save_model_price({"model": "gpt-6.3-astra", "cache_read": 0.1})
+            self.assertEqual(self.rates("gpt-6.3-astra", after)[0], 4)
+            self.assertEqual(self.rates("gpt-6.3-astra", at(2026, 12, 1))[0], 4)
+        config._PRICE_CACHE.clear()
+
+    def test_mixed_own_and_yuan_add_up_the_same_everywhere(self):
+        self.shown("kimi-k3", output=12.0)
+        self.everywhere(
+            (event("jan", "kimi-k3", at(2026, 1, 5, 3), 100_000, output=10_000), 2 / 7.0230 + 0.12),
+            (event("dec", "kimi-k3", at(2026, 12, 28, 3), 100_000, output=10_000), 2 / 6.7017 + 0.12),
+        )
+
+    def test_a_price_saved_by_an_earlier_version_stays_and_can_be_changed(self):
+        old = {"label": "Kimi K3", "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.0}
+        config.USER_PRICES_PATH.write_text(json.dumps({"models": {"kimi-k3": old}}))
+        self.assertEqual(self.rates("kimi-k3", at(2026, 1, 5)), (3, 15, 0.3, 3))
+        config.save_model_price({"model": "kimi-k3", "output": 12})
+        self.assertEqual(self.rates("kimi-k3", at(2026, 1, 5)), (3, 12, 0.3, 3))
+        config.save_model_price({"model": "kimi-k3", "input": 4})
+        self.assertEqual(self.rates("kimi-k3", at(2026, 1, 5)), (4, 12, 0.3, 3))
+
+    def test_what_a_client_says_it_left_is_not_ones_own(self):
+        """A page or an app sends all four, so that a hub of before takes none of them for 0, and names in `kept` those
+        nobody touched. They may be another day's by now."""
+        stale = {"input": 2.5, "output": 14.0, "cache_read": 0.25, "cache_write": 2.5}
+        before = config.model_rates("kimi-k3")
+        config.save_model_price(dict(stale, model="kimi-k3", kept=list(FOUR)))
+        self.assertFalse(config.USER_PRICES_PATH.exists())
+        config.save_model_price(dict(stale, model="kimi-k3", output=12, kept=["input", "cache_read", "cache_write"]))
+        self.assertEqual(set(self.own()["kimi-k3"]["mine"]), {"output"})
+        self.assertEqual(config.model_rates("kimi-k3")["input"], before["input"])
+        config.save_model_price({"model": "kimi-k3", "cache_read": 0, "kept": []})  # typed, and free
+        self.assertEqual(self.rates("kimi-k3")[1:3], (12, 0))
+        # a new model with its cache fields empty: they are sent as the input, for a hub that would take none for 0
+        config.save_model_price({"model": "brand-new", "input": 1, "output": 2, "cache_read": 1, "cache_write": 1,
+                                 "kept": ["cache_read", "cache_write"]})
+        self.assertNotIn("cache_read", self.own()["brand-new"])
+        config.save_model_price({"model": "brand-new", "input": 3})
+        self.assertEqual(self.rates("brand-new"), (3, 2, 3, 3))
+
+    def change_as_an_earlier_version(self, model, **change):
+        """2.7.2 takes the entry as it is, writes over the numbers and leaves the rest of it, `mine` too."""
+        override = json.loads(config.USER_PRICES_PATH.read_text())
+        override["models"][model].update(change)
+        config.USER_PRICES_PATH.write_text(json.dumps(override))
+
+    def test_a_price_changed_after_going_back_stays_changed(self):
+        config.save_model_price({"model": "kimi-k3", "output": 12})
+        self.change_as_an_earlier_version("kimi-k3", output=9.0)
+        self.assertEqual(self.rates("kimi-k3", at(2026, 1, 5))[1], 9)  # the whole entry is the user's, as then
+        self.assertEqual(self.rates("kimi-k3", at(2026, 1, 5))[0], round(20 / 6.7017, 9))
+        config.save_model_price({"model": "kimi-k3", "input": 4})
+        self.assertEqual(self.rates("kimi-k3", at(2026, 1, 5))[:2], (4, 9))
+        self.change_as_an_earlier_version("kimi-k3", cache_read=0.0)
+        self.assertEqual(self.rates("kimi-k3")[:3], (4, 9, 0))
+        config.save_model_price({"model": "kimi-k3", "output": 8})
+        self.assertEqual(self.rates("kimi-k3")[:3], (4, 8, 0))
+
+    def test_what_is_written_for_an_earlier_version_has_the_long_prompts_and_other_days(self):
+        config.save_model_price({"model": "gpt-6.3-astra", "input": 4})
+        config.save_model_price({"model": "gemini-3.8-flash", "output": 7.5})
+        config.save_model_price({"model": "kimi-k3", "output": 12})
+        config.save_model_price({"model": "qwen3.7-max", "input": 5})
+        for model in ("gpt-6.3-astra", "gemini-3.8-flash", "kimi-k3", "qwen3.7-max"):
+            entry = self.own()[model]
+            alone = {key: value for key, value in entry.items() if key not in ("mine", "of", "under", "wrote")}
+            for ms in (at(2026, 9, 25), at(2026, 12, 28, 2), at(2027, 3, 5)):
+                for prompt, speed, wrote in itertools.product((0, 300_000), ("", "fast"), (False, True)):
+                    new = config.price_for(model, prompt, ms, speed, wrote=wrote)
+                    old = config._rates(alone, prompt, ms, speed, False, wrote)
+                    # a price in yuan was converted at one rate then: that of the day it was saved
+                    day = ms if model != "kimi-k3" else at(2026, 12, 28, 2)
+                    if day != ms:
+                        new = config.price_for(model, prompt, day, speed, wrote=wrote)
+                    for key in config.RATE_KEYS:
+                        self.assertAlmostEqual(old[key], new[key], places=9, msg=(model, ms, prompt, speed, wrote, key))
+
+    def test_an_earlier_version_still_finds_the_numbers_after_going_back(self):
+        config.save_model_price({"model": "kimi-k3", "output": 12})
+        entry = self.own()["kimi-k3"]
+        self.assertEqual((round(entry["input"], 6), entry["output"], round(entry["cache_read"], 6)),
+                         (round(20 / 6.7017, 6), 12, round(2 / 6.7017, 6)))
+        # Where long prompts stopped being dearer on some day, that is said too: a step there was would go on.
+        for model in ("claude-sonnet-4-6", "claude-opus-4-6"):
+            config.save_model_price({"model": model, "output": 30})
+            entry = self.own()[model]
+            self.assertEqual((bool(entry["long"]), entry["changes"][-1]["long"]), (True, []), model)
+
+
+class TestAHalfWrittenFile(Scratch):
+    def price(self, model):
+        found = config.price_for(model)
+        return found and found["input"]
+
+    def test_the_last_whole_file_of_ones_own_stays(self):
+        config.save_model_price({"model": "gpt-6.3-astra", "input": 12})
+        for broken in ('{"models":', "[1]", '{"models": []}', '{"models": {"gpt-6.3-astra": 5}}'):
+            with self.subTest(broken):
+                config.USER_PRICES_PATH.write_text(broken)
+                self.assertEqual(self.price("gpt-6.3-astra"), 12)
+        config.USER_PRICES_PATH.write_text(json.dumps({"models": {"gpt-6.3-astra": {"input": 4, "output": 30}}}))
+        self.assertEqual(self.price("gpt-6.3-astra"), 4)
+        config.USER_PRICES_PATH.unlink()  # taken away on purpose
+        self.assertEqual(self.price("gpt-6.3-astra"), 8)
+
+    def test_a_file_that_was_never_whole_is_not_written_over(self):
+        config.USER_PRICES_PATH.write_text('{"models": {"a": {"input"')
+        with self.assertRaises(ValueError):
+            config.save_model_price({"model": "gpt-6.3-astra", "input": 12})
+        self.assertEqual(config.USER_PRICES_PATH.read_text(), '{"models": {"a": {"input"')
+
+    def test_the_last_whole_price_list_stays(self):
+        path = self.root / "base.json"
+        path.write_text(json.dumps({"models": {"a": {"input": 1, "output": 2}}}))
+        with mock.patch.object(config, "PRICES_PATH", path), mock.patch.object(config, "_PRICES_SIG", None):
+            override = {"models": {"b": {"input": 3, "output": 4}}}
+            with mock.patch.object(config, "_HUB_PRICES", None):
+                config.use_hub_prices(override)
+                for broken in ('{"models":', "{}", '{"models": {"a": {"input": "x"}}}'):
+                    path.write_text(broken)
+                    config.use_hub_prices(override)
+                    self.assertEqual((self.price("a"), self.price("b")), (1, 3), broken)
+                path.write_text(json.dumps({"models": {"a": {"input": 5, "output": 6}}}))
+                config.use_hub_prices(override)
+                self.assertEqual((self.price("a"), self.price("b")), (5, 3))
+        config._PRICES_SIG = None
+        config._PRICE_CACHE.clear()
+
+
+class TestAPriceListWithAMistake(Scratch):
+    def test_the_one_that_ships_is_taken(self):
+        config._check_prices(json.loads(config.PRICES_PATH.read_text(encoding="utf-8")), whole_list=True)
+
+    def test_one_wrong_number_anywhere_and_the_last_list_stays(self):
+        good = {"fx": {"CNY": {"days": {"2026-12": {"28": 6.7}}}}, "models": {
+            "a": {"input": 1, "output": 2, "cache_read": 0.1, "fast": 2,
+                  "long": [{"over": 100, "input": 2, "output": 4}],
+                  "changes": [{"from": "2026-01-01T00:00:00+00:00", "input": 1, "long": [{"over": 100, "input": 2}]}]},
+            "b": {"currency": "CNY", "input": 67, "output": 134}}}
+
+        def broken(change):
+            data = json.loads(json.dumps(good))
+            change(data, data["models"]["a"], data["models"]["b"])
+            return data
+
+        mistakes = {
+            "no output": lambda d, a, b: a.pop("output"),
+            "no input": lambda d, a, b: b.pop("input"),
+            "a text": lambda d, a, b: a.update(cache_read="0.1"),
+            "less than nothing": lambda d, a, b: a.update(output=-2),
+            "no number": lambda d, a, b: a.update(input=float("nan")),
+            "a speed": lambda d, a, b: a.update(fast="2"),
+            "a long step": lambda d, a, b: a["long"][0].update(output=-1),
+            "a step over nothing": lambda d, a, b: a["long"][0].pop("over"),
+            "a change": lambda d, a, b: a["changes"][0].update(input=None),
+            "a change without its day": lambda d, a, b: a["changes"][0].pop("from"),
+            "a day that is none": lambda d, a, b: a["changes"][0].update({"from": "soon"}),
+            "a long step of a change": lambda d, a, b: a["changes"][0]["long"][0].update(input=float("inf")),
+            "an unknown currency": lambda d, a, b: b.update(currency="EUR"),
+            "a rate far off": lambda d, a, b: d["fx"]["CNY"]["days"]["2026-12"].update({"28": 67.0}),
+            "a rate that is none": lambda d, a, b: d["fx"]["CNY"]["days"]["2026-12"].update({"28": "6.7"}),
+            "a date that is none": lambda d, a, b: d["fx"]["CNY"]["days"].update({"2026-13": {"01": 6.7}}),
+            "one rate far off": lambda d, a, b: d["fx"].update(CNY={"per_usd": 0}),
+        }
+        path = self.root / "list.json"
+        path.write_text(json.dumps(good))
+        with mock.patch.object(config, "PRICES_PATH", path), mock.patch.object(config, "_PRICES_SIG", None):
+            config._PRICE_CACHE.clear()
+            self.assertEqual(config.price_for("a", at=at(2026, 12, 29))["input"], 1)
+            for why, change in mistakes.items():
+                path.write_text(json.dumps(broken(change)) + " " * len(why))
+                with self.subTest(why), mock.patch("sys.stderr", new_callable=io.StringIO) as said:
+                    for _ in range(3):
+                        self.assertEqual(config.price_for("a", at=at(2026, 12, 29))["input"], 1)
+                    self.assertAlmostEqual(config.price_for("b", at=at(2026, 12, 29))["input"], 10)
+                    self.assertEqual(said.getvalue().count("list.json"), 1, said.getvalue())  # said once
+            path.write_text(json.dumps(broken(lambda d, a, b: a.update(input=5, changes=[]))))
+            self.assertEqual(config.price_for("a", at=at(2026, 12, 29))["input"], 5)
+        config._PRICES_SIG = None
+        config._PRICE_CACHE.clear()
+
+
+class TestAChangeWithinAnHour(Scratch):
+    def test_the_hours_of_the_hub_add_up_to_the_calls(self):
+        config.USER_PRICES_PATH.write_text(json.dumps({"models": {"demo": {"input": 1, "output": 1, "changes": [
+            {"from": "2026-11-02T12:30:00+00:00", "input": 3}]}}}))
+        self.everywhere((event("early", "demo", at(2026, 11, 2, 12, 10), 100_000), 0.1),
+                        (event("late", "demo", at(2026, 11, 2, 12, 40), 100_000), 0.3))
+        # a call that comes later redoes the whole hour
+        with self.conn:
+            hub.store_events(self.conn, [(event("more", "demo", at(2026, 11, 2, 12, 20), 100_000), 1)], "laptop")
+        overview = analytics.build_overview(self.conn, {"range": ["all"]}, hourly=True)
+        self.assertAlmostEqual(overview["totals"]["cost"], 0.5, places=9)
+
+
+PAGE = """<table class="list" id="InfoTable"><tr><th>日期</th>\n <th><!-- x -->\n 美元</th><th>欧元</th></tr>
+%s</table>"""
+
+
+class TestUpdatingTheRates(unittest.TestCase):
+    """contrib/update_rates.py, with pages as the public query answers, and none of it fetched."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("update_rates", config.ROOT / "contrib/update_rates.py")
+        self.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.script)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "prices.json"
+        self.before = ('{\n  "fx": {\n    "CNY": {\n      "read": "2026-12-28",\n      "days": {\n'
+                       '        "2026-12": {"28": 6.7017}\n      }\n    }\n  },\n  "models": {"x": {"days": "kept"}}\n}\n')
+        self.path.write_text(self.before)
+
+    def update(self, *rows):
+        asked = []
+
+        def get(url):
+            asked.append(url)
+            return PAGE % "".join("<tr><td>%s</td><td>%s</td><td>714.13</td></tr>" % row for row in rows)
+
+        added = self.script.update(self.path, get, dt.date(2027, 1, 4))
+        self.assertEqual(asked, [self.script.PAGE % ("2026-12-28", "2027-01-04")])  # nothing but two dates
+        return added
+
+    def test_new_days_are_added_and_nothing_else_changes(self):
+        added = self.update(("2027-01-04", "669.5"), ("2026-12-29", "670.02"), ("2026-12-28", "670.17"))
+        self.assertEqual(added, ["2026-12-29", "2027-01-04"])
+        data = json.loads(self.path.read_text())
+        self.assertEqual(data["fx"]["CNY"]["days"], {"2026-12": {"28": 6.7017, "29": 6.7002}, "2027-01": {"04": 6.695}})
+        self.assertEqual((data["fx"]["CNY"]["read"], data["models"]["x"]["days"]), ("2027-01-04", "kept"))
+
+    def test_nothing_new_leaves_the_file(self):
+        self.assertEqual(self.update(("2026-12-28", "670.17")), [])
+        self.assertEqual(self.path.read_text(), self.before)
+
+    def test_what_looks_wrong_stops_and_leaves_the_file(self):
+        last = ("2026-12-28", "670.17")
+        for why, rows in (
+            ("the last day is missing", [("2026-12-29", "670.02")]),
+            ("a day changed", [("2026-12-28", "671.0")]),
+            ("for one dollar, not a hundred", [last, ("2026-12-29", "6.7002")]),
+            ("a jump", [last, ("2026-12-29", "690.0")]),
+            ("a day to come", [last, ("2027-02-01", "670.0")]),
+            ("no number", [last, ("2026-12-29", "---")]),
+        ):
+            with self.subTest(why), self.assertRaises(ValueError):
+                self.update(*rows)
+            self.assertEqual(self.path.read_text(), self.before)
+        with self.assertRaises(ValueError):
+            self.script.update(self.path, lambda url: "<html>log in first</html>", dt.date(2027, 1, 4))
+        self.assertEqual(self.path.read_text(), self.before)
+
+    def test_it_reads_and_rewrites_the_file_that_is_shipped(self):
+        text = config.PRICES_PATH.read_text(encoding="utf-8")
+        fx = json.loads(text)["fx"]["CNY"]
+        self.assertEqual(self.script.written(text, self.script.known(fx), dt.date.fromisoformat(fx["read"])), text)
 
 
 if __name__ == "__main__":

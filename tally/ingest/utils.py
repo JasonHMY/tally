@@ -1,15 +1,17 @@
 """Shared ingestion utilities."""
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from ..db import MAX_TIME_MS, MAX_TOKENS, amount, insert_events
+from ..db import MAX_TIME_MS, MAX_TOKENS, _count, amount, insert_events
 
 DSBOT_TEMP_MARKERS = (
     "dsb-cc-",
@@ -132,6 +134,26 @@ class LineScan:
                         self.head = [size, self._digest(handle.read(size))]
 
 
+class Pace:
+    """When a reader of many logs commits: as soon as there is a call to be seen, and from then on once a second. Not after each
+    file, for there may be thousands, nor after so many of them: a hundred can be a gigabyte. Only between two files, with
+    everything that has to be known to go on from there."""
+
+    EVERY = 1.0
+    clock = staticmethod(time.monotonic)
+
+    def __init__(self):
+        self.last, self.shown = self.clock(), False
+
+    def due(self, found):
+        """found: whether the file that was just read had any call."""
+        now = self.clock()
+        if not (found and not self.shown) and now - self.last < self.EVERY:
+            return False
+        self.last, self.shown = now, self.shown or bool(found)
+        return True
+
+
 def open_log(path, state, fresh):
     """(state, lines) to go on with `path`: what was carried over, or `fresh` when it is new or was rewritten.
 
@@ -148,7 +170,7 @@ def json_object(raw):
     """The JSON object in `raw`, or None for anything else."""
     try:
         obj = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # no JSON, or nested deeper than it can be read
         return None
     return obj if isinstance(obj, dict) else None
 
@@ -168,6 +190,90 @@ MAX_JSON_BYTES = 64 * 1024 * 1024
 
 # What a number that is not one raises, in int() or in a place that expects a dict: the row is left out, no other.
 BAD_ROW = (TypeError, ValueError, OverflowError, AttributeError)
+
+
+class BadRecord(ValueError):
+    """What a check of a log's record raises. Only the functions below raise it: any other error is a fault of Tally's."""
+
+
+@contextlib.contextmanager
+def one_record(conn, source):
+    """Around the reading of one complete record, before anything is added up or remembered for it: what a check finds
+    that no tool can have leaves out that record alone, and is counted for the log (see `ensure_fresh`). Every other
+    error goes on: the whole reader is taken back, reported as failed and read again, so nothing is lost to a fault."""
+    try:
+        yield
+    except BadRecord:
+        conn.execute("INSERT INTO meta (k, v) VALUES (?, 1) ON CONFLICT(k) DO UPDATE SET v = v + 1",
+                     ("bad_records:" + source,))
+
+
+def token_count(value):
+    """A token count as written: nothing is 0, and what no counter can have ("n/a", -1, 1.5, 10**13) is a bad record."""
+    try:
+        return _count(value)
+    except (TypeError, ValueError, OverflowError):
+        raise BadRecord("not a token count") from None
+
+
+def stated_total(value):
+    """A record's total of its own counters, which only says how to read them: one that is no count says nothing."""
+    try:
+        return _count(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def whole(value):
+    """A whole number that is no token count, such as a time in milliseconds."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        raise BadRecord("not a number") from None
+
+
+def moment(value):
+    """A record's time in ms, 0 where it states none. One no call can have is a bad record."""
+    ms = iso_ms(value)
+    if not 0 <= ms < MAX_TIME_MS:
+        raise BadRecord("not a time")
+    return ms
+
+
+def timed(event):
+    """A row of `db.make_event` that is one: without a time or with a number it cannot have, the record is bad."""
+    if not event[9]:
+        raise BadRecord("not a call")
+    return event
+
+
+def nested(value):
+    """An object inside a record: None (also: not there) is an empty one, anything else but an object is a bad record."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise BadRecord("not an object")
+    return value
+
+
+def text_of(value):
+    """A name or an id, written as text or as a number. "" for what is neither: an object, a list, text with half a
+    character in it that no database takes."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return ""
+        return value
+    return str(value) if isinstance(value, (int, float)) and value else ""
+
+
+def name_of(value):
+    """`text_of` for what says whose call it is: something there that is no name makes the record bad."""
+    name = text_of(value)
+    if value and not name:
+        raise BadRecord("not a name")
+    return name
 
 
 def read_json(path):
@@ -285,10 +391,12 @@ def count_session(conn, prefix, total, cost, row, turns, unnamed):
     insert_events(conn, [(*t[:15], have[t[0]][5], *t[16:]) if t[0] in have else t for t in turns])
 
 
-def take_back_renamed(conn, rows):
+def take_back_renamed(conn, rows, own=None):
     """rows: the calls of a log read from its start. A call new among them, where the same session counts another id
     with the same time and numbers that the log no longer shows, is that one under another id: the log has given it an
-    id since, or Tally knows it another way than before. Nothing else is taken back for being gone from a log."""
+    id since, or Tally knows it another way than before. Nothing else is taken back for being gone from a log.
+
+    own(id): whether an id holds the log's own name of its entry. Two that do are two calls, whatever else is alike."""
     shown = {r[0] for r in rows}
     for r in rows:
         if conn.execute("SELECT 1 FROM events WHERE id=? AND calls>0", (r[0],)).fetchone():
@@ -296,7 +404,7 @@ def take_back_renamed(conn, rows):
         old = conn.execute(
             "SELECT id FROM events WHERE time=? AND +source=? AND +session=? AND input=? AND cache_read=? "
             "AND cache_write=? AND output=? AND calls>0", (r[9], r[1], r[2], r[10], r[11], r[12], r[14])).fetchall()
-        gone = [key for (key,) in old if key not in shown]
+        gone = [key for (key,) in old if key not in shown and not (own and own(r[0]) and own(key))]
         if gone:
             conn.execute("DELETE FROM events WHERE id=?", (gone[0],))
 
@@ -307,7 +415,10 @@ def parse_file_uri(uri):
     if not raw:
         return ""
     if raw.startswith("file://"):
-        parsed = urlparse(raw)
+        try:
+            parsed = urlparse(raw)
+        except ValueError:  # brackets that hold no address: no project then
+            return ""
         path = unquote(parsed.path or "")
         if _WIN_DRIVE_URI_RE.match(path):
             path = path[1:]

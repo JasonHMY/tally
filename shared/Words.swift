@@ -10,6 +10,9 @@ let numbers = Numbers(language: Bundle.main.preferredLocalizations.first ?? "en"
 enum Words {
     static func company(_ id: String) -> String { ["anthropic": "Anthropic", "openai": "OpenAI", "google": "Google", "xai": "xAI"][id] ?? t("Others") }
 
+    /// As in the app and on the page: with a plus when some of it has no price, and in words when all of it has none.
+    static func cost(_ sum: Double, unpriced: Double) -> String { unpriced > 0 && sum == 0 ? t("No price") : numbers.money(sum) + (unpriced > 0 ? "+" : "") }
+
     /// Which day of the week a day like 2026-12-28 is. Monday is 0.
     static func weekday(_ key: String) -> Int {
         var calendar = Foundation.Calendar(identifier: .gregorian)

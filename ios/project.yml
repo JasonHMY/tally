@@ -16,13 +16,15 @@ settings:
     "TALLY_GROUP[sdk=macosx*]": $(DEVELOPMENT_TEAM).com.jasonhmy.tally
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: NO
+    # Where the usage data goes (docs/privacy.md). Empty here, so that a build of one's own sends nothing.
+    TALLY_REPORT: ""
 targets:
   Tally:
     type: application
     platform: iOS
-    sources: [App.swift, Address.swift, ../app, ../shared, { path: ../contrib/icon/Tally.icon, buildPhase: resources }, { path: ../web/icon-512.png, buildPhase: resources }]
+    sources: [App.swift, Address.swift, ../app, ../shared, { path: ../contrib/icon/Tally.icon, buildPhase: resources }, { path: ../web/icon-512.png, buildPhase: resources }, { path: ../prices.json, buildPhase: resources }, { path: ../reports/report-list.json, buildPhase: resources }, { path: PrivacyInfo.xcprivacy, buildPhase: resources }]
     dependencies: [{ target: TallyWidgets }]
-    info: { path: build/App.plist, properties: { CFBundleDisplayName: Tally, CFBundleLocalizations: [en, zh-Hans, zh-Hant, ja, ko, es, fr, de, pt-BR, ru], CFBundleShortVersionString: $(MARKETING_VERSION), CFBundleVersion: $(CURRENT_PROJECT_VERSION), TallyGroup: $(TALLY_GROUP), TallyAddress: $(TALLY_ADDRESS), CFBundleURLTypes: [{ CFBundleURLName: com.jasonhmy.tally, CFBundleURLSchemes: [tally] }], NSAppTransportSecurity: { NSAllowsLocalNetworking: true }, UILaunchScreen: {}, UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false }, UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight], "UISupportedInterfaceOrientations~ipad": [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight] } }
+    info: { path: build/App.plist, properties: { CFBundleDisplayName: Tally, CFBundleLocalizations: [en, zh-Hans, zh-Hant, ja, ko, es, fr, de, pt-BR, ru], CFBundleShortVersionString: $(MARKETING_VERSION), CFBundleVersion: $(CURRENT_PROJECT_VERSION), TallyGroup: $(TALLY_GROUP), TallyAddress: $(TALLY_ADDRESS), TallyReport: $(TALLY_REPORT), CFBundleURLTypes: [{ CFBundleURLName: com.jasonhmy.tally, CFBundleURLSchemes: [tally] }], NSAppTransportSecurity: { NSAllowsLocalNetworking: true }, CADisableMinimumFrameDurationOnPhone: true, UILaunchScreen: {}, UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false }, UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight], "UISupportedInterfaceOrientations~ipad": [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight] } }
     entitlements: { path: build/App.entitlements, properties: { com.apple.security.application-groups: [$(TALLY_GROUP)] } }
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.jasonhmy.tally

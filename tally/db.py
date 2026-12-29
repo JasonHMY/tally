@@ -51,11 +51,26 @@ MAX_EVENT_DURATION_MS = 86_400_000  # 24h upper bound to guard against corrupt t
 MAX_TOKENS, MAX_COST = 10**12, 10**6  # what the hub takes (hub.valid_event)
 MAX_TIME_MS = 10**14
 
-# sessions.dirty: 0 sent, 1 due, 2 refused. Or due, and a name was taken back: the hub is told to drop its own.
+# sessions.dirty: 0 sent, 1 due, 2 refused. Or due, and a name was taken back, so that the hub is told to drop its own:
+# 4 the title, 5 the project folder, 6 both. Each waits until the hub has answered or the name is there again.
 TAKEN_BACK = {"title": 4, "project": 5}
+BOTH_BACK = 6
 NO_NAME = " "  # what such a name goes out as: an empty one never wipes what the hub has
+
+
+def waits(column):
+    """SQL: this name of the session waits to be taken back."""
+    return "dirty IN (%d,%d)" % (TAKEN_BACK[column], BOTH_BACK)
+
+
+def state_of(title, project):
+    """SQL: sessions.dirty of a due row, from the conditions under which its names wait to be taken back."""
+    return "CASE WHEN (%s) AND (%s) THEN %d WHEN %s THEN %d WHEN %s THEN %d ELSE 1 END" % (
+        title, project, BOTH_BACK, title, TAKEN_BACK["title"], project, TAKEN_BACK["project"])
+
+
 SENT_SESSION = "source, id, %s, %s" % tuple(
-    "CASE WHEN dirty=%d AND %s='' THEN ' ' ELSE %s END" % (due, column, column) for column, due in TAKEN_BACK.items())
+    "CASE WHEN %s AND %s='' THEN ' ' ELSE %s END" % (waits(column), column, column) for column in TAKEN_BACK)
 # Up to 2.4.2 these could hold what was typed: a title made of the first message, a folder found in a message's text.
 UNTRUSTED = {
     "title": ("kimi", "gemini_cli", "qwen_code", "opencode", "copilot"),
@@ -145,20 +160,41 @@ def init_db(db_path=None, keep=False):
             if name not in known:
                 conn.execute("ALTER TABLE events ADD COLUMN %s INTEGER NOT NULL DEFAULT %d" % (name, default))
     if not keep and current_ver == SCHEMA_VERSION:
-        # Only local caches re-normalize data behind the collector's back.
-        rows = conn.execute("SELECT DISTINCT model, provider FROM events").fetchall()
-        for raw_model, raw_provider in rows:
-            norm = canonical_model(raw_model)
-            true_prov = infer_provider(norm, fallback=raw_provider)
-            if norm != raw_model or true_prov != raw_provider:
-                conn.execute(
-                    "UPDATE events SET model=?, provider=?, dirty=1 WHERE model=? AND provider=?",
-                    (norm, true_prov, raw_model, raw_provider),
-                )
+        _after_an_older_version(conn)
+        _renormalize(conn)
     if not keep:
         forget_released_names(conn)
     conn.commit()
     conn.close()
+
+
+def _after_an_older_version(conn):
+    """A version from before `sent_here` counts its requests to the hub in `sent` alone. Where the two differ, one has sent
+    since this one last did, or this one never has: what was noted as gone through, or as told to the hub, no longer
+    holds. Once for each time."""
+    changed = conn.execute(
+        "INSERT OR REPLACE INTO meta (k, v) SELECT 'sent_here', v FROM meta "
+        "WHERE k='sent' AND v IS NOT (SELECT v FROM meta WHERE k='sent_here')")
+    if changed.rowcount > 0:
+        conn.execute("DELETE FROM meta WHERE k IN ('limits_said', 'normalized')")
+
+
+def _renormalize(conn):
+    """Bring what an older version or price list called a model up to date. Only local caches do this behind the
+    collector's back. It goes through the whole table, so only when the rules are not those of the last time."""
+    rules = json.dumps([_cfg.VERSION, *(
+        [str(path), _cfg._file_sig(path)] for path in (Path(_cfg.__file__), _cfg.PRICES_PATH, _cfg.USER_PRICES_PATH))])
+    if conn.execute("SELECT 1 FROM meta WHERE k='normalized' AND v=?", (rules,)).fetchone():
+        return
+    for raw_model, raw_provider in conn.execute("SELECT DISTINCT model, provider FROM events").fetchall():
+        norm = canonical_model(raw_model)
+        true_prov = infer_provider(norm, fallback=raw_provider)
+        if norm != raw_model or true_prov != raw_provider:
+            conn.execute(
+                "UPDATE events SET model=?, provider=?, dirty=1 WHERE model=? AND provider=?",
+                (norm, true_prov, raw_model, raw_provider),
+            )
+    meta_set(conn, "normalized", rules)
 
 
 def open_db(db_path=None):
@@ -232,8 +268,8 @@ def upsert_sessions(conn, rows):
             "ON CONFLICT(source, id) DO UPDATE SET "
             "title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE title END, "
             "project = CASE WHEN excluded.project <> '' THEN excluded.project ELSE project END, "
-            "dirty = CASE WHEN dirty = 4 AND excluded.title = '' THEN 4 "
-            "WHEN dirty = 5 AND excluded.project = '' THEN 5 ELSE 1 END "
+            "dirty = " + state_of(waits("title") + " AND excluded.title = ''",
+                                  waits("project") + " AND excluded.project = ''") + " "
             "WHERE (excluded.title <> '' AND excluded.title <> title) "
             "OR (excluded.project <> '' AND excluded.project <> project)",
             cleaned,
@@ -242,8 +278,9 @@ def upsert_sessions(conn, rows):
 
 def take_back(conn, column, where, params=()):
     """Empty the title or project of sessions, here and then at the hub."""
-    conn.execute("UPDATE sessions SET %s='', dirty=%d WHERE %s<>'' AND %s" % (column, TAKEN_BACK[column], column, where),
-                 params)
+    other, = set(TAKEN_BACK) - {column}
+    conn.execute("UPDATE sessions SET %s='', dirty=CASE WHEN %s THEN %d ELSE %d END WHERE %s<>'' AND %s" % (
+        column, waits(other), BOTH_BACK, TAKEN_BACK[column], column, where), params)
 
 
 def forget_released_names(conn):
@@ -501,7 +538,11 @@ def _open_ro(path, timeout):
 
 
 def readonly_sqlite(path, timeout=5):
+    """Another tool's database, to be read only. Tally's own are opened with `open_db`."""
     conn = _open_ro(path, timeout)
+    # Another tool's text may hold bytes that are no UTF-8, or half a character from a JSON escape. They are replaced:
+    # the default raises, and one such value would stop all that is read from the database.
+    conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
     conn.row_factory = sqlite3.Row
     return conn
 

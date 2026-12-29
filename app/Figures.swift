@@ -1,5 +1,10 @@
 import Foundation
 
+extension Sum {
+    /// An amount with a "+" behind it: some of the usage has no price.
+    var isShort: Bool { cost != 0 && unpriced > 0 }
+}
+
 /// What a model, a company or a stretch of time can be measured by.
 enum Figure: String, CaseIterable, Identifiable, Hashable {
     case cost, tokens, speed, first, calls, hit, output, read, write, fresh
@@ -27,6 +32,12 @@ enum Figure: String, CaseIterable, Identifiable, Hashable {
     }
 
     func show(_ n: Double) -> Amount {
+        var amount = text(n)
+        amount.size = n
+        return amount
+    }
+
+    private func text(_ n: Double) -> Amount {
         switch self {
         case .cost: Amount(text: numbers.money(n))
         case .tokens, .output, .read, .write, .fresh: numbers.count(n)
@@ -39,7 +50,7 @@ enum Figure: String, CaseIterable, Identifiable, Hashable {
 
     /// As it stands in a table. A cost has models without a price in it, or is nothing because it is free.
     func show(_ x: Sum) -> Amount? {
-        if self == .cost { return x.isEmpty ? nil : Amount(text: money(x)) }
+        if self == .cost { return x.isEmpty ? nil : Amount(text: money(x), size: x.cost) }
         return x.isEmpty ? nil : of(x).map(show)
     }
 
@@ -49,6 +60,32 @@ enum Figure: String, CaseIterable, Identifiable, Hashable {
         guard let x = of(a), let y = of(b) else { return of(a) != nil && of(b) == nil }
         if self == .speed, a.waits != b.waits { return b.waits }
         return flipped != (self == .first) ? x < y : x > y
+    }
+}
+
+/// Why a number does not look like the others.
+enum Mark {
+    case plain
+    case quiet // nobody can put that right
+    case waits // a speed with the waiting in it, which is not to be compared with the others
+    case warns // somebody can put it right, or has to know
+    var words: String { self == .waits ? say("times.whole") : "" }
+}
+
+extension Figure {
+    func mark(_ x: Sum) -> Mark {
+        switch self {
+        case .speed where x.waits && show(x) != nil: .waits
+        case .cost where x.cost == 0 && x.unpriced > 0: x.nameless == x.unpriced ? .quiet : .warns
+        default: .plain
+        }
+    }
+    /// For those who only hear it.
+    func said(_ x: Sum) -> String { listed([show(x)?.whole ?? "–", mark(x).words].filter { !$0.isEmpty }) }
+
+    /// All there is to say of one thing, but the figure that is large already. On the pages behind the cache its parts as well.
+    static func others(_ key: String, but picked: Figure) -> [Figure] {
+        [.tokens, .cost, .speed, .first, .hit, .read, .write, .fresh, .output, .calls].filter { $0 != picked && (key == "cache" || ![.read, .write, .fresh].contains($0)) }
     }
 }
 
@@ -71,6 +108,8 @@ extension Calls.Call {
 extension Of where Who == Overview.Model {
     /// Some of its calls can have come with a price and others not.
     var lacksPrice: Bool { !who.priced || sum.unpriced > 0 }
+    /// Its amount rests on a price that was only assumed.
+    var isGuess: Bool { if case .guess = who.rates?["assumed"], !who.reported_cost { true } else { false } }
     /// And somebody can set one.
     var wantsPrice: Bool { who.id != ModelName.none && lacksPrice }
 }
@@ -106,10 +145,13 @@ struct Plot {
     static let slots = ["anthropic", "openai", "google", "xai", "other"]
     struct Series: Identifiable { var id: String, name: String, sums: [Sum], values: [Double?] }
     var unit: String, bars: [Bar], series: [Series], figure: Figure
+    /// Where the first bar stands in time, in hours, days, weeks or months: the same day has the same place, however many are shown with it.
+    var start: Int
 
     init(_ data: Overview, _ figure: Figure, of models: [Of<Overview.Model>]) {
         let (unit, bars) = fold(data)
         (self.unit, self.bars, self.figure) = (unit, bars, figure)
+        start = bars.last.map { Self.place($0.id, unit) - bars.count + 1 } ?? 0 // from the end, for a day when the clocks change has no 24 hours
         series = Self.slots.compactMap { slot in
             let own = models.filter { (Self.slots.contains($0.provider) ? $0.provider : "other") == slot }
             guard !own.isEmpty else { return nil }
@@ -133,6 +175,17 @@ struct Plot {
         let rows = rows(i)
         return rows.isEmpty ? say("chart.none") : listed(rows.map { $0.name + " " + ($0.amount?.whole ?? "–") })
     }
+
+    private static func place(_ key: String, _ unit: String) -> Int {
+        let day = Int(((try? Date(key.prefix(10) + "T00:00:00Z", strategy: .iso8601)) ?? .distantPast).timeIntervalSince1970 / 86_400)
+        return switch unit {
+        case "hour": day * 24 + (Int(key.dropFirst(11).prefix(2)) ?? 0)
+        case "week": (day + 3) / 7 // they begin on Mondays, and 1970 on a Thursday
+        case "month": (Int(key.prefix(4)) ?? 0) * 12 + (Int(key.dropFirst(5).prefix(2)) ?? 0)
+        default: day
+        }
+    }
+    var places: Range<Int> { start..<start + bars.count }
 
     var isEmpty: Bool { !series.contains { $0.values.contains { $0 != nil && (figure == .hit || $0! > 0) } } }
     func at(_ bar: String) -> Int? { bars.firstIndex { $0.id == bar } }

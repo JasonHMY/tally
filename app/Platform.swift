@@ -46,6 +46,29 @@ extension Color {
     #endif
 }
 
+#if os(iOS)
+/// By itself the system shows a bar only while a finger rests on it. After a tap it stays, until the next one.
+private struct Taps: ViewModifier {
+    @Binding var place: Double?
+    @State private var tapped: CGPoint?
+
+    func body(content: Content) -> some View {
+        content.chartXSelection(value: $place)
+            .chartOverlay { chart in
+                GeometryReader { room in
+                    Color.clear.allowsHitTesting(false).onChange(of: tapped) {
+                        guard let point = tapped, let plot = chart.plotFrame.map({ room[$0] }) else { return }
+                        tapped = nil
+                        let there = plot.contains(point) ? chart.value(atX: point.x - plot.minX, as: Double.self) : nil
+                        place = there?.rounded(.down) == place?.rounded(.down) ? nil : there
+                    }
+                }
+            }
+            .simultaneousGesture(SpatialTapGesture().onEnded { tapped = $0.location })
+    }
+}
+#endif
+
 extension View {
     /// A button that is a whole row. A Mac would draw the button around it.
     @ViewBuilder func wholeRow() -> some View {
@@ -57,26 +80,26 @@ extension View {
     }
 
     /// Which bar of a chart is looked at: the one under the finger, or under the pointer without pressing.
-    func looks(at bar: Binding<String?>) -> some View {
+    func looks(at place: Binding<Double?>) -> some View {
         #if os(macOS)
         chartOverlay { chart in
             GeometryReader { room in
                 Color.clear.contentShape(.rect).onContinuousHover { phase in
-                    guard case .active(let point) = phase, let plot = chart.plotFrame.map({ room[$0] }), plot.contains(point) else { return bar.wrappedValue = nil }
-                    bar.wrappedValue = chart.value(atX: point.x - plot.minX, as: String.self)
+                    guard case .active(let point) = phase, let plot = chart.plotFrame.map({ room[$0] }), plot.contains(point) else { return place.wrappedValue = nil }
+                    place.wrappedValue = chart.value(atX: point.x - plot.minX, as: Double.self)
                 }
             }
         }
         #else
-        chartXSelection(value: bar)
+        modifier(Taps(place: place))
         #endif
     }
 
-    @ViewBuilder func smallTitle() -> some View {
+    @ViewBuilder func title(isLarge: Bool) -> some View {
         #if os(macOS)
         self
         #else
-        navigationBarTitleDisplayMode(.inline)
+        navigationBarTitleDisplayMode(isLarge ? .large : .inline)
         #endif
     }
 

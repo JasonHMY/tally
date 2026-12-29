@@ -10,8 +10,11 @@ import json
 from pathlib import Path
 
 from ..config import HOME
-from ..db import make_event, meta_json, meta_set_json, upsert_sessions
-from .utils import call_key, count_session, dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms
+from ..db import amount, make_event, meta_json, meta_set_json, upsert_sessions
+from .utils import (
+    call_key, count_session, dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, json_object, moment, name_of, one_record,
+    text_of, timed, token_count,
+)
 
 
 def discover_roots(custom_roots=None):
@@ -48,19 +51,17 @@ SOURCE_META = [
 def _extract_model(meta):
     cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
     for candidate in (meta.get("model"), cfg.get("active_model"), cfg.get("model")):
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
         if isinstance(candidate, dict):
-            nm = candidate.get("name") or candidate.get("id") or candidate.get("alias")
-            if isinstance(nm, str) and nm.strip():
-                return nm.strip()
+            candidate = candidate.get("name") or candidate.get("id") or candidate.get("alias")
+        if isinstance(candidate, str) and text_of(candidate).strip():
+            return candidate.strip()
     return "devstral"
 
 
 def _extract_cwd(meta):
     env = meta.get("environment") if isinstance(meta.get("environment"), dict) else {}
     for candidate in (meta.get("working_directory"), meta.get("cwd"), env.get("working_directory"), env.get("cwd")):
-        if isinstance(candidate, str) and candidate.strip():
+        if isinstance(candidate, str) and text_of(candidate).strip():
             return candidate.strip()
     return ""
 
@@ -107,7 +108,7 @@ def ingest(conn, roots=None):
 
         try:
             meta = json.loads(mf.read_text(encoding="utf-8", errors="ignore"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(meta, dict):
             meta_set_json(conn, meta_key, sig)
@@ -118,14 +119,17 @@ def ingest(conn, roots=None):
             meta_set_json(conn, meta_key, sig)
             continue
 
-        sid = str(meta.get("session_id") or meta.get("id") or sess_dir.name)
-        title = str(meta.get("title") or meta.get("summary") or "").strip()
+        sid = text_of(meta.get("session_id")) or text_of(meta.get("id")) or sess_dir.name
+        title = text_of(meta.get("title") or meta.get("summary")).strip()
         model = _extract_model(meta)
         try:
             fallback_ms = int(mf.stat().st_mtime * 1000)
         except OSError:
             fallback_ms = 0
-        ts_default = iso_ms(meta.get("start_time") or meta.get("end_time") or meta.get("created_at")) or fallback_ms
+        ts_default = 0
+        with one_record(conn, "vibe"):
+            ts_default = moment(meta.get("start_time") or meta.get("end_time") or meta.get("created_at"))
+        ts_default = ts_default or fallback_ms
 
         events = []
         unnamed, seen = {}, {}
@@ -137,44 +141,40 @@ def ingest(conn, roots=None):
             for line in lines:
                 if not line.strip():
                     continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
+                obj = json_object(line)
+                if obj is None:
                     continue
                 usage = obj.get("usage")
                 if not isinstance(usage, dict):
                     continue
-                inp = max(0, int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0))
-                out = max(0, int(usage.get("completion_tokens") or usage.get("output_tokens") or 0))
-                cr = max(0, int(usage.get("cached_tokens") or usage.get("cache_read_tokens") or 0))
-                if not (inp or out or cr):
-                    continue
-                m_turn = str(obj.get("model") or model).strip() or model
-                logged = iso_ms(obj.get("timestamp"))
-                numbers = (max(0, inp - cr) if (cr and inp >= cr) else inp, cr, 0, out)
-                ev_id = call_key("vibe:" + sid, logged, numbers, seen)
-                unnamed[ev_id] = logged
-                events.append(
-                    make_event(
+                with one_record(conn, "vibe"):
+                    inp, out, cr = [token_count(n) for n in (
+                        usage.get("prompt_tokens") or usage.get("input_tokens"),
+                        usage.get("completion_tokens") or usage.get("output_tokens"),
+                        usage.get("cached_tokens") or usage.get("cache_read_tokens"))]
+                    if not (inp or out or cr):
+                        continue
+                    m_turn = name_of(obj.get("model")).strip() or model
+                    logged = moment(obj.get("timestamp"))
+                    numbers = (max(0, inp - cr) if (cr and inp >= cr) else inp, cr, 0, out)
+                    ev_id = call_key("vibe:" + sid, logged, numbers, seen)
+                    unnamed[ev_id] = logged
+                    events.append(timed(make_event(
                         ev_id, "vibe", sid, "Mistral Vibe", "mistral", m_turn,
                         "turn", logged or ts_default, *numbers,
-                    )
-                )
+                    )))
 
         stats = meta.get("stats") if isinstance(meta.get("stats"), dict) else {}
-        inp = max(0, int(stats.get("session_prompt_tokens") or stats.get("prompt_tokens") or 0))
-        out = max(0, int(stats.get("session_completion_tokens") or stats.get("completion_tokens") or 0))
-        cr = max(0, int(stats.get("session_cached_tokens") or stats.get("cache_read_tokens") or 0))
+        said = None  # a total with a bad number in it is no total
+        with one_record(conn, "vibe"):
+            said = [token_count(n) for n in (
+                stats.get("session_prompt_tokens") or stats.get("prompt_tokens"),
+                stats.get("session_completion_tokens") or stats.get("completion_tokens"),
+                stats.get("session_cached_tokens") or stats.get("cache_read_tokens"))]
+        inp, out, cr = said or (0, 0, 0)
         cost = None
-        if stats.get("session_cost") is not None:  # it prices the whole session, `count_session` places it
-            try:
-                cv = float(stats["session_cost"])
-                if cv > 0:
-                    cost = cv
-            except (TypeError, ValueError):
-                pass
+        if said and stats.get("session_cost") is not None:  # it prices the whole session, `count_session` places it
+            cost = amount(stats["session_cost"]) or None
         total = (max(0, inp - cr) if (cr and inp >= cr) else inp, cr, 0, out)
         if not any(total):
             total = (0, 0, 0, 0) if cost else None

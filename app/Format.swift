@@ -10,6 +10,7 @@ func listed(_ names: [String]) -> String { names.joined(separator: say("list")) 
 /// A number and its unit, which is written smaller.
 struct Amount: Hashable {
     var text: String, unit = ""
+    var size = 0.0 // of the number itself: the digits roll up to a larger one, and down to a smaller
     /// 1.2 亿 and 1,3 s, but 1.2B, 40/s, and in English no room anywhere.
     var gap: String { unit.isEmpty || unit.hasPrefix("/") || unit.hasPrefix("%") || ["K", "M", "B"].contains(unit) || ["en", "ja", "ko"].contains(numbers.language) ? "" : "\u{a0}" }
     var whole: String { text + gap + unit }
@@ -51,13 +52,28 @@ extension Numbers {
         return Double(text.replacing(",", with: ".").replacing("٫", with: "."))
     }
 
-    /// What a price sheet sends for a field. One that still says what it was opened with keeps its number, which may have more
-    /// places than are shown.
-    func price(_ text: String, was: Double?) -> Double? { was.flatMap { typed($0) == text ? $0 : nil } ?? price(text) }
+    /// What was typed into a field of a price sheet: nothing for one left empty, or as it was opened with. That keeps what
+    /// holds, which may have more places than are shown, or be another day's rate by now.
+    func price(_ text: String, was: Double?) -> Double? { was.map(typed) == text ? nil : price(text) }
 
-    /// What a million tokens cost.
+    /// What a price sheet sends: all four, so that a hub from before 2.8 takes none of them for 0, and in `kept` those
+    /// nobody typed. An empty one of a model without a price goes as the input.
+    func sheet(_ texts: [String: String], opened: [String: Double]) -> (rates: [String: Double], kept: [String]) {
+        var rates: [String: Double] = [:], kept: [String] = []
+        for key in ["input", "output", "cache_read", "cache_write"] {
+            if let typed = price(texts[key] ?? "", was: opened[key]) {
+                rates[key] = typed
+            } else if let held = opened[key] ?? rates["input"] {
+                rates[key] = held
+                kept.append(key)
+            }
+        }
+        return (rates, kept)
+    }
+
+    /// What a million tokens cost: $4, $0.20 and $0.075, never $0.2.
     func rate(_ n: Double) -> String {
-        n.formatted(.currency(code: "USD").presentation(.narrow).precision(.fractionLength(0...6)).locale(locale))
+        n.formatted(.currency(code: "USD").presentation(.narrow).precision(.fractionLength(((n * 1e6).rounded().truncatingRemainder(dividingBy: 1e6) == 0 ? 0 : 2)...6)).locale(locale))
     }
 
     func length(_ ms: Double?) -> Amount? {

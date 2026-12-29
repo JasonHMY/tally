@@ -13,6 +13,9 @@ mkdir -p "$app/Contents/MacOS" "$inside/tally"
 
 xcrun swiftc -O -swift-version 6 -default-isolation MainActor -target "$arch-apple-macos15.0" mac/*.swift app/*.swift shared/*.swift -o "$app/Contents/MacOS/Tally"
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$(git rev-list --count HEAD)/" mac/Info.plist > "$app/Contents/Info.plist"
+# Where the usage data goes (docs/privacy.md). Only who packages the app for others names it; without it none is sent.
+plutil -replace TallyReport -string "${TALLY_REPORT:-}" "$app/Contents/Info.plist"
+cp reports/report-list.json mac/PrivacyInfo.xcprivacy "$inside/"
 xcrun actool "$PWD/contrib/icon/Tally.icon" "$PWD/app/Assets.xcassets" --compile "$inside" --app-icon Tally --platform macosx --target-device mac \
   --minimum-deployment-target 15.0 --output-partial-info-plist "$out/icon.plist" >/dev/null
 

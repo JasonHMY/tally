@@ -41,6 +41,9 @@ enum Store {
         set { UserDefaults(suiteName: group)?.set(newValue, forKey: "colours") }
     }
 
+    /// Whether any ever were.
+    static var hasColours: Bool { UserDefaults(suiteName: group)?.object(forKey: "colours") != nil }
+
     /// The numbers of another page than this one are thrown away, and it says so. None is this Mac's own server.
     @discardableResult static func belongs(to page: URL?) -> Bool {
         let page = page?.absoluteString ?? "here"
@@ -50,19 +53,56 @@ enum Store {
         return true
     }
 
-    static func read() -> Snapshot? {
-        guard let file, let data = try? Data(contentsOf: file) else { return nil }
-        return try? JSONDecoder().decode(Snapshot.self, from: data)
+    /// Whose numbers are to be shown now: the address says so, where there is one. On a Mac the app has left word.
+    static var source: String { address?.absoluteString ?? from ?? "here" }
+    private static var from: String? { UserDefaults(suiteName: group)?.string(forKey: "from") }
+
+    static func read() -> Snapshot? { file.flatMap { try? Data(contentsOf: $0) }.flatMap(read) }
+    /// Nothing also when they are another page's. Up to 2.7.1 that was not written down with them.
+    private static func read(_ data: Data) -> Snapshot? {
+        guard let kept = try? JSONDecoder().decode(Snapshot.self, from: data), kept.from ?? from ?? source == source else { return nil }
+        return kept
     }
 
     /// Whether there was anything new in it. An answer that was overtaken by a later one is not. Nothing when it is not the
-    /// numbers at all, or cannot be written down.
-    @discardableResult static func keep(_ data: Data) -> Bool? {
-        guard let file, let new = try? JSONDecoder().decode(Snapshot.self, from: data) else { return nil }
+    /// numbers at all, is no longer of the page that is shown, or cannot be written down.
+    ///
+    /// The app and its widgets are processes of their own and can do this at the same time. The files change places, so that
+    /// nothing gets lost, and what turns out to be newer goes back. No lock: iOS ends a process that goes to sleep with one in a
+    /// shared folder. One that is ended between the two steps leaves numbers that are a little older, until the next ones come.
+    /// The address can change meanwhile as well: then the numbers of the new one go back, whatever their time.
+    @discardableResult static func keep(_ data: Data, of source: String = Store.source) -> Bool? {
+        guard let file, source == Store.source, var new = try? JSONDecoder().decode(Snapshot.self, from: data) else { return nil }
         let old = read()
         if let old, old.generated_at > new.generated_at { return false }
-        do { try data.write(to: file, options: .atomic) } catch { return nil }
-        return old?.days != new.days || old?.limits != new.limits
+        new.from = source
+        let folder = file.deletingLastPathComponent(), own = folder.appending(path: "glance-\(UUID().uuidString).json")
+        for left in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] // by one that was ended
+        where left.lastPathComponent.hasPrefix("glance-") && (try? left.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map({ $0.timeIntervalSinceNow < -3600 }) ?? false {
+            try? FileManager.default.removeItem(at: left)
+        }
+        defer { try? FileManager.default.removeItem(at: own) }
+        do { try JSONEncoder().encode(new).write(to: own) } catch { return nil }
+        var put = new // what was put there last
+        for _ in 0..<20 {
+            if renamex_np(own.path, file.path, UInt32(RENAME_SWAP)) == 0 {
+                let before = try? Data(contentsOf: own)
+                if before == nil, FileManager.default.fileExists(atPath: own.path) { // not a file. One that is gone was old, and another process has tidied up
+                    renamex_np(own.path, file.path, UInt32(RENAME_SWAP))
+                    return nil
+                }
+                let now = Store.source
+                guard var other = before.flatMap(read), put.from != now || other.generated_at > put.generated_at else {
+                    return source != now ? nil : put.generated_at == new.generated_at && (old?.days != new.days || old?.limits != new.limits)
+                }
+                other.from = now // it was read as such, also if it does not say so
+                put = other
+            } else if errno == ENOENT { // the first one
+                if renamex_np(own.path, file.path, UInt32(RENAME_EXCL)) == 0 { return source == Store.source ? true : nil } // those of an address before are not read
+                if errno != EEXIST { return nil }
+            } else { return nil }
+        }
+        return nil
     }
 
     /// Nothing when nobody answers, and nothing in it when it is not the answer that was asked for.
@@ -76,13 +116,13 @@ enum Store {
     /// Asks for new numbers and says whether there are any. Another address may have been given meanwhile.
     @discardableResult static func refresh() async -> Bool {
         guard let page = address, let data = await Shared.questions.ask(page), page == address else { return false }
-        return keep(data) == true
+        return keep(data, of: page.absoluteString) == true
     }
 
     /// The newest there are, or else the last ones. What came less than a minute ago, to the app or to another widget, is new.
     static func newest() async -> Snapshot? {
         let kept = file.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date }
-        if kept.map({ abs($0.timeIntervalSinceNow) > 60 }) ?? true { await refresh() }
+        if kept.map({ abs($0.timeIntervalSinceNow) > 60 }) ?? true || read() == nil { await refresh() } // or it is another page's: the address has just been changed
         return read()
     }
 }

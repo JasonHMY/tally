@@ -57,7 +57,7 @@ struct Choice: AppEntity {
         switch id {
         case "all": DisplayRepresentation(title: "All plans")
         case "first": DisplayRepresentation(title: "The first to run out")
-        default: DisplayRepresentation(title: "\(name ?? id)")
+        default: DisplayRepresentation(title: "\(name ?? Snapshot.called(id))")
         }
     }
 }
@@ -69,7 +69,7 @@ struct Choices: EntityQuery {
         let known = known
         return ids.map { Choice(id: $0, name: Snapshot.chosen($0, of: known)?.whole) }
     }
-    func suggestedEntities() async throws -> [Choice] { [.all, .first] + known.map { Choice(id: $0.id, name: $0.whole) } }
+    func suggestedEntities() async throws -> [Choice] { [.all, .first] + known.compactMap { plan in plan.pin.map { Choice(id: $0, name: plan.whole) } } } // not one that could not be found again
     func defaultResult() async -> Choice? { .all }
 }
 
@@ -153,13 +153,14 @@ struct LimitFace: View {
         case "first": all.min(by: Snapshot.Plan.sooner).map { [$0] } ?? []
         case let id: Snapshot.chosen(id, of: all).map { [$0] } ?? []
         }
+        let isOne = !["all", "first"].contains(entry.options.plan?.id ?? "all")
         let (style, resets) = (entry.options.style, entry.options.resets)
         let one = chosen.count == 1 ? chosen[0] : nil
         Group {
             if entry.isOld {
                 Note(text: "Open Tally for newer numbers")
             } else if chosen.isEmpty {
-                Note(text: entry.snapshot == nil ? "Open Tally to begin" : "No limits known yet")
+                Note(text: entry.snapshot == nil ? "Open Tally to begin" : isOne ? "This plan cannot be read right now" : "No limits known yet")
             } else {
                 switch family {
                 case .systemSmall:

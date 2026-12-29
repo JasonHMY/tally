@@ -14,7 +14,7 @@ Counted on your own machine, from the logs that are already there.</p>
 
 ## Start
 
-**Mac app.** Build it from a clone with `sh mac/build.sh` (macOS 15 or newer, with Xcode and [uv](https://docs.astral.sh/uv/)), then open `mac/build/Tally.app`. Today's figure is in the menu bar, the details are one click away.
+**Mac app.** [Download it](https://github.com/JasonHMY/tally/releases/latest), unzip it and move Tally to Applications. It needs macOS 15 or newer and a Mac with Apple silicon, and is signed and notarized. Today's figure is in the menu bar, the details are one click away. To build it yourself, run `sh mac/build.sh` in a clone, with Xcode and [uv](https://docs.astral.sh/uv/) installed.
 
 **In the browser**, on macOS or Linux, with [uv](https://docs.astral.sh/uv/):
 
@@ -32,11 +32,9 @@ The first start reads all logs once, which can take a few minutes. After that on
 
 ## Several machines, one page
 
-<p align="center"><img src="./docs/screenshots/film.webp" width="480" alt="Three machines and their counts become one total in the menu bar; the panel shows all of them together, then only one (made-up data)" /></p>
-
 A laptop, a desktop, a server: each has its own logs, and none knows what the others used. With Tally they make one count.
 
-- A small collector on each machine sends its numbers every ten minutes to a hub on a server of yours.
+- A small collector on each machine sends its numbers to a hub on a server of yours: every ten minutes, or as often as you pick in the settings of the page.
 - The page shows all machines together or one at a time.
 - A call that two machines have in their logs is counted once.
 - A machine that has been silent for too long is named, so a missing one is not taken for a cheap day.
@@ -46,28 +44,30 @@ A laptop, a desktop, a server: each has its own logs, and none knows what the ot
 
 ## What it shows
 
+<p align="center"><img src="./docs/screenshots/film.webp" width="480" alt="The calls of all tools are counted and laid out by day; then the panel in the menu bar opens with today’s usage, the speed of the models and what is left of each plan (made-up data)" /></p>
+
 The Overview starts quiet: the total (tokens and API value), the trend over time, a few companies, and the rest one click away. Click a company to expand its models, or open any full page from the rows beside it (you can also pin any part onto the Overview in Settings):
 
 - **Overview**: tokens, API value, speed, and time to the first token, by hour or day, for each company and model.
-- **Limits**: what is left of each plan, when it starts again, and whether it will last until then at this pace. For Claude Code and Codex by itself; for others where [T3 Code](https://github.com/pingdotgg/t3code) or [CodexBar](https://github.com/steipete/CodexBar) runs on the same machine.
-- **Models**: each model's usage and the exact model ID each answer was signed with.
+- **Limits**: what is left of each plan, when it resets, and whether it will last until then at this pace. For Claude Code and Codex by itself; for others where [T3 Code](https://github.com/pingdotgg/t3code) or [CodexBar](https://github.com/steipete/CodexBar) runs on the same machine.
+- **Models**: pick one figure (tokens, API value, speed, first token) and compare the models by it; open a model for its trend, its prices and the exact IDs that were returned.
 - **Sessions** and **Calls**: which conversation and project used how much, down to the single request.
 - **Cache**: how much of the input came from the cache, and what the rest costs.
 - **Machines** and **Tools**: usage per machine and per tool, plus a live list of which tools can be read.
 
+![The models compared by speed, fastest first (made-up data)](./docs/screenshots/share-models.webp)
+
 ### The exact model
 
-![Three model IDs marked as new, trial and variant (made-up data)](./docs/screenshots/share-models.webp)
-
-You ask for a model by one name; the answer often carries a more exact one. Tally keeps both, with the effort where the tool records it, and lists what is new, what calls itself a trial or preview, and what differs from the usual name. When another model answered than the one you asked for, it says so.
+You ask for a model by one name; the answer often carries a more exact one. Tally keeps both, with the effort where the tool records it, and lists under “New and unusual IDs” what is new, what calls itself a trial or preview, and what differs from the usual name. When another model answered than the one you asked for, it says so.
 
 It can only show what a tool writes into its log. A provider that changes a model without changing its ID stays invisible.
 
 ### In the menu bar
 
-![What is left of a plan in the menu bar, and the panel under it (made-up data)](./docs/screenshots/share-mac.webp)
+![What is left of a plan in the menu bar, and in the panel under it every plan with the time until it resets (made-up data)](./docs/screenshots/share-mac.webp)
 
-The app shows the same numbers with the controls of the system. It reads the logs itself, or takes the numbers of another machine. See [mac/](./mac/README.md).
+The app shows the same numbers with the controls of the system. It reads the logs itself, or takes the numbers of another machine. The menu bar item can be the icon, the cost, the tokens, what is left of a plan, or any of them together; the ground (glass by default), the theme color and light or dark are in the settings. See [mac/](./mac/README.md).
 
 ### iPhone and widgets
 
@@ -76,7 +76,8 @@ What is left of your plans and what you have used, as widgets on the home screen
 ## Privacy
 
 - The logs are only read, never changed.
-- On one machine nothing leaves it: the page is served on `127.0.0.1` and loads nothing from the internet.
+- On one machine the page is served on `127.0.0.1` and loads nothing from the internet. Conversations, project names, token counts and amounts are not sent to us.
+- The apps we publish share anonymous usage data to improve Tally, once you have said yes on the first screen or on the line that asks. It is on by default (off in the EU and EEA) and can be turned off in Settings. The web page, your hub and apps you build yourself send none. [What is sent](./docs/privacy.md#usage-data).
 - With a hub, a machine sends times, IDs, tool and model names, numbers, conversation titles (some tools write a one-line summary as the title), project folders and how full your plans are, never the conversation itself. [The exact format](./docs/protocol.md).
 
 ## Languages
@@ -91,7 +92,7 @@ Cost uses official API list prices per call, except where a tool reports a provi
 
 ## Prices
 
-The cost is what the same tokens would cost at the providers' API prices, not what your subscription charges. [`prices.json`](./prices.json) covers 231 models across 30 providers, in dollars per million tokens, each with the page it was read on and the day, and can be changed on the page. Long prompts, fast and flex modes, prices that change on a date, and DeepSeek's cheaper hours are charged call by call as the makers list them; a price published only in yuan is converted at the one dated central parity rate kept in the file. A model without a price is shown as such and never counted as free.
+The cost is what the same tokens would cost at the providers' API prices, not what your subscription charges. [`prices.json`](./prices.json) covers 231 models across 30 providers, in dollars per million tokens, each with the page it was read on and the day, and can be changed on the page. Long prompts, fast and flex modes, prices that change on a date, and DeepSeek's cheaper hours are charged call by call as the makers list them; a price published only in yuan is converted at the central parity rate of the day of each call. A model without a price is shown as such and never counted as free.
 
 ## Supported tools
 

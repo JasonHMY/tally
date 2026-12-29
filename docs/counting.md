@@ -23,6 +23,7 @@ Reasoning or thinking tokens belong inside **output**. Providers and tools diffe
 
 - OpenAI (Codex), Anthropic (Claude Code), and Grok include reasoning tokens inside `output_tokens`. Tally keeps `output` as written.
 - Gemini CLI (`thoughts`), OpenCode, Kilo CLI, MiCode, and other tools that log reasoning beside `output` have those tokens added to `output` once.
+- Hermes states `reasoning_tokens` as a share of `output_tokens`. Tally does not add it again.
 
 ### Why cache read makes most of the total
 
@@ -33,7 +34,9 @@ In a coding session, each turn sends the system prompt, tool definitions, and co
 Cost is the official API list price of those tokens per call, computed from [`prices.json`](../prices.json).
 
 - **A tool's own reported cost wins.** When a tool logs a trusted provider-billed USD cost for a call (such as Cursor and GrokBot account telemetry, OpenCode, Junie, or Cherry Studio provider-billed rows), Tally uses that exact sum instead of estimating from the table.
+- **Kilo CLI's `cost` can hold a sub-agent's too.** From v7.2.26 it adds what a sub-agent cost to the reply that started it (not its tokens), and the sub-agent's replies are counted as well. So Tally takes off that reply what is counted of its sub-agents, as it stands at each read, and never goes below what the reply's own steps cost. What is not counted (yet) stays on the reply, so the sum is what Kilo says whichever comes first. A reply whose steps do not all say a cost keeps the `cost` it says. OpenCode and MiCode do not add it.
 - **Subscriptions are different.** If you use Claude Pro or Max, ChatGPT Plus or Pro, Cursor Pro, or another flat-rate plan, you did not pay the API figure. The number shows what the same tokens would cost at public API list prices.
+- **Hermes.** `actual_cost_usd` is used when it is above zero, or zero with `cost_status` `actual`; otherwise Hermes's estimate stands. A zero with another status is what a plan covers, not a free call. Hermes's own total (actual, else estimate, else 0) answers another question: what was paid.
 
 ## 2. One call counts once
 
@@ -141,6 +144,8 @@ Anthropic logs write `input_tokens` without cached tokens. OpenAI and Gemini log
 
 Right total for each call: **135 tokens** (10 uncached input + 100 cache read + 20 cache write + 5 output).
 
+Goose writes input with both cache shares in it and a total of input and output. A session is read that way only when its total says exactly that and the cache shares fit inside the input. With no total, a total that is no number, or one that counts the cache besides, input stays as written, so an old session may count its cache twice.
+
 ### The same call seen by two tools
 
 Several tools wrap or import another tool's logs:
@@ -167,6 +172,18 @@ Antigravity merges the text logs and the session database, tells calls apart by 
 - **Pi family (Pi, OMP, Step Code)**: a log rewritten shorter takes nothing back; what was counted stays, and only a call the log shows under another ID is taken back.
 - **Auggie**: when one turn carries several `token_usage` records, the last one with a count is taken. The maker's code is not clear about whether those records are separate amounts or replacements.
 - **Copilot CLI**: a call with neither an `id` nor an `interactionId` is keyed by its line number, so a rewrite that moves the line counts it again.
+- **OpenClaw reset and deleted sessions**: besides `<session>.jsonl`, Tally reads `<session>.jsonl.reset.<time>` and `<session>.jsonl.deleted.<time>`, plain or `.zst`, the files OpenClaw itself counts. They are read after the transcripts in use: they add the calls nobody has counted, take none back, and fill in a session name or project only where there is none. A plain one counts its whole lines; a compressed one counts nothing until it can be unpacked whole. Run traces (`.trajectory`) and compaction checkpoints are not usage. What Tally up to 2.4.2 counted from them, under session names ending that way, is taken back once.
+- **Compressed logs (`.zst`)** need Python 3.14 or newer, the `zstandard` package, or the `zstd` command. Without one of them they are not read; this goes for Codex, OpenClaw and DeepSeek Harness.
+
+### A record that is wrong
+
+For DS Bot, Codex, Claude Code, Cursor, Amp, Factory Droid, OpenClaw, Mistral Vibe, Goose, Hermes and Devin, a record with a number no counter can have (text, below zero, not whole, more than a trillion), a time no call can have, something else where an object belongs, or an object or list where the name or id of a session, call or model belongs is left out on its own. A line that is no JSON, or nested too deeply to be read, is passed over. The rest of the file is counted, and the collector's log says how many were skipped, nothing of what they held. That number is what this read came across: a file that is read again says it again, so it is no total. Each extra run of a Claude Code response stands alone. What is wrong in such a record is that one thing, so a model or folder it names is still used. A total that only says how to read the other numbers (Goose, Amp, OpenClaw) is treated as not there. Any other error fails that tool's run: what was not committed yet is taken back and read the next time. Claude Code and Codex commit as soon as the first file with a call in it has been read, and from then on once a second, always between two files. So the numbers can be seen while a long first read goes on, and one that breaks off does not start over: it goes on with the next file and ends with the same rows.
+
+An empty time or model is not a wrong one. In a log, a time written as `[]`, `{}` or `"n/a"` counts as no time, and the next one the reader has is used, down to the file's own; in a database or cache (Cursor, DS Bot, Goose, Hermes, Devin) a call left without a time is skipped and counted. A model written as `{}` counts as no model (a Claude Code line without a model is not a call).
+
+Text in another tool's database that is no UTF-8 is read with replacement characters.
+
+In Codex, a bad single-call usage is worked out from the running total. A running total or line time that cannot be read is passed over, and the next total covers it; the calls already counted from their own records come off that difference. Where the next line states its own usage, a lost call without a record stays lost.
 
 ### Headless runs that leave no log
 
@@ -225,11 +242,20 @@ Day and hour buckets use the timezone configured in Settings (`System`, any IANA
 
 [`prices.json`](../prices.json) contains **231 models** across **30 providers**, plus **88 aliases**. To enter the price table, a model needs an official pricing page URL (`source`) and the date it was read (`read`, checked on **2026-12-28** and **2026-12-29**). Every model in `prices.json` carries both fields.
 
-Thirty-three models are marked `assumed` for retired models, internal helpers or orchestrators, or reseller prices where the maker's own page omits a rate. Single calls are marked too where only part of a price rests on an assumption: for example a Qwen cache read, when the log cannot tell automatic from explicit caching. A tool's own provider-billed `reported_cost` still wins over the table, and API value is never a subscription bill.
+Thirty-two models are marked `assumed` for retired models, internal helpers or orchestrators, or reseller prices where the maker's own page omits a rate. Single calls are marked too where only part of a price rests on an assumption: for example a Qwen cache read, when the log cannot tell automatic from explicit caching. A tool's own provider-billed `reported_cost` still wins over the table, and API value is never a subscription bill.
 
 ### Long-prompt steps
 
-Forty-four models have `long` prompt price tiers, with thresholds at 32,000, 100,000, 128,000, 199,999, 200,000, 256,000, 272,000, and 512,000 tokens. Tally checks each call individually using `prompt = input + cache_read + cache_write`. Rows that hold a whole session (`kind = "session"`) or multiple calls (`calls > 1`) cannot prove per-call prompt length, so they use the base tier (and are marked estimated in call detail if the combined prompt crosses a step).
+Forty-four models have `long` prompt price tiers, with thresholds at 32,000, 100,000, 128,000, 199,999, 200,000, 256,000, 272,000, and 512,000 tokens. Tally checks each call individually using `prompt = input + cache_read + cache_write`. Rows that hold a whole session (`kind = "session"`) or multiple calls (`calls > 1`) cannot prove per-call prompt length, so they use the base tier (and are marked estimated in call detail if the combined prompt crosses a step). A Grok turn of several model calls is such a total too: its log has one record per turn and model, so Tally stores it as `session` (the list calls it several calls combined) and counts it as one call, though the log says how many there were.
+
+Records of other tools are marked the same way, but only where the log itself shows that more than one call is in the numbers:
+
+- **OpenCode, Kilo CLI, MiCode**: a reply with two or more steps that each state a prompt.
+- **Mux**: an answer whose input (`usage`, all steps) is larger than its last step's (`contextUsage`). Not a compaction summary.
+- **Copilot (VS Code)**: a turn with one model in `modelTotals` whose input and output are both larger than the last call's.
+- **Cline**: a total of sub-agents whose status lists two or more of them with numbers of their own, adding up to it.
+
+Where the log cannot show it, the record still passes for one call and may be priced as a long prompt: Mux's usage of tools and outside the chat, Copilot turns with several models or from a host that gives the whole turn as the last call, a single Cline sub-agent. A tool's own reported cost is not touched by any of this. These four rules follow the tools' source code and have not been checked against real logs.
 
 ### Fast, ultrafast, and flex modes
 
@@ -237,10 +263,22 @@ Twenty-nine models carry a `fast` multiplier, 4 carry `ultrafast`, and 16 carry 
 
 ### Dated changes, off-peak rates, and currency
 
-- **Dated changes**: 32 models include `changes` entries with `from` ISO timestamps, so historical calls use the rate in effect when the call happened.
+- **Dated changes**: 35 models include `changes` entries with `from` ISO timestamps, so historical calls use the rate in effect when the call happened. A change covers the long-prompt steps, the speed modes and the cache with it. Past prices are in only where the maker's own page gives the number and the day; where it gives no hour, the change is taken at midnight (Pacific time for OpenAI, UTC for DeepSeek), for example GPT-5.6 Luna and Terra until 30 July 2026, GPT-5.6 Sol's cheaper time from 21 August to 30 November 2026, and DeepSeek in 2025 (peak hours; that year's night discounts are left out; DeepSeek Chat stayed at V2's price until 8 February 2025, 16:00 UTC).
 - **Off-peak discounts**: 3 models (`deepseek-v4.1-flash`, `deepseek-v4-flash`, and `deepseek-v4-pro`) apply a 50% discount (`offpeak: 0.5`) outside Monday–Friday 01:00–04:00 and 06:00–10:00 UTC, and all day on the Chinese public holidays listed in `prices.json` (`peak.holidays`).
 - **Cache write TTL**: 29 models price 5-minute (`cache_write`) and 1-hour (`cache_write_1h`) cache writes separately when the log reports `ephemeral_1h_input_tokens`.
-- **Currency**: 25 models are priced in `CNY` and converted to USD at the People's Bank of China central parity rate stored in `prices.json` (`1 USD = 6.7017 CNY`, read on `2026-12-28`). All other models are priced in `USD`.
+- **Currency**: 25 models are priced in `CNY`, all others in `USD`. A call of a yuan model is converted at the People's Bank of China central parity rate **of the day it happened, in Beijing time**. On a weekend, a holiday or a day whose rate is not in the file yet, it is the last one before that day. A call older than the first day in the file (31 December 2024) takes that day's rate and is marked estimated; one newer than the last day takes the last. So the same old call keeps its amount when the rate moves. The price sheet shows today's rate and the day it was announced. A tool's own dollar amount and a price you typed on the page are dollars already and are not converted again.
+
+The rates are in [`prices.json`](../prices.json) under `fx`, fetched from the [public query page of the State Administration of Foreign Exchange](https://www.safe.gov.cn/AppStructured/hlw/RMBQuery.do), which lists the same figures as the [People's Bank announcements](https://www.pbc.gov.cn/zhengcehuobisi/125207/125217/125925/index.html). Tally itself never goes there. `python3 contrib/update_rates.py`, run by hand before a release, adds the days since the last one; it sends nothing but two dates, checks the currency, the unit and each step, and leaves the file as it was if anything is off.
+
+### A price of your own
+
+The page (and the apps) let you set the input, output, cache read and cache write price of a model.
+
+- **Only a number you changed is yours.** Saving a sheet as it was shown changes nothing. A field left empty keeps what holds; type `0` to make something free. What you did not change goes on following the price list, a yuan price with each day's rate.
+- What you typed is in dollars. Long prompts, speed modes, off-peak hours and the dated changes known when you typed it keep the proportion to it that they have in the list. A change that a later version of the list adds does not move your number.
+- A new model needs input and output; an empty cache field there is billed as input, not as free.
+- A price file is looked through as a whole before it is used: every model needs input and output, every number has to be zero or more, and a day's rate has to be a possible one. With one mistake anywhere (or a half-written file) the whole of it is not used, the last good version stays, the log says which place, and a file that was never good is not written over.
+- After going back to an earlier version of Tally, your saved prices are there, and one changed there stays changed after the next upgrade.
 
 ### What is not in the cost
 
@@ -369,7 +407,7 @@ python3 contrib/compare/run.py
 
 ### See the calls behind any number
 
-1. Open **Calls** from the Overview (or open a company, click a model, and choose **See every call**; or open **Sessions**, pick a session, and choose **See every call**).
+1. Open **Calls** from the Overview (or open a company, click a model, and choose **View calls**; or open **Sessions**, pick a session, and choose **View calls**).
 2. Click any call to open its detail sheet. It shows the exact model ID that answered, effort, total tokens, API value, the four token components (cache read, cache write, uncached input, output), cache hit rate, timestamp, duration, tool, session, and project.
 
 ### Compare with an official bill

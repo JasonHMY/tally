@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import select
 import signal
 import socket
 import socketserver
@@ -19,6 +20,7 @@ import zlib
 from collections import OrderedDict
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
@@ -37,6 +39,7 @@ MONTH_LIMIT = 64 * MB
 MONTH_UNPACKED = 1024 * MB
 LINE_LIMIT = 4096
 CHUNK_SIZE = 2000
+HOLD = 20  # seconds an answer is used though new calls have come: machines may send every half minute
 EVENT_STRINGS = ((1, 300), (1, 40), (0, 200), (1, 60), (1, 40), (1, 120), (0, 200), (0, 200), (1, 20))
 DAILY_FIELDS = {"day", "provider", "model", "kind", "calls", "input_tokens", "output_tokens",
                 "cache_read_tokens", "cache_write_tokens", "cost_micros"}
@@ -51,6 +54,17 @@ WATCHED = (
 )
 
 
+# All a call is picked and priced by: the calls are put in the order of their cost from this index alone.
+PRICED_BY = "time, model, raw_model, agent, kind, calls, input, cache_read, cache_write, cache_write_1h, output, reported_cost, device"
+
+
+# Versions from 2.5 on keep the other copies (`held`) up to date, and their statement of the hours has the column for
+# two prices of the cache, whatever the prices are. Every version writes its own statement when it takes a database
+# over, so one without this says that an older version ran last. A change of `held` that older versions get wrong needs
+# another mark.
+KEEPS_HELD = "THEN -1-("
+
+
 def log_failure(exc):
     tb = exc.__traceback__
     while tb.tb_next:
@@ -60,8 +74,12 @@ def log_failure(exc):
 
 def hourly_sql():
     """The rows of one hour. It says by which prompt sizes they are apart, so it follows the price list."""
+    hour = "time / %d * %d" % (HOUR_MS, HOUR_MS)
+    within = [ms for ms in config.change_moments() if ms % HOUR_MS]  # a price that changes within an hour cuts it in two
+    if within:
+        hour = "max(%s, CASE %sELSE 0 END)" % (hour, "".join("WHEN time >= %d THEN %d " % (ms, ms) for ms in reversed(within)))
     return analytics.group_sql(
-        ("time / %d * %d AS time" % (HOUR_MS, HOUR_MS), "device", "source", "session", "agent", "provider",
+        (hour + " AS time", "device", "source", "session", "agent", "provider",
          "model", "raw_model", "fingerprint", "kind", analytics.BRACKET_SQL + " AS bracket"),
         "time >= ? AND time < ?", detail=True, priced=False,  # time and raw_model are enough to price them later
     )
@@ -70,7 +88,7 @@ def hourly_sql():
 def refresh_hours(conn, hours):
     sql = "INSERT INTO hourly " + hourly_sql()
     for start in hours:
-        conn.execute("DELETE FROM hourly WHERE time=?", (start,))
+        conn.execute("DELETE FROM hourly WHERE time>=? AND time<?", (start, start + HOUR_MS))
         conn.execute(sql, (start, start + HOUR_MS))
 
 
@@ -87,24 +105,30 @@ def init_storage():
             prices = config.price_overrides() or {}
             db.meta_set_json(conn, "prices", prices)
         config.CONFIG["timezone"] = timezone
+        config.CONFIG["refresh"] = db.meta_json(conn, "refresh")
+        config.CONFIG["collected"] = True
         config.use_hub_prices(prices)
         # The other copies of a call that several machines have: what each of them said last.
         conn.execute("CREATE TABLE IF NOT EXISTS held (id TEXT, device TEXT, row TEXT, PRIMARY KEY (id, device)) WITHOUT ROWID")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_priced ON events(%s)" % PRICED_BY)
         if db.forget_released_names(conn):  # every machine is asked for all it has, and so for the names it trusts
             conn.execute("DELETE FROM meta WHERE k GLOB 'copies:*'")
         sql = hourly_sql()
         conn.execute("CREATE TABLE IF NOT EXISTS hourly AS " + sql, (0, 0))
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_time ON hourly(time)")
-        if db.meta_get(conn, "hourly_sql") != sql:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_model ON hourly(model)")  # see analytics.HOURLY_MODELS_SQL
+        built = db.meta_get(conn, "hourly_sql") or ""
+        if built != sql or not conn.execute("SELECT 1 FROM hourly LIMIT 1").fetchone():  # other prices, or no sums
             hours = conn.execute("SELECT DISTINCT time / ? * ? FROM events", (HOUR_MS, HOUR_MS))
             refresh_hours(conn, (row[0] for row in hours))
+        if KEEPS_HELD not in built:
             # Another version ran since, which may not have kept the other copies up to date. Everybody is asked for all.
             conn.execute("DELETE FROM held")
             # The files are read again too. Of the daily ones that it took it did not write down when they were made.
             conn.execute("DELETE FROM meta WHERE k GLOB 'copies:*' OR k GLOB 'import:*' OR k GLOB 'made:*'")
             for source in DAILY_SOURCES:
                 db.meta_set_json(conn, "made:" + source, {"": time.time_ns() // 10**6})
-            db.meta_set(conn, "hourly_sql", sql)
+        db.meta_set(conn, "hourly_sql", sql)
 
 
 def size(row):
@@ -138,7 +162,7 @@ def store_event(conn, row, device, calls):
         copy = copies[name][0]
         account = shown_as(name, copy) == "account"  # it is not the server's to change, and its calls may have a cost alone
         counted = name == owner or account and name in held and held[name][0] == now
-        return account, size(copy), account and copy[15] or 0, counted, -copy[9], copy == now
+        return account, size(copy), account and copy[15] or 0, counted, -copy[9], copy == now, name  # or else the order of the rows says
     best = max(copies, key=rank, default=None)
     row, calls = copies[best] if best else (row, 0)  # the zeros change nothing if it is a copy that did not count
     shown = shown_as(best or device, row)
@@ -213,12 +237,20 @@ def known_limits(conn):
 def store_push(conn, body, sent=None, digest=""):
     """sent: the sender's number of the request, one more than the last that was taken. The answer says which that was, and
     names what is kept here: under another name, the machine sends all it has once more. A request that is not newer comes
-    late and says nothing any more, unless it is the last one again."""
-    if not isinstance(body, dict) or body.keys() - {"limits"} != {"v", "device", "events", "sessions"}:
+    late and says nothing any more, unless it is the last one again.
+    What is wrong with the request as a whole is told apart from a bad record (ValueError): no record is at fault, and the
+    sender keeps them all."""
+    if not isinstance(body, dict):
+        raise ValueError
+    if type(body.get("v")) is int and body["v"] != 1:  # first: another version may have another shape
+        return {"error": "Conflict", "reason": "version"}
+    if body.keys() - {"limits"} != {"v", "device", "events", "sessions"}:
         raise ValueError
     device, events, sessions = body["device"], body["events"], body["sessions"]
-    if not integer(body["v"], 1, 1) or device not in config.SENDERS:
+    if not integer(body["v"], 1, 1) or not isinstance(device, str):
         raise ValueError
+    if device not in config.SENDERS:
+        return {"error": "Conflict", "reason": "device"}
     if not all(isinstance(items, list) and len(items) <= 5000 for items in (events, sessions)):
         raise ValueError
     now = time.time_ns() // 10**6
@@ -359,6 +391,16 @@ def month_rows(file, now):
             yield (row, calls_in(row)) if valid_event(row, now) else None
 
 
+def is_search(query):
+    """Whether it asks for the lists searched or in another order."""
+    return bool({"q", "sort"} & parse_qs(query).keys())
+
+
+def hung_up(asker):
+    """Whether who asked has closed the line."""
+    return bool(select.select([asker], [], [], 0)[0]) and not asker.recv(1, socket.MSG_PEEK)
+
+
 class HubServer(socketserver.ThreadingUnixStreamServer):
     server_name = "localhost"
     server_port = 0
@@ -374,11 +416,14 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
             raise ValueError
         self.import_dir = os.environ.get("TALLY_COLLECT_DIR") or os.environ.get("TALLY_IMPORT_DIR", "/var/lib/tally-collect/out")
         self.export_dir = os.environ.get("TALLY_EXPORT_DIR", "/var/lib/tally-export")
+        self.holiday = os.environ.get("TALLY_HOLIDAY")  # a folder of the owner's own, see `dressed`
         self.stop = threading.Event()
         self.write_lock = threading.Lock()
         self.compute_lock = threading.Lock()
+        self.quick_lock = threading.Lock()
         self.cache_lock = threading.Lock()
         self.revision = self.seen_revision = 0
+        self.settings = 0  # changed by somebody at the page: what was added up before is gone at once
         self.cache = OrderedDict()
         self.bound = None
         super().__init__(path, HubHandler)
@@ -424,39 +469,55 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
     def save_setting(self, key, value):
         with self.write() as conn:
             db.meta_set_json(conn, key, value)
+        self.settings += 1
 
     def cache_key(self, path, query):
         files = (config.PRICES_PATH, config.USER_PRICES_PATH, config.SUBSCRIPTIONS_PATH, config.USER_SUBSCRIPTIONS_PATH)
-        return (path, query, config.zone_id(), tuple(map(config._file_sig, files)), self.revision,
-                path == "/api/overview" and self.seen_revision)
+        return (path, query, config.zone_id(), tuple(map(config._file_sig, files)), self.settings)
+
+    def stamp(self, path):
+        """How far what an answer to this shows has been written."""
+        return self.revision, path == "/api/overview" and self.seen_revision
 
     def kept(self, key):
         with self.cache_lock:
             cached = self.cache.get(key)
-            if cached and time.monotonic() < cached[0]:
-                self.cache.move_to_end(key)
-                return cached[1]
+            if cached:
+                until, packed, stamp, made = cached
+                now = time.monotonic()
+                if now < until and (stamp == self.stamp(key[0]) or now - made < HOLD):
+                    self.cache.move_to_end(key)
+                    return packed
 
-    def answer(self, path, query):
+    def answer(self, path, query, asker=None):
         # What is ready goes out at once, also while something else is being added up.
         ready = self.kept(self.cache_key(path, query))
         if ready:
             return ready
-        with self.compute_lock:
+        args = parse_qs(query)
+        # One long sum at a time: there are two processors and little memory. The overview of a short time, which every open
+        # page asks for again and again, takes its turn apart and does not wait behind one.
+        quick = path == "/api/overview" and args.get("lists") == ["0"] and args.get("range", [""])[0] in ("today", "24h", "7d")
+        searches = path == "/api/overview" and is_search(query)
+        with self.quick_lock if quick else self.compute_lock:
             key = self.cache_key(path, query)
             ready = self.kept(key)  # somebody may have asked for the same
             if ready:
                 return ready
-            args = parse_qs(query)
+            if searches and asker and hung_up(asker):  # typing on, the page has asked another one and taken this one back
+                raise BrokenPipeError
             # "Today" and the hours of a chart move on. A zone's midnight is at a full quarter of an hour.
             now = time.time()
             until = min(now + 300, now // 900 * 900 + 900)
+            stamp, made = self.stamp(path), time.monotonic()  # before the read: what comes meanwhile is not in it
             with closing(db.open_db()) as conn:
                 conn.execute("BEGIN")
                 if path in ("/api/overview", "/api/glance"):
                     payload = (analytics.build_overview(conn, args, hourly=True) if path == "/api/overview"
                                else analytics.build_glance(conn, hourly=True))
                     payload["limits"] = known_limits(conn)
+                    if path == "/api/overview":
+                        payload["refresh"] = config.refresh_payload()  # a page that stays open hears of another choice
                 elif path == "/api/calls":
                     payload = analytics.build_calls(conn, args, hourly=True)
                 elif path == "/api/names":
@@ -475,8 +536,11 @@ class HubServer(socketserver.ThreadingUnixStreamServer):
                 for plan in payload.get("limits", ()):
                     until = min([until] + [w["resets"] / 1000 for w in plan["windows"] if w["resets"]])
                 with self.cache_lock:
-                    self.cache[key] = (time.monotonic() + until - time.time(), packed)
+                    self.cache[key] = (time.monotonic() + until - time.time(), packed, stamp, made)
                     self.cache.move_to_end(key)
+                    if searches:  # each letter typed is another question: only the last two are kept
+                        for old in [k for k in self.cache if k[0] == path and is_search(k[1])][:-2]:
+                            del self.cache[old]
                     while len(self.cache) > 24 or sum(len(v[1]) for v in self.cache.values()) > 32 * MB:
                         self.cache.popitem(last=False)
             return packed
@@ -567,6 +631,15 @@ def accepts_gzip(header):
         except ValueError:
             continue
     return quality.get("gzip", quality.get("*", 0)) > 0
+
+
+def dressed(page, folder):
+    """The page with what `head.html` in the owner's folder says in its head: how it is dressed on a holiday. The files that this
+    asks for are there under /holiday/. Without the folder, or that file in it, the page is what it always is."""
+    try:
+        return page.replace(b"  <title>", Path(folder, "head.html").read_bytes() + b"  <title>", 1)
+    except OSError:
+        return page
 
 
 def unique_object(items):
@@ -666,12 +739,17 @@ class HubHandler(BaseHTTPRequestHandler):
         elif url.path == "/api/config":
             self.send_json(config.config_payload())
         elif url.path in ("/api/overview", "/api/glance", "/api/calls", "/api/names", "/api/session", "/api/tools"):
-            self.send_body(self.hub.answer(url.path, url.query), packed=True)
+            self.send_body(self.hub.answer(url.path, url.query, self.connection), packed=True)
         else:
-            file = resolve_static(url.path)
+            holiday = self.hub.holiday
+            own = holiday and url.path.startswith("/holiday/")
+            file = resolve_static(url.path.removeprefix("/holiday"), Path(holiday)) if own else resolve_static(url.path)
             if not file:
                 return self.send_error(404)
-            self.send_body(file.read_bytes(), mime=MIME[file.suffix.lower()])
+            body = file.read_bytes()
+            if holiday and not own and file.name == "index.html":
+                body = dressed(body, holiday)
+            self.send_body(body, mime=MIME[file.suffix.lower()])
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -721,13 +799,15 @@ class HubHandler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "Bad Request", "now": time.time_ns() // 10**6}, 400)
             if "ok" not in payload:
                 return self.send_json(payload, 409)
+            if config.CONFIG["refresh"]:  # how often to send. Nothing said: as often as ever
+                payload = dict(payload, refresh=config.CONFIG["refresh"])
         else:
             body = json.loads(raw.decode(), object_pairs_hook=unique_object)
             if not isinstance(body, dict):
                 return self.send_error(400)
-            with self.hub.compute_lock:
+            with self.hub.compute_lock, self.hub.quick_lock:  # no sum is under way while what it goes by changes
                 if path == "/api/config":
-                    payload = config.save_timezone(body.get("timezone"), self.hub.save_setting)
+                    payload = config.save_config(body, self.hub.save_setting)
                 else:
                     payload = config.save_model_price(body, self.hub.save_setting)
         self.send_json(payload)

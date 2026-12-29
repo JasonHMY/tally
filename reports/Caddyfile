@@ -1,0 +1,29 @@
+# The one site that takes usage data in. Put into the server's Caddyfile with its own name (reports/README.md).
+# Only the two headers that say what the body is are passed on, so nothing about the sender gets through, and no
+# error of this site is written down: Caddy's error lines carry the request's headers, Cloudflare's among them.
+reports.example.org {
+	@report {
+		method POST
+		path /report
+	}
+	handle @report {
+		request_body {
+			max_size 4096
+		}
+		reverse_proxy 127.0.0.1:8790 {
+			request_buffers 4096
+			header_up -*
+			header_up Content-Type {http.request.header.Content-Type}
+			header_up Content-Length {http.request.header.Content-Length}
+			# Its status and nothing else: a body that breaks off halfway would be written down with the request.
+			handle_response {
+				respond "" {rp.status_code}
+			}
+		}
+	}
+	respond 404
+	# An error that is answered here is not logged.
+	handle_errors {
+		respond "" {err.status_code}
+	}
+}

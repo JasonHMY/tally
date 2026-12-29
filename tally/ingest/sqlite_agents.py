@@ -10,6 +10,7 @@ from pathlib import Path
 from ..config import HOME
 from ..db import (
     COPY_PREFIX,
+    amount,
     copy_sqlite_safe,
     insert_events,
     make_event,
@@ -18,7 +19,10 @@ from ..db import (
     readonly_sqlite,
     upsert_sessions,
 )
-from .utils import dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms, platform_data_candidates
+from .utils import (
+    dedupe_paths, env_paths, file_signature, is_dsbot_temp_dir, iso_ms, one_record, platform_data_candidates,
+    stated_total, timed, token_count,
+)
 
 
 def _goose_candidate_dbs(custom_db=None):
@@ -98,7 +102,7 @@ def _parse_goose_model(raw_cfg):
         return "unknown"
     try:
         obj = json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
-    except ValueError:
+    except (ValueError, RecursionError):
         return "unknown"
     if isinstance(obj, dict):
         for k in ("model_name", "model", "name", "id"):
@@ -118,7 +122,7 @@ def ingest_goose(conn, db_path=None):
         sig = file_signature(target)
     except OSError:
         return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
-    if meta_json(conn, "goose_sig_v1") == sig:
+    if meta_json(conn, "goose_sig_v2") == sig:
         return {"files": 1, "events": 0, "sessions": 0, "excluded": 0}
 
     try:
@@ -137,7 +141,7 @@ def ingest_goose(conn, db_path=None):
                     "SELECT id, "
                     "%(name)s AS s_name, %(desc)s AS s_desc, %(wd)s AS s_wd, "
                     "%(ts)s AS s_ts, %(prov)s AS s_prov, %(mcfg)s AS s_mcfg, "
-                    "%(ain)s AS s_in, %(aout)s AS s_out, %(acr)s AS s_cr, %(acw)s AS s_cw, "
+                    "%(ain)s AS s_in, %(aout)s AS s_out, %(acr)s AS s_cr, %(acw)s AS s_cw, %(total)s AS s_total, "
                     "%(cost)s AS s_cost "
                     "FROM sessions"
                 ) % {
@@ -167,6 +171,11 @@ def ingest_goose(conn, db_path=None):
                         if {"accumulated_cache_write_tokens", "cache_write_tokens"} <= cols
                         else _pick_col(cols, "accumulated_cache_write_tokens", "cache_write_tokens")
                     ),
+                    "total": (
+                        "COALESCE(accumulated_total_tokens, total_tokens, 0)"
+                        if {"accumulated_total_tokens", "total_tokens"} <= cols
+                        else _pick_col(cols, "accumulated_total_tokens", "total_tokens")
+                    ),
                     "cost": _pick_col(cols, "accumulated_cost", "cost", default_sql="NULL"),
                 }
                 rows = src.execute(sql).fetchall()
@@ -180,45 +189,48 @@ def ingest_goose(conn, db_path=None):
     sess_rows = []
     void, excluded = [], []
     for r in rows:
-        sid = str(r["id"] or "").strip()
-        if not sid:
-            continue
-        wd = str(r["s_wd"] or "").strip()
-        if is_dsbot_temp_dir(wd):
-            excluded.append(sid)
-            continue
-        inp = max(0, int(r["s_in"] or 0))
-        out = max(0, int(r["s_out"] or 0))
-        cr = max(0, int(r["s_cr"] or 0))
-        cw = max(0, int(r["s_cw"] or 0))
-        cost = None
-        if r["s_cost"] is not None:
-            try:
-                cv = float(r["s_cost"])
-                if cv > 0:
-                    cost = cv
-            except (TypeError, ValueError):
-                pass
-        if not (inp or out or cr or cw or cost is not None):
-            void.append(sid)
-            continue
-        raw_mcfg = r["s_mcfg"]
-        model = _parse_goose_model(raw_mcfg) if (isinstance(raw_mcfg, str) and raw_mcfg.lstrip().startswith("{")) else (str(raw_mcfg or "").strip() or "unknown")
-        prov = str(r["s_prov"] or "goose").strip().lower() or "goose"
-        title = str(r["s_name"] or r["s_desc"] or "").strip()
-        ts_ms = iso_ms(r["s_ts"])
-        events.append(
-            make_event(
-                "goose:%s" % sid, "goose", sid, "Goose", prov, model, "session",
-                ts_ms, inp, cr, cw, out, reported_cost=cost,
+        with one_record(conn, "goose"):
+            sid = str(r["id"] or "").strip()
+            if not sid:
+                continue
+            wd = str(r["s_wd"] or "").strip()
+            if is_dsbot_temp_dir(wd):
+                excluded.append(sid)
+                continue
+            inp, out, cr, cw = (token_count(r[k]) for k in ("s_in", "s_out", "s_cr", "s_cw"))
+            total = stated_total(r["s_total"])
+            # Goose states input with both cache shares in it, and a total of input and output. Only a row whose total says
+            # just that is taken so: an older or unknown one, with no total or one that counts the cache besides, stays.
+            if total == inp + out and cr + cw <= inp:
+                inp -= cr + cw
+            cost = None
+            if r["s_cost"] is not None:
+                try:
+                    cv = float(r["s_cost"])
+                    if cv > 0:
+                        cost = cv
+                except (TypeError, ValueError):
+                    pass
+            if not (inp or out or cr or cw or cost is not None):
+                void.append(sid)
+                continue
+            raw_mcfg = r["s_mcfg"]
+            model = _parse_goose_model(raw_mcfg) if (isinstance(raw_mcfg, str) and raw_mcfg.lstrip().startswith("{")) else (str(raw_mcfg or "").strip() or "unknown")
+            prov = str(r["s_prov"] or "goose").strip().lower() or "goose"
+            title = str(r["s_name"] or r["s_desc"] or "").strip()
+            ts_ms = iso_ms(r["s_ts"])
+            events.append(
+                timed(make_event(
+                    "goose:%s" % sid, "goose", sid, "Goose", prov, model, "session",
+                    ts_ms, inp, cr, cw, out, reported_cost=cost,
+                ))
             )
-        )
-        sess_rows.append(("goose", sid, title, wd))
+            sess_rows.append(("goose", sid, title, wd))
 
     _take_back(conn, "goose", void, excluded)
     insert_events(conn, events)
     upsert_sessions(conn, sess_rows)
-    meta_set_json(conn, "goose_sig_v1", sig)
+    meta_set_json(conn, "goose_sig_v2", sig)
     return {"files": 1, "events": len(events), "sessions": len(sess_rows), "excluded": 0}
 
 
@@ -236,7 +248,7 @@ def ingest_hermes(conn, db_paths=None):
             continue
     if not combined_sig:
         return {"files": 0, "events": 0, "sessions": 0, "excluded": 0}
-    if meta_json(conn, "hermes_sig_v1") == combined_sig:
+    if meta_json(conn, "hermes_sig_v2") == combined_sig:
         return {"files": len(targets), "events": 0, "sessions": 0, "excluded": 0}
 
     events = []
@@ -262,8 +274,8 @@ def ingest_hermes(conn, db_paths=None):
                     sql = (
                         "SELECT %(id)s AS sid, %(title)s AS s_title, %(cwd)s AS s_cwd, "
                         "%(model)s AS s_model, %(ts)s AS s_ts, "
-                        "%(inp)s AS s_in, %(out)s AS s_out, %(reas)s AS s_reas, "
-                        "%(cr)s AS s_cr, %(cw)s AS s_cw, %(cost)s AS s_cost "
+                        "%(inp)s AS s_in, %(out)s AS s_out, "
+                        "%(cr)s AS s_cr, %(cw)s AS s_cw, %(cost)s AS s_cost, %(paid)s AS s_paid, %(status)s AS s_status "
                         "FROM sessions"
                     ) % {
                         "id": id_col,
@@ -273,10 +285,11 @@ def ingest_hermes(conn, db_paths=None):
                         "ts": _pick_col(cols, "started_at", "created_at", "updated_at", default_sql="0"),
                         "inp": _pick_col(cols, "input_tokens", "prompt_tokens"),
                         "out": _pick_col(cols, "output_tokens", "completion_tokens"),
-                        "reas": _pick_col(cols, "reasoning_tokens"),
                         "cr": _pick_col(cols, "cache_read_tokens"),
                         "cw": _pick_col(cols, "cache_write_tokens"),
                         "cost": _pick_col(cols, "estimated_cost_usd", "estimated_cost", "cost_usd", "cost", default_sql="NULL"),
+                        "paid": _pick_col(cols, "actual_cost_usd", default_sql="NULL"),
+                        "status": _pick_col(cols, "cost_status", default_sql="''"),
                     }
                     rows = src.execute(sql).fetchall()
                 finally:
@@ -286,44 +299,46 @@ def ingest_hermes(conn, db_paths=None):
             return {"files": 0, "events": 0, "sessions": 0, "excluded": 0, "error": True}
 
         for r in rows:
-            raw_sid = str(r["sid"] or "").strip()
-            if not raw_sid:
-                continue
-            cwd = str(r["s_cwd"] or "").strip()
-            if is_dsbot_temp_dir(cwd):
-                excluded.append(prof_prefix + raw_sid)
-                continue
-            inp = max(0, int(r["s_in"] or 0))
-            out = max(0, int(r["s_out"] or 0)) + max(0, int(r["s_reas"] or 0))
-            cr = max(0, int(r["s_cr"] or 0))
-            cw = max(0, int(r["s_cw"] or 0))
-            cost = None
-            if r["s_cost"] is not None:
-                try:
-                    cv = float(r["s_cost"])
-                    if cv > 0:
-                        cost = cv
-                except (TypeError, ValueError):
-                    pass
-            if not (inp or out or cr or cw or cost is not None):
-                void.append(prof_prefix + raw_sid)
-                continue
-            sid = prof_prefix + raw_sid
-            title = str(r["s_title"] or "").strip()
-            model = str(r["s_model"] or "unknown").strip() or "unknown"
-            ts_ms = iso_ms(r["s_ts"])
-            events.append(
-                make_event(
-                    "hermes:%s" % sid, "hermes", sid, "Hermes", "hermes", model,
-                    "session", ts_ms, inp, cr, cw, out, reported_cost=cost,
+            with one_record(conn, "hermes"):
+                raw_sid = str(r["sid"] or "").strip()
+                if not raw_sid:
+                    continue
+                cwd = str(r["s_cwd"] or "").strip()
+                if is_dsbot_temp_dir(cwd):
+                    excluded.append(prof_prefix + raw_sid)
+                    continue
+                # `reasoning_tokens` is a share of output_tokens, as Hermes totals them: it is not added.
+                inp, out, cr, cw = (token_count(r[k]) for k in ("s_in", "s_out", "s_cr", "s_cw"))
+                cost = None
+                if r["s_cost"] is not None:
+                    try:
+                        cv = float(r["s_cost"])
+                        if cv > 0:
+                            cost = cv
+                    except (TypeError, ValueError):
+                        pass
+                paid = amount(r["s_paid"])  # 0 is an amount only where Hermes says it is the actual one
+                if paid is not None and (paid or r["s_status"] == "actual"):
+                    cost = paid
+                if not (inp or out or cr or cw or cost is not None):
+                    void.append(prof_prefix + raw_sid)
+                    continue
+                sid = prof_prefix + raw_sid
+                title = str(r["s_title"] or "").strip()
+                model = str(r["s_model"] or "unknown").strip() or "unknown"
+                ts_ms = iso_ms(r["s_ts"])
+                events.append(
+                    timed(make_event(
+                        "hermes:%s" % sid, "hermes", sid, "Hermes", "hermes", model,
+                        "session", ts_ms, inp, cr, cw, out, reported_cost=cost,
+                    ))
                 )
-            )
-            sess_rows.append(("hermes", sid, title, cwd))
+                sess_rows.append(("hermes", sid, title, cwd))
 
     _take_back(conn, "hermes", void, excluded)
     insert_events(conn, events)
     upsert_sessions(conn, sess_rows)
-    meta_set_json(conn, "hermes_sig_v1", combined_sig)
+    meta_set_json(conn, "hermes_sig_v2", combined_sig)
     return {"files": len(targets), "events": len(events), "sessions": len(sess_rows), "excluded": 0}
 
 

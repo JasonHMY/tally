@@ -8,15 +8,28 @@ nonisolated struct Snapshot: Codable, Sendable {
     }
     struct Plan: Codable, Hashable, Sendable {
         var provider: String, name: String, plan: String, at: Double, windows: [Window]
+        var seat: Int? // where the tool that asks for several accounts has it, whatever becomes of the others. Not every tool says so
         var now: Double?, number: Int?, tool: String? // the time it is looked at, which of several that look the same, and its name without what tells it apart: set by `plans(at:)`
+        var place: Int?, phase: Phase?, pin: String? // also set there: which of them it is, if that is certain, when its longest window starts again, and what a widget keeps to find it by
+    }
+    /// Two accounts are told apart by this: in which minute of its longest window, counted from 1970, it starts again.
+    struct Phase: Codable, Hashable, Sendable {
+        var length: Int, minute: Int
+        /// Two tools say the same moment a little differently.
+        func isAlike(_ other: Phase) -> Bool {
+            let apart = abs(minute - other.minute)
+            return length == other.length && min(apart, length - apart) <= 10
+        }
     }
     struct Day: Codable, Hashable, Sendable {
         var key: String, cost: [String: Double], tokens: [String: Double]
+        var unpriced = 0.0 // how many tokens have no price. A page up to 2.7.1 does not say
     }
     var generated_at: Double
     var midnight: Double // when the last of the days is over, where the page counts them
     var limits: [Plan]? // a page from before 2.3 has none
     var days: [Day] // the last one is today
+    var from: String? // whose numbers these are, once they are kept: see `Store.source`
 }
 
 nonisolated extension Snapshot.Day {
@@ -26,6 +39,7 @@ nonisolated extension Snapshot.Day {
         key = (try? said?.decode(String.self, forKey: .key)) ?? ""
         cost = (try? said?.decode([String: Double].self, forKey: .cost)) ?? [:]
         tokens = (try? said?.decode([String: Double].self, forKey: .tokens)) ?? [:]
+        unpriced = (try? said?.decode(Double.self, forKey: .unpriced)) ?? 0
     }
 }
 
@@ -35,6 +49,7 @@ nonisolated extension Snapshot {
         generated_at = try said.decode(Double.self, forKey: .generated_at)
         midnight = try said.decode(Double.self, forKey: .midnight)
         limits = try said.decodeIfPresent([Plan].self, forKey: .limits)
+        from = try said.decodeIfPresent(String.self, forKey: .from)
         var all = try said.decode([Day].self, forKey: .days)
         // The days follow one another, so a key that cannot be read is counted from one that can. As dates alone, in no zone.
         let key = { (date: Date) in date.formatted(.iso8601.year().month().day()) }
@@ -69,13 +84,27 @@ nonisolated extension Snapshot {
     /// told apart by their plan, those with the same one by a number, as on the page. One without a window that can be read says
     /// nothing: it is left out, not shown as full.
     func plans(at now: Double) -> [Plan] {
-        let all = limits ?? []
+        let all = limits ?? [], phases = all.map(\.ownPhase)
+        /// Which one of those that look the same. Where a seat is empty nobody knows whose it was, nor which of the others was the
+        /// second one then. Who has only one is not left without it: for that one no number was ever kept.
+        func place(_ i: Int) -> Int? {
+            let tool = all.filter { $0.provider == all[i].provider && $0.name == all[i].name }, seats = Set(tool.compactMap(\.seat))
+            guard tool.count == 1 || seats.count == seats.max() ?? 0 else { return nil }
+            return 1 + all.indices.count { all[$0].base == all[i].base && (all[$0].seat ?? .max, $0) < (all[i].seat ?? .max, i) }
+        }
         return all.enumerated().map { i, plan in
             var plan = plan
             let same = { (x: Plan) in (x.provider, x.name, x.plan) == (all[i].provider, all[i].name, all[i].plan) }
             let alike = all.count(where: same), accounts = all.count { $0.provider == plan.provider && $0.name == plan.name }
             (plan.now, plan.tool) = (now, plan.name)
             if alike > 1 { plan.number = all[...i].count(where: same) }
+            (plan.place, plan.phase) = (place(i), phases[i])
+            // Only what no other one has tells it from them.
+            let seat = plan.seat.flatMap { seat in all.count { same($0) && $0.seat == seat } == 1 ? seat : nil }
+            let phase = phases[i].flatMap { own in all.indices.count { same(all[$0]) && phases[$0]?.isAlike(own) == true } == 1 ? own : nil }
+            if alike == 1 || seat != nil || phase != nil {
+                plan.pin = [plan.base, seat.map { "\($0)" } ?? "", phase.map { "\($0.length):\($0.minute)" } ?? "", alike == 1 ? "alone" : ""].joined(separator: "|")
+            }
             if accounts > alike { plan.name = plan.whole } else if let n = plan.number { plan.name += " \(n)" }
             plan.windows = plan.windows.map { w in
                 if let resets = w.resets, resets <= now { Window(scope: w.scope, minutes: w.minutes, used: 0, resets: nil, at: w.at) } else { w }
@@ -84,12 +113,39 @@ nonisolated extension Snapshot {
         }.filter { !$0.windows.isEmpty } // last, so that the others keep their numbers
     }
 
-    /// The plan with this id. Before 2.4 the tool was no part of it: "google" was the first one of Google, "google  2" the second.
+    /// The plan that a widget is about, by its pin. Nothing where that is not certain, or where its seat says one and the time its
+    /// week starts again says another: the numbers of another account are worse than none. A new time alone says nothing, since
+    /// for some tools a week begins with the first call.
+    ///
+    /// Up to 2.7.1 a widget kept the first or the second one of those there were, and before 2.4 the tool was no part of it:
+    /// "google" was the first one of Google, "google  2" the second.
     static func chosen(_ id: String, of plans: [Plan]) -> Plan? {
-        plans.first { $0.id == id } ?? plans.enumerated().first { i, plan in
-            let before = plans[..<i].count { $0.provider == plan.provider && $0.plan == plan.plan }
-            return "\(plan.provider) \(plan.plan) \(before > 0 ? "\(before + 1)" : "")".trimmingCharacters(in: .whitespaces) == id
-        }?.element
+        let parts = id.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 4 else {
+            return plans.first { plan in plan.place.map { plan.base + ($0 > 1 ? " \($0)" : "") } == id } ?? plans.enumerated().first { i, plan in
+                let counted = plans[...i].filter { $0.provider == plan.provider && $0.plan == plan.plan }
+                // Also one that is alone now can have come after another one, which was counted here.
+                let isShort = { (x: Plan) in x.place == nil || (x.seat ?? 1) > 1 && !plans.contains { $0.provider == x.provider && $0.tool == x.tool && $0.seat != x.seat } }
+                guard let place = plan.place, counted.count == 1 || !counted.contains(where: isShort) else { return false }
+                let before = counted.count { $0.base != plan.base } + place - 1
+                return "\(plan.provider) \(plan.plan) \(before > 0 ? "\(before + 1)" : "")".trimmingCharacters(in: .whitespaces) == id
+            }?.element
+        }
+        let alike = plans.filter { $0.base == parts[0] }, seat = Int(parts[1]), time = parts[2].split(separator: ":").compactMap { Int($0) }
+        let only = { (found: [Plan]) in found.count == 1 ? found[0] : nil }
+        let timed = time.count == 2 ? alike.filter { $0.phase?.isAlike(.init(length: time[0], minute: time[1])) == true } : []
+        let seated = seat == nil ? [] : alike.filter { $0.seat == seat }
+        if let one = only(seated) { return timed.isEmpty || timed.contains(one) ? one : nil }
+        if !seated.isEmpty { return only(seated.filter(timed.contains)) }
+        if let one = only(timed), seat == nil || one.seat == nil { return one }
+        // There never was another one, and there is none now. Where a second machine has it at another seat, the time has to be the same.
+        guard parts[3] == "alone", let one = only(plans.filter { $0.provider == alike.first?.provider && ($0.tool ?? $0.name) == (alike[0].tool ?? alike[0].name) }), one.number == nil else { return nil }
+        return seat == nil || one.seat == nil || timed.contains(one) ? one : nil
+    }
+    /// What to call one that is not there: its tool and its plan.
+    static func called(_ id: String) -> String {
+        let base = id.split(separator: "|").first.map(String.init) ?? id
+        return base.contains(" ") ? String(base.drop { $0 != " " }.dropFirst()) : base
     }
 
     /// When a widget has to look different although nobody answers any more: the day is over, a window starts again, the numbers
@@ -140,7 +196,14 @@ nonisolated extension Snapshot.Window {
 }
 
 nonisolated extension Snapshot.Plan {
-    /// Two accounts of one tool differ only in their numbers, so the plan is part of it. The first has no number here: widgets have kept it that way.
+    fileprivate var base: String { [provider, tool ?? name, plan].filter { !$0.isEmpty }.joined(separator: " ") }
+    fileprivate var ownPhase: Snapshot.Phase? {
+        let longest = windows.max { ($0.minutes, $0.scope.isEmpty ? 1 : 0, $0.scope) < ($1.minutes, $1.scope.isEmpty ? 1 : 0, $1.scope) }
+        guard let longest, longest.minutes >= 1, let resets = longest.resets else { return nil }
+        return .init(length: Int(longest.minutes), minute: Int((resets / 60_000).truncatingRemainder(dividingBy: longest.minutes)))
+    }
+
+    /// Two accounts of one tool differ only in their numbers, so the plan is part of it. For a list, not to be kept: see `pin`.
     var id: String { [provider, tool ?? name, plan, number.map { $0 > 1 ? "\($0)" : "" } ?? ""].filter { !$0.isEmpty }.joined(separator: " ") }
     /// With its plan, also where that tells nothing apart.
     var whole: String { [tool ?? name, plan, number.map { "\($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: " ") }

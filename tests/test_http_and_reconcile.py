@@ -11,10 +11,11 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-from tally import config, db, http_server
+from tally import analytics, config, db, http_server
 from tally.http_server import make_server
 from tally.ingest import ensure_fresh
 
@@ -50,6 +51,17 @@ class TestHTTPServer(unittest.TestCase):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=headers or {})
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, resp.read()
+
+    def test_the_page_of_one_machine_knows_no_holidays(self):
+        """Only a hub can have them (tests/test_hub.py), also where the setting is in the environment."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, TALLY_HOLIDAY=folder):
+            Path(folder, "head.html").write_text("<script src=/holiday/holiday.js></script>")
+            Path(folder, "holiday.js").write_text("")
+            self.assertEqual(self._get("/")[1], (Path(__file__).parent.parent / "web" / "index.html").read_bytes())
+            with self.assertRaises(urllib.error.HTTPError) as gone:
+                self._get("/holiday/holiday.js")
+            self.assertEqual(gone.exception.code, 404)
+            gone.exception.close()
 
     def test_tied_server_ends_with_its_parent(self):
         """The Mac app starts one. When the app is gone, however it went, so is the server."""
@@ -92,6 +104,7 @@ class TestHTTPServer(unittest.TestCase):
         cfg = json.loads(body)
         self.assertIn("label_en", cfg)
         self.assertIn("all_zones", cfg)
+        self.assertEqual(ov["refresh"], cfg["refresh"])  # a page that stays open hears of another choice with its numbers
         self.assertIn("offset", cfg)
         self.assertTrue(all("label_en" in z for z in cfg["zones"]))
 
@@ -249,6 +262,113 @@ class TestLocalServerGuards(TestHTTPServer):
                 if made:
                     made[0].shutdown()
                 thread.join(5)
+
+
+    def test_progress_is_the_apps_alone_and_the_same_as_the_overview(self):
+        def refused():
+            with self.assertRaises(urllib.error.HTTPError) as found:
+                self._get("/api/progress")
+            found.exception.close()
+            return found.exception.code
+
+        self.assertEqual(refused(), 404)
+        self.server.tied = True
+        with self.subTest("and only on this machine, whatever the app was started with"):
+            self.server.local_only = False
+            self.assertEqual(refused(), 404)
+            self.server.local_only = True
+        with closing(db.open_db(self.db_path)) as conn:
+            db.meta_set(conn, "first_read", "begun")
+            ahead = int(time.time() * 1000) + 86_400_000  # by a clock that is ahead: the pages do not count it yet
+            db.insert_events(conn, [db.make_event("ahead", "codex", "s9", "Codex", "openai", "gpt-5", "turn", ahead, 1, 0, 0, 1)])
+            conn.commit()
+        said = json.loads(self._get("/api/progress")[1])
+        self.assertEqual(said, {"reading": False, "first": True, "calls": 2, "tools": [
+            {"id": "antigravity", "name": "Antigravity", "provider": "google", "calls": 1},
+            {"id": "claude", "name": "Claude Code", "provider": "anthropic", "calls": 1}]})
+        whole = json.loads(self._get("/api/overview?range=all")[1])
+        self.assertEqual(said["calls"], whole["totals"]["calls"])
+        self.assertEqual({x["name"]: x["calls"] for x in said["tools"]}, {x["label"]: x["calls"] for x in whole["by_agent"]})
+
+    def test_without_a_number_it_says_what_is_read(self):
+        """The app shows that instead of a 0: "" is that the logs are still looked for."""
+        self.server.tied = True
+        self.server.reading = mock.Mock(is_alive=lambda: True)
+        with closing(db.open_db(self.db_path)) as conn:
+            db.meta_set(conn, "first_read", "begun")
+            conn.commit()
+        self.assertNotIn("tool", json.loads(self._get("/api/progress")[1]))
+        with closing(db.open_db(self.db_path)) as conn:
+            conn.execute("DELETE FROM events")
+            conn.commit()
+        for name in ("", "Codex"):
+            with mock.patch.object(http_server, "reading_now", lambda: name):
+                self.assertEqual(json.loads(self._get("/api/progress")[1])["tool"], name)
+
+    def test_progress_counts_only_what_is_new_and_only_the_first_time(self):
+        self.server.tied = True
+        with mock.patch.object(http_server, "build_progress") as count:
+            said = json.loads(self._get("/api/progress")[1])
+        self.assertEqual((said["reading"], said["first"], count.called), (False, False, False))  # there is a page to be shown at once
+        asked = []
+        with closing(db.open_db(self.db_path)) as conn:
+            conn.set_trace_callback(lambda sql: asked.append(sql) if "sum(calls)" in sql else None)
+            first = analytics.build_progress(conn)
+            self.assertEqual(analytics.build_progress(conn), first)
+            self.assertEqual(len(asked), 1, "the same table is not added up twice")
+            with closing(db.open_db(self.db_path)) as other:
+                db.insert_events(other, [db.make_event("more", "claude", "s1", "Claude Code", "anthropic", "claude-opus-5-5", "turn", 1795500000000, 1, 0, 0, 1)])
+                other.commit()
+            self.assertEqual(analytics.build_progress(conn)["calls"], first["calls"] + 1)
+            self.assertEqual(len(asked), 2)
+
+    def test_the_first_reading_is_followed_and_goes_on_after_an_end(self):
+        """The app shows the numbers while they are counted. Ended on the way, the next start goes on and is still the first."""
+        first = Path(self.tmp.name) / "first.db"
+        event = lambda i: db.make_event("n%d" % i, "claude", "s", "Claude Code", "anthropic", "claude-opus-5-5", "turn", 1795500000000, 1, 0, 0, 1)
+        real, before = http_server.make_server, []
+        for turn, ends in ((1, False), (2, True)):
+            step, made = threading.Event(), []
+
+            def slow(db_path=None, **_):
+                with db.open_db(db_path) as conn:
+                    db.insert_events(conn, [event(turn)])
+                step.wait(5)
+                if not ends:
+                    raise SystemExit  # as when somebody quits
+
+            def make(**kwargs):
+                made.append(real(**kwargs))
+                return made[-1]
+
+            with mock.patch.object(http_server, "ensure_fresh", side_effect=slow), mock.patch.object(http_server, "make_server", make), \
+                    mock.patch.object(http_server, "stop_with_parent"), mock.patch.object(http_server.os, "_exit") as gone, \
+                    mock.patch.object(http_server.traceback, "print_exc"), mock.patch("builtins.print"):
+                thread = threading.Thread(target=http_server.main, args=(["--port", "0", "--db", str(first), "--tied"],), daemon=True)
+                thread.start()
+
+                def ask(until):
+                    for _ in range(150):
+                        if made and made[0].reading:
+                            with urllib.request.urlopen("http://127.0.0.1:%d/api/progress" % made[0].server_address[1], timeout=2) as resp:
+                                said = json.loads(resp.read())
+                            if until(said):
+                                return said
+                        time.sleep(0.02)
+                    self.fail("it does not say so")
+
+                try:
+                    said = ask(lambda x: x["calls"] == turn)
+                    self.assertEqual((said["reading"], said["first"]), (True, True))
+                    step.set()
+                    said = ask(lambda x: not x["reading"])
+                    self.assertEqual((said["first"], said["calls"]), (not ends, turn if not ends else 0))  # read to the end: the pages have the numbers
+                    self.assertEqual(gone.called, not ends)  # the app hears of it
+                finally:
+                    step.set()
+                    if made:
+                        made[0].shutdown()
+                    thread.join(5)
 
 
 class TestRealLocalDataReconciliation(unittest.TestCase):

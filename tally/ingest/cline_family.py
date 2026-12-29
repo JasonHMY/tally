@@ -28,7 +28,7 @@ _EXTENSIONS = (
         "label": "Cline",
         "ext_id": "saoudrizwan.claude-dev",
         "env_var": "TALLY_CLINE_DIRS",
-        "sig_prefix": "cline_task_v2:",
+        "sig_prefix": "cline_task_v3:",  # v3: every task is read once more, for the kind of the sub-agents' totals
     },
     {
         "id": "roo_code",
@@ -212,6 +212,21 @@ def _parse_api_req_metrics(entry):
     return raw_in, cr, cw, out, cost, model, provider, payload.get("apiProtocol")
 
 
+def _several_subagents(status, inp, out):
+    """Whether a `subagent_usage` total is known to hold several calls: the `subagent` status before it lists the
+    sub-agents it adds up, and two or more of them have numbers of their own, which give this total. One sub-agent may
+    have made one call or many, and nothing says which. (SubagentToolHandler.ts of v3.89.2, message-translator.ts of
+    commit 9989d14.)
+    """
+    try:
+        data = json.loads(status)
+        each = [(number(a.get("inputTokens")), number(a.get("outputTokens"))) for a in data["items"]]
+    except (KeyError, *BAD_ROW):
+        return False
+    called = [used for used in each if any(used)]
+    return len(called) > 1 and [sum(column) for column in zip(*called)] == [inp, out]
+
+
 def _message_id(conn, prefix, ts, idx, taken):
     """The id of one request: its time and its place in the list, as released Tally made it.
 
@@ -287,10 +302,13 @@ def _ingest_extension(conn, ext_cfg, custom_dirs=None):
         sid = task_dir.name
         events = []
         taken = set()
+        status = ""  # what the last `subagent` message said
 
         for idx, msg in enumerate(messages):
             if not isinstance(msg, dict):
                 continue
+            if msg.get("type") == "say" and msg.get("say") == "subagent":
+                status = msg.get("text")
             # subagent_usage is the only record of what Cline's sub-agents used. deleted_api_reqs adds up calls that
             # were counted while their messages were still there.
             if msg.get("type") != "say" or msg.get("say") not in ("api_req_started", "subagent_usage"):
@@ -305,6 +323,7 @@ def _ingest_extension(conn, ext_cfg, custom_dirs=None):
             # Roo and its forks give the whole prompt as tokensIn once they say which protocol it was.
             if ext_cfg.get("tokens_in_holds_cache") and protocol and inp >= cr + cw:
                 inp -= cr + cw
+            total = msg.get("say") == "subagent_usage" and _several_subagents(status, inp, out)
             ev_id = _message_id(conn, "%s:%s:" % (source, sid), msg.get("ts"), idx, taken)
             events.append(
                 make_event(
@@ -314,7 +333,7 @@ def _ingest_extension(conn, ext_cfg, custom_dirs=None):
                     agent,
                     final_prov,
                     final_model,
-                    "turn",
+                    "session" if total else "turn",
                     ts_ms,
                     inp,
                     cr,

@@ -18,13 +18,14 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as TooLate
 from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 
-from tally import config, db
+from tally import analytics, config, db
 
 
 class TestSetup(unittest.TestCase):
@@ -95,7 +96,7 @@ def batch(*events, device="laptop", sessions=()):
 
 
 def packed(body):
-    return gzip.compress(json.dumps(body).encode())
+    return gzip.compress(json.dumps(body).encode(), mtime=0)
 
 
 def request(path, target="/api/health", method="GET", headers=None, body=None, logins=(OWNER,)):
@@ -135,6 +136,9 @@ class HubCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.addCleanup(config.set_data_dir, config.DATA)
+        held = mock.patch.object(hub, "HOLD", 0)
+        held.start()
+        self.addCleanup(held.stop)
         self.server = hub.make_server()
         self.addCleanup(self.server.server_close)
         thread = threading.Thread(target=self.server.serve_forever, args=(0.01,))
@@ -158,6 +162,33 @@ class HubCase(unittest.TestCase):
     def rows(self, sql):
         with closing(db.open_db()) as conn:
             return [tuple(row) for row in conn.execute(sql)]
+
+    def test_the_order_by_cost_looks_into_the_table_only_for_what_is_shown(self):
+        """The table of calls is not in the order of time. Reading every call of the time asked for from it, in that
+        order, was most of the wait for the order by cost."""
+        self.assertEqual(self.push(batch(*(event("e%d" % n, tokens=n + 1) for n in range(20))))[0], 200)
+        for query in ({}, {"model": ["gpt-6.2-sol"]}, {"device": ["laptop"]}, {"agent": ["Codex"]}):
+            with self.subTest(query), closing(db.open_db()) as conn:
+                said = []
+                conn.set_trace_callback(said.append)
+                found = analytics.build_calls(conn, dict(query, range=["all"], sort=["cost"], limit=["5"]), hourly=True)
+                conn.set_trace_callback(None)
+                self.assertEqual([row["id"] for row in found["rows"]], ["e19", "e18", "e17", "e16", "e15"])
+                sorts = [sql for sql in said if "ORDER BY (CASE" in sql]
+                self.assertEqual(len(sorts), 1, said)
+                plan = [step[3] for step in conn.execute("EXPLAIN QUERY PLAN " + sorts[0])]
+                self.assertTrue(any("USING COVERING INDEX" in step for step in plan), plan)
+
+    def test_a_call_removed_while_the_list_is_read_is_left_out(self):
+        self.assertEqual(self.push(batch(*(event("e%d" % n, tokens=n + 1) for n in range(3))))[0], 200)
+        with closing(db.open_db()) as conn, closing(db.open_db()) as other:
+            def meanwhile(sql):  # as a tool's reader does on one's own machine, where nothing holds the moment
+                if "ORDER BY (CASE" not in sql and "WHERE rowid=" in sql:
+                    with other:
+                        other.execute("DELETE FROM events WHERE id='e1'")
+            conn.set_trace_callback(meanwhile)
+            found = analytics.build_calls(conn, {"range": ["all"], "sort": ["cost"]})
+        self.assertEqual([row["id"] for row in found["rows"]], ["e2", "e0"])
 
     def test_known_tools(self):
         self.assertEqual([x for x in self.fetch("/api/tools")[1]["read"] if x["used"]], [])
@@ -234,6 +265,45 @@ class TestHub(HubCase):
                 self.assertIn("script-src 'self';", headers["Content-Security-Policy"])
                 self.assertIn("style-src 'self' 'unsafe-inline'", headers["Content-Security-Policy"])
 
+    def test_only_a_page_whose_owner_has_a_folder_for_it_is_dressed_for_a_holiday(self):
+        get = lambda path, **more: request(self.sock, path, **more)
+        same = lambda headers: {k: v for k, v in headers.items() if k not in ("Date", "ETag", "Content-Length")}
+        page = (config.WEB / "index.html").read_bytes()
+        status, plain, body = get("/")
+        self.assertEqual((status, body), (200, page))
+        self.assertEqual(get("/holiday/holiday.js")[0], 404)
+        folder = self.root / "holiday"
+        folder.mkdir()
+        head = b'  <script async src="/holiday/holiday.js"></script>\n'
+        (folder / "head.html").write_bytes(head)
+        (folder / "holiday.js").write_bytes(b"// here")
+        (folder / "notes.txt").write_text("not for the page")
+        (self.root / "secret.js").write_text("outside")
+        (folder / "link.js").symlink_to(self.root / "secret.js")
+        self.server.holiday = str(folder)
+        for path in ("/", "/index.html"):
+            status, headers, body = get(path)
+            self.assertEqual((status, body), (200, page.replace(b"  <title>", head + b"  <title>")))
+            self.assertEqual(body.replace(head, b""), page)
+            self.assertEqual(same(headers), same(plain))  # the policy too: what is loaded is of this page
+        status, headers, body = get("/holiday/holiday.js")
+        self.assertEqual((status, headers.get_content_type(), body), (200, "application/javascript", b"// here"))
+        self.assertEqual(headers["Content-Security-Policy"], plain["Content-Security-Policy"])
+        self.assertEqual(get("/js/main.js")[2], (config.WEB / "js" / "main.js").read_bytes())
+        for path in ("/holiday/", "/holiday", "/holiday/../secret.js", "/holiday/%2e%2e/secret.js", "/holiday/..%2fsecret.js", "/holiday//secret.js",
+                     "/holiday/" + str(self.root / "secret.js"), "/holiday/%2f" + str(self.root / "secret.js"), "/holiday/link.js",
+                     "/holiday/notes.txt", "/holiday/js/main.js", "/holiday/.hidden.js", "/holidays/holiday.js", "/holiday/a%00.js"):
+            with self.subTest(path=path):
+                self.assertEqual(get(path)[0], 404)
+        for path in ("/", "/holiday/holiday.js", "/holiday/none.js"):
+            self.assertEqual(get(path, logins=())[0], 403)  # whoever is not let in hears nothing of it
+        (folder / "head.html").unlink()  # taken away again, without a new start
+        self.assertEqual(get("/")[2], page)
+        with mock.patch.dict(os.environ, TALLY_SOCKET=str(self.root / "other.sock"), TALLY_HOLIDAY=str(folder)):
+            other = hub.make_server()
+        self.addCleanup(other.server_close)
+        self.assertEqual(other.holiday, str(folder))
+
     def test_manifest_icons_and_small_json(self):
         for path, mime in (("/manifest.webmanifest", "application/manifest+json"),
                            ("/icon-512.png", "image/png"), ("/healthz", "application/json")):
@@ -252,6 +322,34 @@ class TestHub(HubCase):
         with mock.patch.object(hub.time, "time", return_value=expiry + 60), \
                 mock.patch.object(hub.time, "monotonic", return_value=160):
             self.assertEqual(self.fetch("/api/overview")[1]["by_device"][0]["state"], "stale")
+
+    def test_how_often_is_picked_once_and_told_to_all(self):
+        times = lambda: {k: v for k, v in self.fetch("/api/config")[1]["refresh"].items() if k in ("seconds", "page", "bar")}
+        pick = lambda seconds: self.fetch("/api/config", "POST", {**PAGE, "Sec-Fetch-Site": "same-origin"}, json.dumps({"refresh": seconds}).encode())[0]
+        self.assertEqual(times(), {"seconds": 600, "page": 60, "bar": 300})  # as it was before it could be picked
+        zone = self.fetch("/api/config")[1]["timezone"]
+        self.assertNotIn("refresh", self.push(batch())[1])
+        for seconds, page, bar in ((30, 30, 30), (90, 60, 90), (600, 60, 300), (3600, 60, 300)):
+            self.assertEqual(pick(seconds), 200)
+            self.assertEqual(times(), {"seconds": seconds, "page": page, "bar": bar})
+            self.assertEqual(self.push(batch())[1]["refresh"], seconds)
+        for wrong in (29, 3601, 0, -60, 60.5, "60", True, [60]):
+            self.assertEqual(pick(wrong), 400, wrong)
+        self.assertEqual(times()["seconds"], 3600)
+        self.assertEqual(self.fetch("/api/config")[1]["timezone"], zone)
+        config.CONFIG["refresh"] = None
+        hub.init_storage()  # started again
+        self.assertEqual(times()["seconds"], 3600)
+        self.assertEqual(pick(None), 200)
+        self.assertEqual(times()["seconds"], 600)
+        self.assertNotIn("refresh", self.push(batch())[1])
+
+    def test_the_overview_says_how_often_too(self):
+        said = lambda: self.fetch("/api/overview?range=all")[1]["refresh"]
+        with mock.patch.object(hub, "HOLD", 20):
+            self.assertEqual(said(), self.fetch("/api/config")[1]["refresh"])
+            self.fetch("/api/config", "POST", {**PAGE, "Sec-Fetch-Site": "same-origin"}, b'{"refresh": 90}')
+            self.assertEqual((said()["seconds"], said()), (90, self.fetch("/api/config")[1]["refresh"]))
 
     def test_browser_settings(self):
         for target, data in (("/api/config", {"timezone": "UTC"}),
@@ -294,11 +392,15 @@ class TestHub(HubCase):
     def test_retries_and_account_totals(self):
         sessions = [["codex", "s1", "Title", "/project"]]
         data = batch(event(), event("e2", "cursor"), event("e3", "grokbot"), sessions=sessions)
+        data["events"][1][3], data["events"][2][3] = "Cursor", "GrokBot"
         for _ in range(2):
             self.assertEqual(self.push(data), (200, {"ok": True, "events": 3, "sessions": 1}))
         self.assertEqual(self.push(batch(event(tokens=99), device="desktop"))[0], 200)
         self.assertEqual(self.rows("SELECT id, device, input, dirty FROM events ORDER BY id"),
                          [("e1", "desktop", 99, 0), ("e2", "account", 42, 0), ("e3", "account", 42, 0)])
+        for kept, tools in (("", ["Cursor", "GrokBot"]), ("&agent=GrokBot", ["GrokBot"])):  # two tools have an account, and a row says whose it is
+            rows = self.fetch("/api/overview?range=all" + kept)[1]["by_device"]
+            self.assertEqual([row.get("agents") for row in rows if row["id"] == "account" or "agents" in row], [tools])
         self.assertEqual(self.rows("SELECT title, dirty FROM sessions"), [("Title", 0)])
         self.assertEqual(self.fetch("/api/session?source=codex&id=s1")[1]["label"], "Title")
         self.assertEqual(self.push(batch())[1], {"ok": True, "events": 0, "sessions": 0})
@@ -393,6 +495,25 @@ class TestHub(HubCase):
                     self.assertEqual({r[0] for r in conn.execute("SELECT device FROM held")}, set(said) - {owner})
                 conn.execute("ROLLBACK TO once")
 
+    def test_of_equal_copies_it_is_always_the_same_that_counts(self):
+        """The one that counted is taken back, and two others are as full and as early. Which of them counts is not for the
+        order to say in which the database happens to give them."""
+        cost = lambda dollars: event(tokens=20)[:15] + [dollars] + event()[16:]
+        for order in itertools.permutations([("desk", .1), ("air", .2), ("mini", .3)]):
+            left = set()
+            for backwards in (0, 1):
+                with closing(db.open_db()) as conn:
+                    conn.execute("PRAGMA reverse_unordered_selects=%d" % backwards)
+                    conn.execute("BEGIN")
+                    hub.store_event(conn, event(tokens=30), "laptop", 1)
+                    for device, dollars in order:
+                        hub.store_event(conn, cost(dollars), device, 1)
+                    hub.store_event(conn, event(tokens=0)[:10] + [0] * 5 + [None, None, None], "laptop", 0)
+                    left.add(tuple(conn.execute("SELECT device, input, reported_cost FROM events").fetchone()))
+                    conn.execute("ROLLBACK")
+            with self.subTest(order):
+                self.assertEqual(len(left), 1, left)
+
     def test_a_late_retry_does_not_undo_a_correction(self):
         """4 tokens are sent, corrected to 9, and then the first request arrives once more."""
         old, new = batch(event(tokens=4)), batch(event(tokens=9))
@@ -430,8 +551,7 @@ class TestHub(HubCase):
         bad = [batch(event(), event()[:-1]), batch(event(), event() + ["extra"]), batch(event(), None),
                batch(event(), sessions=[["a", "b", "c", "d" * 501]]),
                batch(event(), sessions=[["a", "b", 2, ""]]), batch(event(), sessions=[["a", "b"]]),
-               batch(device="server"), batch(device="account"), batch(device="unknown"), {**batch(), "v": True},
-               {**batch(), "v": 2}, {**batch(), "extra": "text"}, {**batch(), "events": {}},
+               batch(device=1), {**batch(), "v": True}, {**batch(), "extra": "text"}, {**batch(), "events": {}},
                batch(*([event()] * 5001)), batch(sessions=[["a", "b", "", ""]] * 5001)]
         for i, value in ((0, ""), (1, "Bad-id"), (2, 1), (3, ""), (4, "a" * 41), (5, ""), (6, None),
                          (7, "a" * 201), (8, ""), (9, 1234), (9, int(time.time() * 1000) + 90_000_000),
@@ -444,6 +564,12 @@ class TestHub(HubCase):
         for i, data in enumerate(bad):
             with self.subTest(case=i):
                 self.assertEqual(self.push(data)[0], 400)
+        # What is wrong with the request as a whole has another status, and says what.
+        for data, reason in ((batch(event(), device="server"), "device"), (batch(event(), device="account"), "device"),
+                             (batch(event(), device="unknown"), "device"), ({**batch(event()), "v": 2}, "version"),
+                             ({"v": 2, "of": "another shape"}, "version")):
+            with self.subTest(data):
+                self.assertEqual(self.push(data), (409, {"error": "Conflict", "reason": reason}))
         for table in ("events", "sessions", "devices"):
             self.assertEqual(self.rows("SELECT count(*) FROM " + table), [(0,)])
 
@@ -528,10 +654,11 @@ class TestHub(HubCase):
                    TALLY_COLLECT_DIR=str(self.inbox), TALLY_IMPORT_DIR=str(self.root / "absent"))
         with subprocess.Popen(command, env=env, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
-                until = time.monotonic() + 5
+                until = time.monotonic() + 30
                 while time.monotonic() < until and proc.poll() is None:
                     try:
-                        status, _, body = request(sock, "/api/overview?range=all")
+                        # Asked in another way each time: an answer from before the heartbeat was read is kept for HOLD seconds.
+                        status, _, body = request(sock, "/api/overview?range=all&at=%d" % time.monotonic_ns())
                         if status == 200 and any(d["id"] == "server" and d["last_sync"] for d in json.loads(body)["by_device"]):
                             break
                     except (ConnectionRefusedError, FileNotFoundError):
@@ -641,6 +768,103 @@ class TestHub(HubCase):
             finally:
                 resume.set()
 
+    def several_machines(self):
+        """Two machines and an account over some days: a price with steps and one for writing the cache, a fast call, one
+        of no price, and a tool's own price, which is one sum."""
+        now = time.time_ns() // 10**6
+        def call(key, days, model="gpt-6.2-sol", source="codex", agent="Codex", raw="", tokens=1000, write=4, reported=None):
+            return [key, source, "s-" + key[-1], agent, "openai", model, raw, "", "turn", now - days * 86_400_000,
+                    tokens, 70, write, min(write, 1), 50, reported, 1200, 100]
+        for device, days in (("laptop", (0, 0, 1, 3, 9, 40, 41)), ("desktop", (0, 2, 3, 40, 200))):
+            sent = [call("%s-%d" % (device, i), day, tokens=1000 + 7 * i, write=4 if i % 2 else 0,
+                         raw="gpt-6.2-sol-fast" if i == 2 else "") for i, day in enumerate(days)]
+            sent += [call(device + "-x", 0, model="nobody-1"), call(device + "-long", 9, tokens=400_000),
+                     call(device + "-opus", 3, model="claude-opus-5-6", source="claude", agent="Claude Code")]
+            sent += [call(device + "-grok%d" % i, i, model="grok-bot-default", source="grokbot", agent="GrokBot", reported=0.1 + i / 7)
+                     for i in (0, 3, 40)]
+            self.assertEqual(self.push(batch(*sent, device=device))[0], 200)
+
+    def test_days_and_machines_come_from_one_pass(self):
+        self.several_machines()
+        slots = lambda groups: [{name: getattr(g, name) for name in analytics.Group.__slots__} for g in groups]
+        with closing(db.open_db()) as conn:
+            for hourly in (True, False):
+                for start, unit, picked in ((0, "day", {}), (0, "day", {"device": "laptop"}), (0, "day", {"model": "nobody-1"}),
+                                            (0, "day", {"agent": "GrokBot"}), (time.time_ns() // 10**6 - 86_400_000, "hour", {})):
+                    with self.subTest(hourly=hourly, start=start, **picked):
+                        days, machines = analytics.days_and_machines(conn, start, unit, hourly=hourly, **picked)
+                        alone = analytics.fetch_groups(conn, start, bucket=unit, hourly=hourly, **picked)
+                        every = {k: v for k, v in picked.items() if k != "device"}  # the machines stay in sight
+                        apart = analytics.fetch_groups(conn, start, bucket="device", hourly=hourly, **every)
+                        self.assertTrue(alone and apart)
+                        for found, wanted in ((days, alone), (machines, apart)):
+                            for one, other in zip(slots(found), slots(wanted), strict=True):
+                                for a, b in zip(one.pop("parts"), other.pop("parts"), strict=True):
+                                    self.assertAlmostEqual(a, b, places=12)  # a sum of sums may differ in the last digit
+                                self.assertEqual(one, other)
+            said = []
+            conn.set_trace_callback(said.append)
+            analytics.build_overview(conn, {"range": ["all"], "lists": ["0"]}, hourly=True)
+            conn.set_trace_callback(None)
+        passes = [sql for sql in said if "FROM hourly AS events" in sql and "GROUP BY" in sql]
+        self.assertEqual(len(passes), 1, passes)  # the table of hours was most of the wait, and was read twice
+
+    def test_the_names_of_the_models_are_found_without_reading_every_hour(self):
+        self.several_machines()
+        with closing(db.open_db()) as conn:
+            plan = [step[3] for step in conn.execute("EXPLAIN QUERY PLAN " + analytics.HOURLY_MODELS_SQL)]
+            self.assertTrue(any("idx_hourly_model" in step for step in plan), plan)
+            self.assertFalse(any(step.startswith("SCAN hourly") for step in plan), plan)
+            self.assertEqual(sorted(m for m, in conn.execute(analytics.HOURLY_MODELS_SQL)),
+                             sorted(m for m, in conn.execute("SELECT DISTINCT model FROM hourly")))
+
+    def held(self, pool, wanted):
+        """A sum for `wanted` that has begun and does not end before it is let go."""
+        started, resume, build = threading.Event(), threading.Event(), hub.analytics.build_overview
+
+        def slow(conn, args, **kwargs):
+            if args["range"] == [wanted]:
+                started.set()
+                resume.wait(5)
+            return build(conn, args, **kwargs)
+
+        patched = mock.patch.object(hub.analytics, "build_overview", slow)
+        patched.start()
+        self.addCleanup(patched.stop)
+        waiting = pool.submit(self.fetch, "/api/overview?lists=0&range=" + wanted)
+        self.addCleanup(resume.set)
+        self.assertTrue(started.wait(3))
+        return resume, waiting
+
+    def test_a_short_time_does_not_wait_behind_a_long_one(self):
+        self.several_machines()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            resume, long = self.held(pool, "all")
+            try:
+                for short in ("today", "24h", "7d"):
+                    self.assertEqual(pool.submit(self.fetch, "/api/overview?lists=0&range=" + short).result(2)[0], 200)
+                other = pool.submit(self.fetch, "/api/overview?lists=0&range=30d")  # long ones still take turns
+                with self.assertRaises(TooLate):
+                    other.result(0.3)
+            finally:
+                resume.set()
+            self.assertEqual((long.result(5)[0], other.result(5)[0]), (200, 200))
+
+    def test_a_changed_price_waits_for_the_sums_that_are_under_way(self):
+        self.several_machines()
+        change = lambda: self.fetch("/api/prices", "POST", {**PAGE, "Sec-Fetch-Site": "same-origin"},
+                                    json.dumps({"model": "gpt-6.2-sol", "input": 7, "output": 8}).encode())[0]
+        for wanted in ("today", "all"):
+            with self.subTest(wanted), ThreadPoolExecutor(max_workers=2) as pool:
+                resume, waiting = self.held(pool, wanted)
+                try:
+                    saved = pool.submit(change)
+                    with self.assertRaises(TooLate):
+                        saved.result(0.3)
+                finally:
+                    resume.set()
+                self.assertEqual((waiting.result(5)[0], saved.result(5)), (200, 200))
+
     def test_only_what_an_answer_shows_throws_it_away(self):
         now = time.time_ns() // 10**6
         window = {"scope": "", "minutes": 10080, "used": 57.0, "resets": now + 86_400_000}
@@ -671,6 +895,29 @@ class TestHub(HubCase):
             self.assertEqual(built({**same, "limits": [{**plans[0], "windows": [{**window, "used": 58.0}]}]}), (1, 1, 1))
             self.assertEqual(built({**same, "sessions": [["codex", "s1", "Another", ""]]}), (1, 1, 1))
             self.assertEqual(built(batch(event(tokens=43))), (1, 1, 1))
+
+    def test_an_answer_is_used_for_a_while_though_new_calls_have_come(self):
+        clock = [1000.0]
+        calls = lambda: self.fetch("/api/overview?range=all")[1]["totals"]["calls"]
+        with mock.patch.object(hub, "HOLD", 20), mock.patch.object(hub.time, "monotonic", lambda: clock[0]):
+            self.push(batch(event("a")))
+            self.assertEqual(calls(), 1)
+            self.push(batch(event("b")))
+            clock[0] += 19
+            self.assertEqual(calls(), 1)  # nothing is added up again
+            clock[0] += 2
+            self.assertEqual(calls(), 2)
+            self.push(batch(event("c")))
+            self.assertEqual(calls(), 2)
+            clock[0] += 21
+            self.assertEqual(calls(), 3)
+            # What somebody changes is there at once.
+            post = lambda target, body: self.assertEqual(self.fetch(target, "POST", {**PAGE, "Sec-Fetch-Site": "same-origin"}, json.dumps(body).encode())[0], 200)
+            for number, (target, body) in enumerate((("/api/config", {"timezone": "UTC"}), ("/api/config", {"refresh": 60}),
+                                                     ("/api/prices", {"model": "gpt-6.2-sol", "input": 7, "output": 8}))):
+                self.push(batch(event("d%d" % number)))
+                post(target, body)
+                self.assertEqual(calls(), 4 + number, body)
 
     def test_old_days_that_arrive_late_are_on_the_widget_at_once(self):
         old, new = event("old"), event("new")
@@ -861,7 +1108,7 @@ class TestHub(HubCase):
             self.server.cache.clear()
             with mock.patch.object(hub.time, "time", return_value=1798380000 + seconds):
                 self.server.answer("/api/overview", "range=today")
-            (until, _), = self.server.cache.values()
+            (until, *_), = self.server.cache.values()
             self.assertLessEqual(until - time.monotonic(), longest)
 
     def test_import_and_push_share_one_history(self):
@@ -1030,6 +1277,91 @@ class TestMachinesAndHub(HubCase):
         hub.init_storage()
         self.assertEqual([self.say("laptop", 0), self.say("desktop"), self.say("laptop", 3)], [0, 0, 3])
 
+    def both_have_a_call(self):
+        """9 tokens of it say the laptop, which it counts for, and 7 the desktop."""
+        self.assertEqual([self.say("laptop", 9), self.say("desktop", 7)], [9, 9])
+
+    def kept(self):
+        """The other copies, the tokens by call and by hour."""
+        return self.rows("SELECT (SELECT COUNT(*) FROM held), (SELECT SUM(input) FROM events), (SELECT SUM(i) FROM hourly)")[0]
+
+    def copies(self):
+        """What the hub calls what it keeps of each machine. Under a new name a machine sends all again."""
+        return self.rows("SELECT k, v FROM meta WHERE k GLOB 'copies:*' ORDER BY k")
+
+    def new_price(self, model="new-model-301"):
+        config.save_model_price({"model": model, "input": 1, "output": 2}, self.server.save_setting)
+
+    def start_again(self):
+        names = self.copies()
+        hub.init_storage()
+        self.assertEqual(self.copies(), names, "no machine is asked for all it has")
+        self.assertEqual(self.rows("SELECT v FROM meta WHERE k='hourly_sql'"), [(hub.hourly_sql(),)])
+
+    def test_a_new_price_keeps_the_copy_of_a_machine_that_is_off(self):
+        self.both_have_a_call()
+        self.new_price()
+        hub.init_storage()
+        copies = self.kept()[0]
+        self.say("laptop", 2)  # the desktop is off for good
+        self.assertEqual((copies, *self.kept()[1:]), (1, 7, 7))
+
+    def test_a_table_of_hours_that_is_gone_or_empty_is_filled_again(self):
+        self.both_have_a_call()
+        for change in ("DROP TABLE hourly", "DELETE FROM hourly"):
+            with self.subTest(change):
+                with closing(db.open_db()) as conn, conn:
+                    conn.execute(change)
+                self.start_again()
+                self.assertEqual(self.kept(), (1, 9, 9))
+                self.assertEqual(self.fetch("/api/overview?range=all")[1]["totals"]["input"], 9)
+
+    def test_the_first_start_after_2_5_or_2_6_keeps_the_other_copies(self):
+        """All of them keep the copies. The index of the calls by price came only with 2.6.1."""
+        self.both_have_a_call()
+        for version, index in (("2.5.3 and 2.6.0", "DROP INDEX idx_events_priced"), ("2.6.1", "SELECT 1")):
+            with self.subTest(version):
+                with closing(db.open_db()) as conn, conn:
+                    conn.execute(index)
+                self.new_price("new-since-" + version[:5])
+                self.start_again()
+                self.assertEqual(self.kept(), (1, 9, 9))
+        self.say("laptop", 2)  # the desktop is off for good
+        self.assertEqual(self.kept(), (1, 7, 7))
+
+    def test_back_to_2_6_1_and_up_again(self):
+        self.both_have_a_call()
+        of_2_6_1 = hub.hourly_sql()
+        self.start_again()  # 2.6.1 with the same prices writes nothing at its start
+        self.assertEqual(self.kept(), (1, 9, 9))
+        self.new_price()
+        self.start_again()
+        # With other prices 2.6.1 takes the database for one of an older version: these are its own words.
+        with closing(db.open_db()) as conn, conn:
+            conn.execute("UPDATE meta SET v=? WHERE k='hourly_sql'", (of_2_6_1,))
+            conn.execute("DELETE FROM held")
+            conn.execute("DELETE FROM meta WHERE k GLOB 'copies:*' OR k GLOB 'import:*' OR k GLOB 'made:*'")
+        self.say("laptop")
+        self.say("desktop")  # both send all again, and 2.6.1 keeps the copies
+        self.assertEqual(self.kept()[0], 1)
+        self.start_again()  # the desktop is off from now on
+        self.say("laptop", 2)
+        self.assertEqual(self.kept(), (1, 7, 7))
+
+    def test_after_a_hub_from_before_2_5_the_old_copies_are_not_believed(self):
+        """2.4.2 ran last, after versions that keep the copies: what they left in `held` and their index are still there.
+        The desktop took its copy back there, which that hub forgot."""
+        self.both_have_a_call()
+        # A piece of the statement 2.4.2 writes.
+        self.older_hub("UPDATE meta SET v='(((input+cache_read+cache_write)*1.0/calls) > 272000) AS tier' WHERE k='hourly_sql'")
+        with self.dbs["desktop"] as conn:
+            conn.execute("DELETE FROM events")
+            conn.execute("UPDATE events SET dirty=0")
+        hub.init_storage()
+        self.assertEqual((self.kept(), self.copies()), ((0, 9, 9), []))
+        self.say("laptop", 2)
+        self.assertEqual(self.kept(), (0, 2, 2))
+
     def test_everything_again_goes_in_parts_after_what_is_new_and_goes_on_where_it_stopped(self):
         conn = self.dbs["laptop"]
         with mock.patch.object(collect, "BATCH", 2):
@@ -1092,6 +1424,142 @@ class TestMachinesAndHub(HubCase):
         self.assertEqual(self.say("laptop", 7, "d"), 67)
         self.requests = 0
         self.assertEqual((self.say("laptop"), self.requests), (67, 1))
+
+    def while_not_listed(self, older):
+        """The hub's list lacks the laptop for one run of it. An older hub says of that what it says of a bad record."""
+        self.assertEqual(self.say("laptop", 1), 1)
+        with self.dbs["laptop"] as conn:
+            db.insert_events(conn, [db.make_event(key, "tool", "s", "Tool", "openai", "gpt-5", "turn", 1735689600000, n, 0, 0, 0)
+                                    for key, n in (("b", 2), ("c", 3), ("d", 4))])
+            db.upsert_sessions(conn, [("tool", "s", "Named", "")])
+        real = hub.store_push
+
+        def old(conn, body, *args):
+            if body["device"] not in config.SENDERS:
+                raise ValueError
+            return real(conn, body, *args)
+
+        with mock.patch.object(config, "SENDERS", ("desktop",)), mock.patch.object(hub, "store_push", old if older else real):
+            said = self.say("laptop")
+        waiting = [conn.execute("SELECT COUNT(*) FROM %s WHERE dirty=1" % table).fetchone()[0] for table in ("events", "sessions")]
+        self.assertEqual((waiting, self.say("laptop"), self.names()), ([3, 1], 10, {("tool", "s"): ("Named", "")}))
+        return said
+
+    def test_a_machine_that_the_hub_does_not_list_loses_nothing(self):
+        self.assertEqual(self.while_not_listed(older=False), "hub-does-not-list-this-machine")
+
+    def test_nor_at_a_hub_from_before_it_said_why(self):
+        self.assertEqual(self.while_not_listed(older=True), "hub-refuses-even-an-empty-request")
+
+    def test_what_an_older_collector_set_aside_is_sent_once_more(self):
+        conn = self.dbs["laptop"]
+        with conn:
+            db.insert_events(conn, [db.make_event("a", "tool", "s", "Tool", "openai", "gpt-5", "turn", 1735689600000, 3, 0, 0, 0),
+                                    db.make_event("bad", "Not a tool", "s", "Tool", "openai", "gpt-5", "turn", 1735689600000, 1, 0, 0, 0)])
+            db.upsert_sessions(conn, [("tool", "s", "Named", "")])
+            conn.execute("UPDATE events SET dirty=2")
+            conn.execute("UPDATE sessions SET dirty=2")
+        self.assertEqual((self.say("laptop"), self.names()), (3, {("tool", "s"): ("Named", "")}))
+        self.requests = 0
+        self.assertEqual((self.say("laptop"), self.requests), (3, 1))  # what is really bad is not tried in every run
+        self.assertEqual([tuple(r) for r in conn.execute("SELECT id, dirty FROM events ORDER BY id")], [("a", 0), ("bad", 2)])
+
+    def put_right_after(self, refusals):
+        """An older hub whose list is wrong for the first few requests only, and right from then on."""
+        real, left = hub.store_push, [refusals]
+
+        def old(conn, body, *args):
+            if left[0]:
+                left[0] -= 1
+                raise ValueError
+            return real(conn, body, *args)
+
+        return mock.patch.object(hub, "store_push", old)
+
+    def test_a_list_put_right_between_two_requests_loses_nothing(self):
+        conn = self.dbs["laptop"]
+        for refusals, rows in ((1, 1), (2, 4), (3, 4), (4, 4)):
+            with self.subTest(refusals=refusals, rows=rows):
+                with conn:
+                    db.insert_events(conn, [db.make_event("%d-%d-%d" % (refusals, rows, n), "tool", "s", "Tool", "openai",
+                                                          "gpt-5", "turn", 1735689600000, 1, 0, 0, 0) for n in range(rows)])
+                with self.put_right_after(refusals):
+                    self.say("laptop")
+                self.say("laptop")
+                self.assertEqual([tuple(r) for r in conn.execute("SELECT id FROM events WHERE dirty")], [])
+                self.assertEqual(self.rows("SELECT COUNT(*) FROM events"),
+                                 [tuple(conn.execute("SELECT COUNT(*) FROM events").fetchone())])
+        with conn:
+            db.upsert_sessions(conn, [("tool", "s", "Named", "")])
+        with self.put_right_after(1):
+            self.say("laptop")
+        self.assertEqual((self.names(), [r[0] for r in conn.execute("SELECT dirty FROM sessions")]), ({("tool", "s"): ("Named", "")}, [0]))
+
+    def test_only_a_refusal_that_stays_is_said_to_have_failed(self):
+        def push(conn):
+            stats = collect.Stats()
+            collect.push(conn, "http://hub.invalid/api/push", "laptop", stats)
+            return stats.refused, stats.rejected
+
+        conn = self.dbs["laptop"]
+        for refusals, rows in ((1, 1), (2, 4), (3, 4)):
+            with self.subTest(refusals=refusals, rows=rows):
+                with conn:
+                    db.insert_events(conn, [db.make_event("%d-%d" % (refusals, n), "tool", "s", "Tool", "openai", "gpt-5",
+                                                          "turn", 1735689600000, 1, 0, 0, 0) for n in range(rows)])
+                with self.put_right_after(refusals):
+                    self.assertEqual(push(conn), (0, 0))
+        with conn:  # one the hub will never take, among others it does
+            db.insert_events(conn, [db.make_event(key, "tool", "s", "Tool", "openai", "gpt-5", "turn", 1735689600000, 1, 0, 0, 0)
+                                    for key in ("fine", "bad")])
+            conn.execute("UPDATE events SET input=-1 WHERE id='bad'")
+        self.assertEqual(push(conn), (400, 1))
+        with conn:  # one of a clock that is ahead is held, not set aside: it has not arrived either
+            db.insert_events(conn, [db.make_event("early", "tool", "s", "Tool", "openai", "gpt-5", "turn",
+                                                  time.time_ns() // 10**6 + 26 * 3_600_000, 1, 0, 0, 0)])
+        self.assertEqual(push(conn), (400, 0))
+
+    def both_named(self):
+        conn = self.dbs["laptop"]
+        with conn:
+            db.upsert_sessions(conn, [("qoder", "q", "Named", "/w")])
+        self.say("laptop")
+        self.assertEqual(self.names(), {("qoder", "q"): ("Named", "/w")})
+        return conn
+
+    def take_back(self, conn, *columns):
+        with conn:
+            for column in columns:
+                db.take_back(conn, column, "source=? AND id=?", ("qoder", "q"))
+
+    def test_a_title_and_a_folder_taken_back_in_one_run_both_go(self):
+        for columns in (("title", "project"), ("project", "title")):
+            with self.subTest(columns):
+                conn = self.both_named()
+                self.take_back(conn, *columns)
+                self.say("laptop")
+                self.assertEqual(self.names(), {("qoder", "q"): ("", "")})
+                self.assertEqual([r[0] for r in conn.execute("SELECT dirty FROM sessions")], [0])
+
+    def test_one_taken_back_while_the_other_still_waits_to_be_sent(self):
+        conn = self.both_named()
+        self.take_back(conn, "title")
+        with mock.patch.object(hub, "store_push", side_effect=OSError):  # the upload does not get there
+            self.assertEqual(self.say("laptop"), "HTTP-500")
+        self.take_back(conn, "project")
+        self.say("laptop")
+        self.assertEqual(self.names(), {("qoder", "q"): ("", "")})
+
+    def test_a_name_that_is_there_again_is_sent_and_the_other_stays_gone(self):
+        for back, expected in ((("q", "Again", ""), ("Again", "")), (("q", "", "/again"), ("", "/again")),
+                               (("q", "Again", "/again"), ("Again", "/again"))):
+            with self.subTest(back):
+                conn = self.both_named()
+                self.take_back(conn, "title", "project")
+                with conn:
+                    db.upsert_sessions(conn, [("qoder", *back)])
+                self.say("laptop")
+                self.assertEqual(self.names(), {("qoder", "q"): expected})
 
     def test_a_lost_answer(self):
         self.lose = 3

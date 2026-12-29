@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..config import HOME
 from ..db import (
+    MAX_TIME_MS,
     insert_events,
     make_event,
     meta_get,
@@ -273,7 +274,7 @@ def _message_event(source, row, valid_sessions, steps=None):
     if not isinstance(tokens, dict):
         return None
     # A reply that took several steps keeps only the last step's numbers: add up the steps.
-    input_tokens, cache_read, cache_write, output = steps or _tokens(tokens)
+    input_tokens, cache_read, cache_write, output, several = steps or (*_tokens(tokens), False)
     if not (input_tokens or cache_read or cache_write or output):
         return None
     provider, model_id = _parse_model_obj(data.get("model"))
@@ -295,7 +296,7 @@ def _message_event(source, row, valid_sessions, steps=None):
         _FLAVORS[source][0],
         provider,
         model_id,
-        "compaction" if kind == "compaction" else "turn",
+        "compaction" if kind == "compaction" else "session" if several else "turn",
         ts_ms,
         input_tokens,
         cache_read,
@@ -422,13 +423,20 @@ def _read_replies(src, tables, marks):
 
 
 def _step_sums(src, tables, ids):
-    """message id -> the added up tokens of a reply made of several steps."""
+    """message id -> the added up tokens of a reply made of several steps, and whether several calls are in them.
+
+    A step is one call of the model: session/processor.ts writes one `step-finish` for each (v1.19.6; Kilo 79a7a12,
+    MiCode ab82c93 alike). Several calls are in the numbers where two or more steps say how long their prompt was: with
+    one such step they are that call's.
+    """
     if "part" not in tables or not {"message_id", "data"} <= _columns(src, "part"):
         return {}
     sums = {}
     ids = list(ids)
     fields = ("input", "cache.read", "cache.write", "output", "reasoning")
     select = ", ".join("SUM(COALESCE(json_extract(data, '$.tokens.%s'), 0))" % f for f in fields)
+    # and how many steps say how long their prompt was
+    select += ", SUM((%s) > 0)" % "+".join("COALESCE(json_extract(data, '$.tokens.%s'), 0)" % f for f in fields[:3])
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
         for row in src.execute(
@@ -438,11 +446,82 @@ def _step_sums(src, tables, ids):
             chunk,
         ):
             try:
-                inp, cr, cw, out, reasoning = (number(v) for v in row[1:])
+                inp, cr, cw, out, reasoning, prompts = (number(v) for v in row[1:])
             except BAD_ROW:
                 continue
-            sums[row[0]] = (inp, cr, cw, out + reasoning)
+            sums[row[0]] = (inp, cr, cw, out + reasoning, prompts > 1)
     return sums
+
+
+def _spawned(src, tables, ids):
+    """message id -> (what its steps cost, the sessions its `task` parts name), for a reply that started sub-agents.
+    The cost is None where not every step says one."""
+    if "part" not in tables or not {"message_id", "data"} <= _columns(src, "part"):
+        return {}
+    steps, started = {}, {}
+    ids = list(ids)
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        for mid, part, cost, child in src.execute(
+            "SELECT message_id, json_extract(data, '$.type'), json_extract(data, '$.cost'), "
+            "json_extract(data, '$.state.metadata.sessionId') FROM part WHERE message_id IN (%s) AND "
+            "CASE WHEN json_valid(data) THEN json_extract(data, '$.type') = 'step-finish' OR "
+            "(json_extract(data, '$.type') = 'tool' AND json_extract(data, '$.tool') = 'task') END"
+            % ",".join("?" * len(chunk)), chunk,
+        ):
+            if part == "step-finish":
+                steps.setdefault(mid, []).append(cost)
+            elif isinstance(child, str):
+                started.setdefault(mid, set()).add(child)
+
+    def total(costs):
+        return sum(costs) if costs and all(type(c) in (int, float) and c >= 0 for c in costs) else None
+
+    return {mid: (total(steps.get(mid)), sorted(children)) for mid, children in started.items()}
+
+
+def _settle_costs(conn, source, links):
+    """Take off each Kilo CLI reply what is counted of its sub-agents, as it stands now.
+
+    Kilo adds what a sub-agent cost to the `cost` of the reply that started it (kilocode/session/cost-propagation.ts,
+    from v7.2.26 on; the tokens stay the sub-agent's alone), and the sub-agent's own replies are counted as well. So a
+    reply is paid its `cost` less what is counted of the sub-agents it ran, never less than its own steps cost. What a
+    sub-agent did for it is what that session holds from this reply on, up to the next one that resumes it.
+
+    links: message id -> [session, time, what its `cost` says, what its steps cost, [sub-agent sessions]]
+    """
+    of, resumed = {}, {}
+    for mid, (session, at, _, _, children) in links.items():
+        of.setdefault(session, []).append(mid)
+        for child in children:
+            resumed.setdefault(child, []).append(at)
+    under = {}  # message id -> what is counted of its sub-agents, and theirs
+
+    def settle(mid):
+        if mid in under:
+            return under[mid]
+        under[mid] = 0  # against a ring
+        _, at, said, own, children = links[mid]
+        below = 0
+        for child in children:
+            until = min((t for t in resumed[child] if t > at), default=MAX_TIME_MS)
+            replies = {"%s:msg:%s" % (source, m): m for m in of.get(child, ()) if at <= links[m][1] < until}
+            for event_id, m in replies.items():
+                below += settle(m)  # first: what its own row is left with depends on it
+            below += sum(cost or 0 for _, cost in conn.execute(
+                "SELECT id, reported_cost FROM events WHERE source=? AND session=? AND calls<>0 AND time>=? AND time<? "
+                "ORDER BY id", (source, child, at, until)))
+        if said is not None and own is not None and said - own > 1e-9:
+            take = min(said - own, below)
+            left = said if not take else round(said - take, 10) if said - own - take > 1e-9 else own or None
+            conn.execute(
+                "UPDATE events SET reported_cost=?, dirty=1 WHERE id=? AND calls<>0 AND reported_cost IS NOT ?",
+                (left, "%s:msg:%s" % (source, mid), left))
+        under[mid] = below
+        return below
+
+    for mid in sorted(links):
+        settle(mid)
 
 
 def _imports(src, tables):
@@ -505,8 +584,10 @@ def _titles(src, tables, source, sessions, changed, seen):
     return out
 
 
+# Raised when what was read before is to be read once more.
+_RULES = 3
 # Columns of a `make_event` row.
-_ID, _SESSION, _TIME, _INPUT, _CACHED, _OUTPUT = 0, 2, 9, 10, 11, 14
+_ID, _SESSION, _TIME, _INPUT, _CACHED, _OUTPUT, _COST = 0, 2, 9, 10, 11, 14, 15
 _NUMBERS = (10, 11, 12, 14)  # input, cache_read, cache_write, output
 
 
@@ -515,16 +596,21 @@ def _ingest_db(conn, source, path):
     key = "%s_db_v4:%s" % (source, path.resolve())
     state = meta_json(conn, key) or {}
     sig = file_signature(path)
-    if state.get("sig") == sig:
+    # Once: every reply is read again, by today's rules (the kind of one made of several steps, Kilo's costs). All else
+    # that is kept here stays.
+    again = state.get("rules") != _RULES
+    if state.get("sig") == sig and not again:
         return [], set()
 
     src = readonly_sqlite(path, timeout=5)
     try:
         tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         sessions = _read_sessions(src, tables)
-        replies, marks, changed = _read_replies(src, tables, state.get("marks") or {})
+        replies, marks, changed = _read_replies(src, tables, {} if again else state.get("marks") or {})
         steps = _step_sums(src, tables, [i for i, rows in replies.items() if any(not r["type"] for r in rows)])
         imported, imported_until = _imports(src, tables)
+        spawned = _spawned(src, tables, replies) if source == "kilo_cli" else {}
+        links = state.get("links") or {}  # Kilo CLI's replies that started sub-agents, see _settle_costs
 
         valid_sessions, excluded = {}, set()
         for sid, row in sessions.items():
@@ -548,6 +634,12 @@ def _ingest_db(conn, source, path):
                 if found:
                     break
             sid = rows[0]["session_id"]
+            links.pop(msg_id, None)
+            if msg_id in spawned:
+                own, children = spawned[msg_id]
+                # A 2.x record says its own cost alone.
+                said = found[0][_COST] if found and not row["type"] else None
+                links[msg_id] = [sid, found[1] if found else iso_ms(rows[0]["time_created"]) or 0, said, own, children]
             aside.pop(msg_id, None)
             if not found or msg_id in imported or found[1] < imported_until.get(sid, 0):
                 not_counted.append("%s:msg:%s" % (source, msg_id))
@@ -593,6 +685,7 @@ def _ingest_db(conn, source, path):
                 continue
             if total:
                 events.append(total)
+        _settle_costs(conn, source, links)
         told = state.get("titles") or {}
         titles = _titles(src, tables, source, valid_sessions, changed, told)
     finally:
@@ -603,7 +696,8 @@ def _ingest_db(conn, source, path):
         for sid, row in valid_sessions.items()
     ])
     meta_set_json(conn, key, {"sig": sig, "marks": marks, "aside": aside, "copied": sorted(copied), "totals": totals,
-                              "titles": told, "excluded": len(excluded)})
+                              "titles": told, "excluded": len(excluded), "rules": _RULES,
+                              "links": links})
     return events, {e[_SESSION] for e in events}
 
 

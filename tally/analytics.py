@@ -1,14 +1,19 @@
 """SQL aggregation, DST-safe time bucketing, insights, and API payload builders."""
 
 import datetime as dt
+import os
 import re
 import time
+import unicodedata
 
 from .config import (
+    BEIJING_MS,
     DEVICE_BY_ID,
     DEVICES,
+    by_the_day,
     canonical_model,
     cost_of,
+    currencies_of,
     effort_of,
     exact_name,
     get_prices,
@@ -25,6 +30,7 @@ from .config import (
     peak_times,
     price_for,
     price_names,
+    rate_of,
     speed_of,
     steps_of,
     two_caches,
@@ -73,6 +79,8 @@ BUCKET_SQL = {
 }
 
 HOUR_MS = 3_600_000
+# When the day began in Beijing in which a row is, by which a price in yuan is converted. Reckoned, not spelled out.
+BEIJING_DAY_SQL = "((time+%d)/86400000*86400000-%d)" % (BEIJING_MS, BEIJING_MS)
 HALF_HOUR_MS = HOUR_MS // 2
 AGAIN = "+"  # after the hour in a bar's key, where the page and the apps do not look
 DAY_MS = 24 * HOUR_MS
@@ -147,15 +155,22 @@ def tier_of(value):
 
 
 def since_sql(models=None):
-    """The last day before the row on which its price changed, 0 before all of them and for a price that never does."""
-    def column(moments):
+    """The moment before the row from which its price is what it was then: the last day on which the price changed, or for
+    one in yuan the last midnight in Beijing if that is later, as the rate is the day's. 0 for a price that never changes."""
+    def column(found):
+        moments, daily = found
         cases = "".join("WHEN time >= %d THEN %d " % (ms, ms) for ms in reversed(moments))
-        return "CASE %sELSE 0 END" % cases if cases else "0"
+        changed = "CASE %sELSE 0 END" % cases if cases else "0"
+        if not daily:
+            return changed
+        return "max(%s,%s)" % (changed, BEIJING_DAY_SQL) if cases else BEIJING_DAY_SQL
 
     def has(price):
-        return tuple(sorted({moment(change["from"]) for change in price.get("changes", [])}))
+        found = tuple(sorted({moment(change["from"]) for change in price.get("changes", [])})), by_the_day(price)
+        return found if any(found) else ()
 
-    return by_model(has, column, "0", column(change_moments()), models)
+    daily = models is None and any(map(by_the_day, price_names().values()))
+    return by_model(has, column, "0", column((change_moments(), daily)), models)
 
 
 def off_sql(models=None):
@@ -638,6 +653,12 @@ MODELS_SQL = (
     "WHERE model IS NOT NULL) "
     "SELECT DISTINCT model FROM p WHERE model IS NOT NULL"
 )
+# The same of the hours, by one seek in idx_hourly_model for each. Reading all of them for it was most of the wait for today.
+HOURLY_MODELS_SQL = (
+    "WITH RECURSIVE m(model) AS (SELECT MIN(model) FROM hourly UNION ALL "
+    "SELECT (SELECT MIN(model) FROM hourly WHERE model > m.model) FROM m WHERE model IS NOT NULL) "
+    "SELECT model FROM m WHERE model IS NOT NULL"
+)
 
 
 def fetch_groups(conn, start, bucket=None, end=None, hourly=False, **filters):
@@ -647,12 +668,39 @@ def fetch_groups(conn, start, bucket=None, end=None, hourly=False, **filters):
     if opened:  # the names and the rows as of one moment
         conn.execute("BEGIN")
     try:
-        present = [model for model, in conn.execute("SELECT DISTINCT model FROM hourly" if hourly else MODELS_SQL)]
-        sql = group_sql(keys, where, hourly=hourly, detail=True, who=bucket == "session", models=present)
+        sql = group_sql(keys, where, hourly=hourly, detail=True, who=bucket == "session", models=_models_in(conn, hourly))
         return [Group(row) for row in conn.execute(sql, params)]
     finally:
         if opened:
             conn.execute("COMMIT")
+
+
+def _models_in(conn, hourly):
+    return [model for model, in conn.execute(HOURLY_MODELS_SQL if hourly else MODELS_SQL)]
+
+
+def days_and_machines(conn, start, unit, end=None, hourly=False, **filters):
+    """What fetch_groups gives by `unit`, and by machine whichever machine is picked, from one pass over the table:
+    going through it is most of the wait for a long time, and it was done for each. The rows are added up by both at once,
+    which leaves a few thousand, and those by the one and by the other."""
+    picked = filters.pop("device", "all")
+    where, params = build_where(start, end=end, **filters)
+    keys = (bucket_sql(unit, start, end) + " AS bucket", BUCKET_SQL["device"] + " AS machine", "source", "agent", "provider", "model")
+    named = "source, agent, provider, model, has_rc, tier, since, speed, off"
+    part = "SELECT %d AS part, %s AS bucket, " + named + ", " + HOURLY_TOKENS + ", " + HOURLY_DETAIL + (
+        ", SUM(row_count) AS row_count FROM one%s GROUP BY 1, 2, " + named)
+    opened = not conn.in_transaction
+    if opened:  # the names and the rows as of one moment
+        conn.execute("BEGIN")
+    try:
+        sql = "WITH one AS (%s) %s UNION ALL %s" % (
+            group_sql(keys, where, hourly=hourly, detail=True, models=_models_in(conn, hourly)),
+            part % (0, "bucket", "" if picked == "all" else " WHERE machine=?"), part % (1, "machine", ""))
+        rows = conn.execute(sql, params if picked == "all" else [*params, picked]).fetchall()
+    finally:
+        if opened:
+            conn.execute("COMMIT")
+    return tuple([Group(row) for row in rows if row["part"] == n] for n in (0, 1))
 
 
 def sessions_used(conn, start, end=None, hourly=False, **filters):
@@ -724,12 +772,13 @@ def build_buckets(groups, unit, start_ms, end_ms=None):
     return out
 
 
-def build_devices(conn, start, filters, end=None, hourly=False):
-    """Usage per machine. Ignores the machine filter, so the others stay visible after picking one."""
-    others = {k: v for k, v in filters.items() if k != "device"}
-    accs = {}
-    for group in fetch_groups(conn, start, bucket="device", end=end, hourly=hourly, **others):
+def build_devices(conn, groups):
+    """Usage per machine. `groups` leave the machine filter out, so the others stay visible after picking one."""
+    accs, shared = {}, set()
+    for group in groups:
         accs.setdefault(group.bucket, Acc()).add(group)
+        if group.bucket == "account":
+            shared.add(group.agent)
     seen = {row["id"]: row["seen"] for row in conn.execute("SELECT id, seen FROM devices")}
     now = time.time() * 1000
     rows = []
@@ -748,6 +797,7 @@ def build_devices(conn, start, filters, end=None, hourly=False):
             last_sync=last_sync,
             state="account" if dev_id == "account" else "never" if not last_sync
             else "stale" if limit and now - last_sync > limit * 3_600_000 else "ok",
+            **({"agents": sorted(shared)} if dev_id == "account" else {}),  # whose account it is: several tools have one
         ))
     return rows
 
@@ -815,13 +865,43 @@ def named(model, provider):
     return {"model": model, "label": model_label(model), "provider": provider, "company": get_prices().get("providers", {}).get(provider, provider)}
 
 
+def found_rows(by_session, by_project, query):
+    """The search and the order a page asks for, over all of the rows and before they are cut off: the newest, the dearest
+    or the one looked for need not be among the largest. The fields, and capitals, as the page compares them; `loose`, as
+    the apps do, also without minding accents or how wide a letter is."""
+    loose = arg(query, "loose", "0") == "1"
+
+    def plain(text):
+        if not loose:
+            return text.lower()
+        return "".join(c for c in unicodedata.normalize("NFKD", text) if not "\u0300" <= c <= "\u036f").casefold()
+
+    words = plain(arg(query, "q", "").strip())
+    order = arg(query, "sort", "tokens")
+    order = order if order in ("last", "cost") else "tokens"
+    # What the page says where there is no name is found as it is written there, in the language of the page.
+    unnamed, noproject = arg(query, "unnamed", "unknown"), arg(query, "noproject", "")
+    project = lambda key, label: noproject or label if key == "-" else label
+
+    def found(rows, texts):
+        if words:
+            rows = [row for row in rows if words in plain(" ".join(texts(row)))]
+        return sorted(rows, key=lambda row: row[order], reverse=True)  # equal ones stay as they are: the larger first
+
+    return (
+        found(by_session, lambda x: (x["label"], project(x["project_raw"], x["project"]), x["project_path"], x["agent"],
+                                     *(unnamed if model == "unknown" else model for model in x["models"]))),
+        found(by_project, lambda x: (project(x["id"], x["label"]), x["project_path"])),
+    )
+
+
 def build_overview(conn, query, *, hourly=False):
     provider_labels = get_prices().get("providers", {})
     info = parse_range(query)
     start, end, unit = info["start"], info["end"], info["unit"]
     filters = filters_of(query)
     hourly = hourly and hours_fit(start)
-    groups = fetch_groups(conn, start, bucket=unit, end=end, hourly=hourly, **filters)
+    groups, machines = days_and_machines(conn, start, unit, end=end, hourly=hourly, **filters)
 
     totals = Acc()
     models, agents = {}, {}
@@ -920,6 +1000,11 @@ def build_overview(conn, query, *, hourly=False):
     for rows in (by_model, by_agent, by_session, by_project):
         rows.sort(key=lambda x: x["tokens"], reverse=True)
 
+    counted = {}  # said only to a page that asks: without these words the answer is the one of before
+    if lists and ("q" in query or "sort" in query):
+        by_session, by_project = found_rows(by_session, by_project, query)
+        counted = {"sessions_matched": len(by_session), "sessions_returned": min(len(by_session), SESSION_RETURN_LIMIT)}
+
     # Which models there are over the whole time, whatever is picked, and whether all their calls have a price.
     narrowed = any(value != "all" for value in filters.values())
     priced = {}
@@ -943,14 +1028,50 @@ def build_overview(conn, query, *, hourly=False):
         "buckets": build_buckets(groups, unit, start, end_ms=end),
         "by_model": by_model,
         "by_agent": by_agent,
-        "by_device": build_devices(conn, start, filters, end=end, hourly=hourly),
+        "by_device": build_devices(conn, machines),
         # Nearly all of the answer's size, and one view of the page needs them.
         **({"by_session": by_session[:SESSION_RETURN_LIMIT], "by_project": by_project,
-            "sessions_truncated": len(by_session) > SESSION_RETURN_LIMIT} if lists else {}),
+            "sessions_truncated": len(by_session) > SESSION_RETURN_LIMIT, **counted} if lists else {}),
         "active_filters": active_filters,
         "focus_options": {"models": [{"id": m, "label": model_label(m), "priced": known} for m, known in priced.items()]},
         "timezone": {"id": zone_id()},
     }
+
+
+_progress = {}  # what was said last, until something is written or an hour begins
+
+
+def build_progress(conn):
+    """How many calls there are by now, and of which tools: asked for again and again while the logs are read the first time.
+    Up to the same hour as the pages, which do not count a call by a clock that is ahead either."""
+    path, until = conn.execute("PRAGMA database_list").fetchone()[2], parse_range({"range": ["all"]})["end"]
+    key = (until, *(written(path + end) for end in ("", "-wal"))) if path else None  # looked at first: what comes meanwhile is counted again
+    if key and _progress.get(path, (None,))[0] == key:
+        return _progress[path][1]
+    tools, most = {}, {}
+    # The plus: all of the table is read, and by the index of the times that would take longer.
+    for agent, source, provider, calls in conn.execute(
+            "SELECT agent, source, provider, sum(calls) FROM events WHERE +time>=0 AND +time<? GROUP BY 1, 2, 3", (until,)):
+        if not calls:
+            continue
+        tool = tools.setdefault((agent, source), {"id": source, "name": agent, "provider": provider, "calls": 0})
+        tool["calls"] += calls
+        if calls > most.get((agent, source), 0):  # the company whose models it calls most
+            most[agent, source], tool["provider"] = calls, provider
+    found = sorted(tools.values(), key=lambda x: (-x["calls"], x["name"]))
+    said = {"calls": sum(x["calls"] for x in found), "tools": found}
+    if key:
+        _progress[path] = (key, said)
+    return said
+
+
+def written(path):
+    """When a file was last written to, and how long it is."""
+    try:
+        now = os.stat(path)
+    except OSError:
+        return None
+    return now.st_mtime_ns, now.st_size
 
 
 GLANCE_DAYS = 182
@@ -963,7 +1084,7 @@ def build_glance(conn, *, hourly=False):
     now = zone_now()
     midnight = dt.datetime(now.year, now.month, now.day)
     start, recent = (zone_ms(midnight - dt.timedelta(days=n)) for n in (GLANCE_DAYS - 1, 1))
-    days = {key: {"key": key, "cost": {}, "tokens": {}} for key in bucket_keys("day", start, ())}
+    days = {key: {"key": key, "cost": {}, "tokens": {}, "unpriced": 0} for key in bucket_keys("day", start, ())}
 
     def add(since, end=None):
         for group in fetch_groups(conn, since, bucket="day", end=end, hourly=hourly and hours_fit(since)):
@@ -971,6 +1092,7 @@ def build_glance(conn, *, hourly=False):
             if group.bucket in days:  # not a call from tomorrow, by a clock that is ahead
                 bump(days[group.bucket]["cost"], company, group.cost)
                 bump(days[group.bucket]["tokens"], company, group.tokens)
+                bump(days[group.bucket], "unpriced", group.unpriced)  # tokens that the cost says nothing of
 
     path = conn.execute("PRAGMA database_list").fetchone()[2]
     older = meta_get(conn, "older") if hourly else tuple(conn.execute(
@@ -1170,37 +1292,73 @@ def _case(branches, otherwise):
     return "%s ELSE %s END" % (sql, otherwise[0]), params + otherwise[1]
 
 
+def _nested(branches, otherwise):
+    """`_case` for conditions of which each holds only where the next one does too, such as longer and longer prompts:
+    a branch that gives what would be given without it is left out."""
+    kept, later = [], otherwise
+    for when, value in reversed(branches):
+        if value != later:
+            kept.append((when, value))
+            later = value
+    return _case(kept[::-1], otherwise)
+
+
+ORDER_TERMS = (("input*?", "input"), ("cache_read*?", "cache_read"), ("(cache_write-cache_write_1h)*?", "cache_write"),
+               ("cache_write_1h*?", "cache_write_1h"), ("output*?", "output"))
+
+
 def cost_order_sql(conn):
     """SQL expression pricing every row in USD * 1e6, honoring authoritative reported_cost."""
-    steps, moments, off = long_steps()[::-1], change_moments()[::-1], off_sql()
+    off = off_sql()
+    converters = {}
 
-    def by_size(model, at, speed, is_off):
+    def by_size(steps, model, at, speed, is_off, currency):
         def rates(prompt, wrote):
-            price = price_for(model, prompt, at, speed, is_off, wrote)
-            return (
-                "input*? + cache_read*? + (cache_write-cache_write_1h)*? + cache_write_1h*? + output*?",
-                [price[k] for k in ("input", "cache_read", "cache_write", "cache_write_1h", "output")],
-            )
+            if currency is None:
+                price = price_for(model, prompt, at, speed, is_off, wrote)
+                return " + ".join(term for term, _ in ORDER_TERMS), [price[k] for _, k in ORDER_TERMS]
+            # The rate is that of the row's day, asked for row by row: what is in the currency is divided by it.
+            price = price_for(model, prompt, at, speed, is_off, wrote, per=1)
+            own = [(term, price[k]) for term, k in ORDER_TERMS if k in price["usd"]]
+            theirs = [(term, price[k]) for term, k in ORDER_TERMS if k not in price["usd"]]
+            sql = " + ".join(term for term, _ in own)
+            if theirs:
+                converted = "(%s)/tally_rate_%s(time)" % (" + ".join(term for term, _ in theirs), currency)
+                sql = converted + " + " + sql if own else converted
+            return sql, [value for _, value in theirs + own]
 
         def sized(wrote):
-            return _case([(("%s > ?" % STEP_SQL, [step]), rates(step + 1, wrote)) for step in steps], rates(0, wrote))
+            return _nested([(("%s > ?" % STEP_SQL, [step]), rates(step + 1, wrote)) for step in steps], rates(0, wrote))
 
         return _case([(("cache_write>0", []), sized(True))], sized(False))
 
-    def by_time(model, at):
+    def by_time(steps, model, at, currency):
         def by_peak(speed):
-            return _case([((off, []), by_size(model, at, speed, True))], by_size(model, at, speed, False))
+            return _case([((off, []), by_size(steps, model, at, speed, True, currency))],
+                         by_size(steps, model, at, speed, False, currency))
 
         standard = by_peak("")
-        marked = [((SPEED_SQL + " = ?", [speed]), by_peak(speed)) for speed in ("ultrafast", "fast", "flex")]
+        marked = [((SPEED_SQL + " = ?", [speed]), value) for speed in ("ultrafast", "fast", "flex")
+                  if (value := by_peak(speed)) != standard]
         # nearly every row stops at the first test
         return _case([((UNMARKED_SQL, []), standard), *marked], standard)
 
     parts, params = [], []
-    for (model,) in conn.execute("SELECT DISTINCT model FROM events"):
-        if price_for(model) is None:
+    for (model,) in conn.execute(MODELS_SQL).fetchall():  # no function can be made while a query runs
+        price = listed_price(model)
+        if price is None:
             continue
-        sql, values = _case([(("time >= ?", [ms]), by_time(model, ms)) for ms in moments], by_time(model, 0))
+        # Its own thresholds and days of change. With those of all models, SQLite had far more to compile than to read.
+        steps = steps_of(price)[::-1]
+        moments = sorted({moment(change["from"]) for change in price.get("changes", [])}, reverse=True)
+        currency = None
+        if by_the_day(price):
+            currency, = currencies_of(price)  # there is one other currency with a rate by the day, the yuan
+            if currency not in converters:
+                converters[currency] = rate_of(currency)
+                conn.create_function("tally_rate_%s" % currency, 1, lambda ms, at=converters[currency]: at(ms)[0])
+        sql, values = _nested([(("time >= ?", [ms]), by_time(steps, model, ms, currency)) for ms in moments],
+                              by_time(steps, model, 0, currency))
         parts.append("WHEN ? THEN " + sql)
         params += [model, *values]
     token_case = ("CASE model " + " ".join(parts) + " ELSE 0 END") if parts else "0"
@@ -1286,10 +1444,13 @@ def build_calls(conn, query, *, hourly=False):
     else:
         sort, order, order_params = "time", "time %s, id %s" % (dir_sql, dir_sql), []
 
-    rows = conn.execute(
-        "SELECT * FROM events WHERE %s ORDER BY %s LIMIT ? OFFSET ?" % (where, order),
+    # Which rows first, then only those. The table is not in the order of time, so reading every call of a long time
+    # from it takes long. With the hub's index idx_events_priced the order by cost or tokens does not look into it.
+    found = conn.execute(
+        "SELECT rowid FROM events WHERE %s ORDER BY %s LIMIT ? OFFSET ?" % (where, order),
         params + order_params + [limit, offset],
     ).fetchall()
+    rows = [row for one in found if (row := conn.execute("SELECT * FROM events WHERE rowid=?", tuple(one)).fetchone())]
     sessions_meta = {}
     for key in {(row["source"], row["session"]) for row in rows}:
         found = conn.execute("SELECT title, project FROM sessions WHERE source=? AND id=?", key).fetchone()

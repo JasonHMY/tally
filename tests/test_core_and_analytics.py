@@ -140,6 +140,14 @@ class TestConfigAndPricing(unittest.TestCase):
 
                 config.save_timezone("UTC")
                 self.assertEqual(base_cfg.read_text(encoding="utf-8"), '{"timezone": "system"}\n')
+                # How often is kept beside it, and neither takes the other away.
+                self.assertEqual(config.save_config({"refresh": 180})["refresh"]["page"], 180)
+                config.save_config({"timezone": "Asia/Tokyo"})
+                self.assertEqual(config.load_config(), {"timezone": "Asia/Tokyo", "refresh": 180})
+                self.assertEqual(config.save_config({"refresh": None})["refresh"], {
+                    "seconds": 60, "usual": 60, "least": 30, "most": 3600, "page": 60, "bar": 300})
+                config.USER_CONFIG_PATH.write_text('{"timezone": "UTC", "refresh": 5}', encoding="utf-8")  # by hand
+                self.assertEqual(config.load_config(), {"timezone": "UTC", "refresh": None})
                 self.assertEqual(json.loads(user_cfg.read_text(encoding="utf-8"))["timezone"], "UTC")
 
     def test_demo_dataset_populates_clean_events(self):
@@ -361,6 +369,12 @@ class TestAnalyticsAndDST(unittest.TestCase):
         for day in days[-30:]:
             self.assertAlmostEqual(sum(day["cost"].values()), page[day["key"]], places=6)
         self.assertAlmostEqual(days[-21]["cost"]["other"] * 1_000_000, days[-11]["cost"]["other"], places=9) # nothing is rounded before it is added up
+        # Tokens without a price are said to be so, today and in the days that are kept.
+        self.assertEqual({day["unpriced"] for day in days}, {0})
+        db.insert_events(conn, [call(key, ago, "nobody", "nobody-1", 7) for key, ago in (("n0", 0), ("n10", 10))])
+        for _ in range(2):
+            days = analytics.build_glance(conn)["days"]
+            self.assertEqual([days[-1 - n]["unpriced"] for n in (0, 1, 10)], [7, 0, 7])
         db.insert_events(conn, [call("h", 0), call("i", 1)])
         with mock.patch.object(analytics, "fetch_groups", wraps=analytics.fetch_groups) as added:
             days = analytics.build_glance(conn)["days"]

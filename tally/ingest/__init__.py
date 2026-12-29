@@ -46,6 +46,8 @@ from . import (
 
 REFRESH_SECONDS = 20
 INGEST_LOCK = threading.Lock()
+clock = time.monotonic
+_NOW = ("", 0.0)  # whose logs are being read, and since when
 _LAST_INGEST = {}
 ALLOW_INGEST = True
 
@@ -132,6 +134,8 @@ SOURCE_INFO = (
     + [{"id": key, "label": label} for key, label in DAILY_SOURCES.items()]
 )
 
+LABELS = {"cline_family": "Cline", "cursor_cache": "Cursor", **{s["id"]: s["label"] for s in SOURCE_INFO}}
+
 # Readers whose numbers were compared with what the tool itself says; a newer reader has "checked": "real" of its own.
 CHECKED = {"antigravity", "claude", "codex", "cursor", "grok"}
 
@@ -189,12 +193,20 @@ def known_tools(conn):
     return {"read": read, "unread": [{"name": name, "why": why} for why, names in UNREADABLE.items() for name in names]}
 
 
+def reading():
+    """The name of the tool whose logs are being read, or "" while they are still looked for: most tools are not there, and
+    that is seen in no time."""
+    name, since = _NOW
+    return LABELS.get(name, "") if clock() - since > 0.5 else ""
+
+
 def set_allow_ingest(enabled):
     global ALLOW_INGEST
     ALLOW_INGEST = bool(enabled)
 
 
 def ensure_fresh(force=False, db_path=None):
+    global _NOW
     failed = []
     if not ALLOW_INGEST and db_path is None:
         return failed
@@ -210,20 +222,27 @@ def ensure_fresh(force=False, db_path=None):
         conn = open_db(db_path=db_path)
         try:
             keep_rows(conn)
+            skipped = "SELECT coalesce(sum(v), 0) FROM meta WHERE k GLOB 'bad_records:*'"  # see utils.one_record
             for name, fn in INGESTORS:
+                _NOW = (name, clock())
                 try:
+                    before = conn.execute(skipped).fetchone()[0]
                     result = fn(conn)
                     if isinstance(result, dict) and result.get("error"):
                         failed.append(name)
                         conn.rollback()
                         continue
                     conn.commit()
+                    bad = conn.execute(skipped).fetchone()[0] - before
+                    if bad:
+                        print("Tally: %s skipped %d bad record(s)" % (name, bad), flush=True)
                 except Exception:
                     failed.append(name)
                     conn.rollback()
                     print("Tally: %s ingest failed" % name, flush=True)
                     traceback.print_exc()
         finally:
+            _NOW = ("", 0.0)
             conn.close()
         _LAST_INGEST[key] = time.time()
     return failed

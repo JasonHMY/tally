@@ -333,9 +333,10 @@ class GuideTests(unittest.TestCase):
 
 # A server of its own for the app: it says what it is told to in a file, or ends.
 SERVER = """
-import json, os, sys
+import json, os, socket, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+socket.getfqdn = lambda name="": name # asked for before it listens: on some Macs that takes half a minute
 plan = lambda: json.loads(Path(os.environ["PLAN"]).read_text())
 with open(os.environ["PLAN"] + ".starts", "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")

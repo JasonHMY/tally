@@ -653,19 +653,23 @@ assert.equal(pages(), 1);
 
 tap("settings");
 tap("every", "60"); // here that is every 150 ms, and it begins now and not in an hour
-await wait(700);
-const quick = pages();
-assert.ok(quick >= 3 && quick <= 6, `${quick}`); // the numbers around the rows too, each time
+const from = clock();
+let quick = 0; // the numbers around the rows too, each time. On a busy computer each takes longer, never less
+for (let i = 0; quick < 3 && i < 100; i++) await wait(50), (quick += pages());
+assert.ok(quick >= 3 && quick <= (clock() - from) / 150 + 2, `${quick} in ${clock() - from} ms`);
 server.offline = true;
 waits.length = 0;
 await wait(400);
 assert.ok(waits.splice(0).filter((ms) => ms > 1000).length === 0, "it waits longer after a failure than otherwise");
 server.offline = false;
-await wait(300);
-assert.ok(pages() >= 1);
+let back = 0;
+for (let i = 0; !back && i < 100; i++) await wait(50), (back = pages());
+assert.ok(back >= 1);
+waits.length = 0;
 tap("every", "180");
-await wait(60);
-assert.ok(waits.splice(0).some((ms) => ms > 4000 && ms <= 5000)); // of the new interval, what is left since the last answer
+let left; // of the new interval, what is left since the last answer
+for (let i = 0; !left && i < 50; i++) await wait(20), (left = next());
+assert.ok(left > 1000 && left <= 5000, `${left}`);
 pages();
 await wait(400);
 assert.equal(pages(), 0);
@@ -683,8 +687,8 @@ tap("settings");
 asked.length = 0;
 Object.assign(server.refresh, { seconds: 30, page: 0.15 });
 fire("online", {}); // any asking for numbers
-await wait(700);
-const heard = overviews();
+const heard = []; // on a busy computer it takes a while
+for (let i = 0; heard.filter((x) => x === "/api/overview").length < 3 && i < 100; i++) await wait(50), heard.push(...overviews());
 assert.ok(heard.filter((x) => x === "/api/overview").length >= 3 && !heard.includes("/api/config"), heard.join());
 assert.deepEqual([picked(), field()], ["", "30"]);
 

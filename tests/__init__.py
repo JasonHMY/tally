@@ -2,6 +2,7 @@
 
 import os
 import re
+import socket
 import tempfile
 from pathlib import Path
 
@@ -13,3 +14,5 @@ if os.environ.get("TALLY_RECONCILE") != "1":  # which asks for the logs of whoev
     _home = tempfile.TemporaryDirectory()  # until the end of the run
     os.environ["HOME"] = _home.name
 os.environ["TALLY_HUB_CONFIG"] = str(Path(__file__).parent / "hub.json")  # not the one of whoever runs this
+# Python's HTTPServer asks for this machine's name before it listens. No test uses it, and on some Macs it takes half a minute.
+socket.getfqdn = lambda name="": name or "test"

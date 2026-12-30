@@ -1,7 +1,9 @@
 """mac/check.sh with made-up apps: it passes only on the answer of the app it started, and never waits without end."""
 
 import os
+import plistlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -88,13 +90,15 @@ class MacCheck(unittest.TestCase):
             except ProcessLookupError:
                 pass
 
-    def check(self, app_does, wait=40, **env):
+    def check(self, app_does, wait=40, around=(), **for_app):
         program = self.app / "Contents/MacOS/Tally"
         server = '"%s" -I -B "%s" "$@"' % (sys.executable, self.tmp / "server.py")
-        program.write_text("#!/bin/sh\n" + app_does.replace("SERVER", server) + "\n")
+        # The check passes nothing of its environment on to the app, so what the made-up app is to know is written into it.
+        told = "".join("export %s=%s\n" % (k, shlex.quote(v)) for k, v in {"PIDS": str(self.tmp / "pids"), **for_app}.items())
+        program.write_text("#!/bin/sh\n" + told + app_does.replace("SERVER", server) + "\n")
         program.chmod(0o700)
         env = {"HOME": str(self.tmp), "TMPDIR": str(self.tmp), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-               "TALLY_CHECK_WAIT": str(wait), "PIDS": str(self.tmp / "pids"), "TALLY_CHECK_PORTS": " ".join(map(str, self.ports)), **env}
+               "TALLY_CHECK_WAIT": str(wait), "TALLY_CHECK_PORTS": " ".join(map(str, self.ports)), **dict(around)}
         # `-I` above keeps the server from the variables of Python, not from these.
         return subprocess.run(["/bin/sh", str(CHECK), str(self.app)], env=env, capture_output=True, text=True, timeout=90)
 
@@ -107,6 +111,29 @@ class MacCheck(unittest.TestCase):
     def test_the_app_that_serves_itself_passes(self):
         result = self.check("exec SERVER")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_what_it_starts_reads_no_real_records_and_keeps_nothing_under_the_name_of_the_app(self):
+        """Run at a desk, it once read the real logs (the shell said where they are) and wrote into the installed app's settings."""
+        info = {"CFBundleShortVersionString": "9.8.7", "CFBundleIdentifier": "com.jasonhmy.tally", "TallyGroup": "TEAM.com.jasonhmy.tally",
+                "CFBundleURLTypes": [{"CFBundleURLSchemes": ["tally"]}]}
+        (self.app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+        widgets = self.app / "Contents/PlugIns/TallyWidgets.appex/Contents/Resources"
+        widgets.mkdir(parents=True)
+        (widgets / "PrivacyInfo.xcprivacy").write_text("there")
+        real = {name: "/Users/somebody/records" for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "T3_USERDATA_DIR", "TALLY_CLAUDE_DIR", "HERMES_HOME")}
+        seen, started = self.tmp / "seen", self.tmp / "started"
+        result = self.check('env > "%s"\ncp -R "$(dirname "$0")/.." "%s"\nexec SERVER' % (seen, started), around=real)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = dict(line.split("=", 1) for line in seen.read_text().splitlines() if "=" in line)
+        self.assertEqual(sorted(set(env) & set(real)), [])
+        self.assertEqual(env["HOME"], env["CFFIXED_USER_HOME"])
+        self.assertNotEqual(env["HOME"], str(self.tmp))
+        ran = plistlib.loads((started / "Info.plist").read_bytes())
+        self.assertEqual(ran["CFBundleIdentifier"], "com.jasonhmy.tally.check")
+        self.assertEqual([k for k in ("TallyGroup", "CFBundleURLTypes") if k in ran], [])  # no shared folder, no tally:// address
+        self.assertFalse((started / "PlugIns").exists())  # no widgets to be told of
+        self.assertEqual(plistlib.loads((self.app / "Contents/Info.plist").read_bytes()), info)  # the app itself is as it was
+        self.assertFalse(Path(env["HOME"]).exists())  # and nothing is left
 
     def test_an_app_without_its_privacy_manifest_fails(self):
         for file in ("PrivacyInfo.xcprivacy", "report-list.json"):

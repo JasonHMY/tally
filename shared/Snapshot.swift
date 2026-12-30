@@ -154,7 +154,8 @@ nonisolated extension Snapshot {
         let old = generated_at + 86_400_000, hour = 3_600_000.0
         let resets = plans ? (limits ?? []).flatMap(\.windows).compactMap(\.resets) : []
         let fixed = ([midnight, old] + resets).map { $0 + 1000 } // just after it, a date is not exact
-        let steps = plans ? (1..<24).map { now + Double($0) * hour / 6 } + (4...24).map { now + Double($0) * hour } : []
+        let soon = (1..<24).map { now + Double($0) * hour / 6 }, later = (4...24).map { now + Double($0) * hour }
+        let steps = plans ? soon + later : []
         var last = seen(at: now)
         return [now] + (fixed + steps).filter { $0 > now && $0 <= old + 1000 }.sorted().filter { time in
             let new = seen(at: time)

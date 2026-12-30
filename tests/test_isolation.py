@@ -2,11 +2,25 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+# For a program that is clicked in: it may open nothing, whatever it asks for and by whatever way.
+NOTHING_OPENS = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny lsopen)"]
+
+
+def past_the_recorder():
+    """Where a link is handed to the system past whoever wraps the view: a test that clicks there opens a real page."""
+    return [str(p.relative_to(ROOT)) for part in ("app", "mac", "ios", "shared") for p in sorted(ROOT.glob(part + "/**/*.swift"))
+            if ".systemAction" in p.read_text(encoding="utf-8")]
+
 
 READ = """
 from pathlib import Path
@@ -44,6 +58,15 @@ class Isolation(unittest.TestCase):
         builds = [p for p in Path(__file__).parent.glob("test_*.py") if p.name != Path(__file__).name and "swiftc" in p.read_text(encoding="utf-8")]
         self.assertIn("test_app.py", [p.name for p in builds])
         self.assertEqual([p.name for p in builds if "own_name(" not in p.read_text(encoding="utf-8")], [])
+
+    def test_no_test_opens_a_page_on_the_mac_it_runs_on(self):
+        """A click on a link opens it in the browser of whoever runs the tests, again at every run."""
+        self.assertEqual(past_the_recorder(), [])
+        texts = {p.name: p.read_text(encoding="utf-8") for p in Path(__file__).parent.glob("test_*.py") if p.name != Path(__file__).name}
+        clicks = [n for n, text in texts.items() if re.search(r"sendEvent\(|performClick\(|CGEvent\(|AXUIElementPerformAction\(|accessibilityPerformPress\(", text)]
+        self.assertIn("test_reports.py", clicks)
+        self.assertEqual([n for n in clicks if r"environment(\.openURL, OpenURLAction" not in texts[n]], [])
+        self.assertEqual([n for n in clicks if "*NOTHING_OPENS" not in texts[n]], [])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import contextlib
 import json
 import re
 import socket
+import socketserver
 import sqlite3
 import sys
 import threading
@@ -127,6 +128,12 @@ class Server(ThreadingHTTPServer):
             pass
         super().__init__(address, Handler)
 
+    def server_bind(self):
+        # Not HTTPServer's: between bind and listen it looks up the name of this machine, which nothing here uses. On some
+        # Macs that takes half a minute, and until then the port is taken and answers nobody.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     def may_take(self):
         with self.lock:
             minute = int(time.monotonic() // 60)
@@ -145,13 +152,15 @@ class Server(ThreadingHTTPServer):
             today = self.today().isoformat()
             try:
                 with contextlib.closing(_open(self.db, left())) as conn, conn:
+                    # Whoever else reads or writes is waited for here, so that the last step waits for nobody: a wait can end
+                    # long after its time (SQLite counts the pauses it meant to make), and what is written then stays.
+                    conn.execute("BEGIN EXCLUSIVE")
                     conn.execute("DELETE FROM taken WHERE day<>?", (today,))
                     conn.execute("INSERT INTO taken VALUES (?, 1) ON CONFLICT (day) DO UPDATE SET n=n+1", (today,))
                     if conn.execute("SELECT n FROM taken").fetchone()[0] > PER_DAY:
                         return False
                     trim(conn)
                     add(conn, said, self.lists.versions)
-                    conn.execute("PRAGMA busy_timeout=%d" % (left() * 1000))  # the last step waits too, for whoever reads
                     if not left():
                         raise sqlite3.OperationalError("too late")
             except sqlite3.OperationalError as error:  # "database or disk is full", "database is locked"

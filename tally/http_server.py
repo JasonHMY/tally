@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import signal
+import socketserver
 import sys
 import tempfile
 import threading
@@ -93,6 +94,12 @@ class TallyHTTPServer(ThreadingHTTPServer):
         self.reading = None  # the thread that reads the logs after a start
         self.tied = False  # started by the Mac app, which shows how far the reading is
         super().__init__(server_address, handler_cls)
+
+    def server_bind(self):
+        # Not HTTPServer's: between bind and listen it looks up the name of this machine, which nothing here uses. On some
+        # Macs that takes half a minute, and until then the port is taken and the app's window has no page to show.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -54,6 +54,7 @@ private struct Linked: View {
     var text: String, reports: Reports
     @Binding var isOpen: Bool
     var isUnderlined = false
+    @Environment(\.openURL) private var outside // the system's, or what a test has in its place
 
     private var written: AttributedString {
         var said = (try? AttributedString(markdown: text)) ?? AttributedString(text)
@@ -64,7 +65,7 @@ private struct Linked: View {
     var body: some View {
         Text(written)
             .environment(\.openURL, OpenURLAction { url in
-                guard url == usageData else { return .systemAction }
+                guard url == usageData else { outside(url); return .handled }
                 isOpen = true
                 return .handled
             })

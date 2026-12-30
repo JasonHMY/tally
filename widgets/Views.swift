@@ -359,7 +359,7 @@ struct Usage: View {
         let caption = Text(time).font(.system(size: 13)).foregroundStyle(Tint.quiet)
         let sums = order.map { who in (who, shown.reduce(0) { $0 + $1.by(measure)[who, default: 0] }) }
         let high: CGFloat = wide ? 86 : 66
-        let days = Array(period == .today && style == .bars ? days.suffix(wide ? 30 : 7) : shown)
+        let drawn = Array(period == .today && style == .bars ? days.suffix(wide ? 30 : 7) : shown) // another name than `days`: older compilers take the two for one
         VStack(alignment: .leading, spacing: 0) {
             if style == .number {
                 caption
@@ -370,8 +370,8 @@ struct Usage: View {
                 Spacer(minLength: 8)
             }
             switch style {
-            case .bars: Bars(days: days, measure: measure, gap: days.count < 15 ? 5 : wide ? 3 : 1.5).frame(minHeight: high, maxHeight: tall ? 160 : high).widgetAccentable()
-            case .curve: Curve(days: days, measure: measure).frame(height: wide ? 92 : 72).padding(.horizontal, -16).padding(.bottom, -16).widgetAccentable()
+            case .bars: Bars(days: drawn, measure: measure, gap: drawn.count < 15 ? 5 : wide ? 3 : 1.5).frame(minHeight: high, maxHeight: tall ? 160 : high).widgetAccentable()
+            case .curve: Curve(days: drawn, measure: measure).frame(height: wide ? 92 : 72).padding(.horizontal, -16).padding(.bottom, -16).widgetAccentable()
             case .calendar: Calendar(days: self.days, measure: measure, size: wide ? 9.4 : 8).widgetAccentable()
             case .shares: Shares(sums: sums, wide: wide)
             case .number: EmptyView()
@@ -470,7 +470,8 @@ struct Calendar: View {
             let gap = (box.size.width - CGFloat(weeks) * size) / CGFloat(max(1, weeks - 1))
             let shown = Array(days.suffix((weeks - 1) * 7 + last))
             let sums = shown.map { $0.all(measure) }.sorted()
-            let most = [sums.dropLast(sums.count / 20).last, sums.last].compactMap { $0 }.first { $0 > 0 } ?? 1
+            let usual = sums.dropLast(sums.count / 20).last // the highest but for one day in twenty
+            let most = [usual, sums.last].compactMap { $0 }.first { $0 > 0 } ?? 1
             HStack(alignment: .top, spacing: gap) {
                 ForEach(0..<weeks, id: \.self) { week in
                     VStack(spacing: 3) {

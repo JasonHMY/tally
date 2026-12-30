@@ -47,6 +47,12 @@ class TestHTTPServer(unittest.TestCase):
         self.server.server_close()
         self.tmp.cleanup()
 
+    def test_starts_without_asking_for_the_name_of_the_machine(self):
+        # HTTPServer asks between bind and listen. On some Macs that takes half a minute, and until then the app's window
+        # has no page to show.
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("asked for the name")):
+            make_server("127.0.0.1", 0, db_path=self.db_path, allow_ingest=False).server_close()
+
     def _get(self, path, headers=None):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=headers or {})
         with urllib.request.urlopen(req, timeout=5) as resp:

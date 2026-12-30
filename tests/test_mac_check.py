@@ -19,8 +19,10 @@ PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>9.8.7</string></dict></plist>"""
 # A server as the app's: -port N, and what /api/health says it is. It goes away by itself, so that none is left behind.
 SERVER = """
-import json, os, sys, threading, time
+import json, os, socket, socketserver, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+socket.getfqdn = lambda name="": time.sleep(60)  # as on a slow Mac, only longer: whoever asks for the machine's name waits
 
 port, version = int(sys.argv[sys.argv.index("-port") + 1]), os.environ.get("SAYS", "9.8.7")
 time.sleep(float(os.environ.get("SLOW", "0")))
@@ -37,7 +39,13 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
-server = ThreadingHTTPServer(("127.0.0.1", port), Page)
+class Server(ThreadingHTTPServer):
+    def server_bind(self):  # as the app's (tally/http_server.py): the machine's name is not asked for
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+server = Server(("127.0.0.1", port), Page)
 with open(os.environ["PIDS"], "a") as f:
     print(os.getpid(), file=f)
 threading.Timer(30, lambda: os._exit(0)).start()
@@ -93,7 +101,7 @@ class MacCheck(unittest.TestCase):
     def assertFails(self, result, why):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(why, result.stderr)
-        kept = result.stderr.rsplit("Kept in ", 1)[-1].strip()
+        kept = result.stderr.rsplit("Kept in ", 1)[-1].partition("\n")[0]  # after it the shell may say that it ended the app
         self.assertIn(why, Path(kept).read_text())  # the log stays
 
     def test_the_app_that_serves_itself_passes(self):

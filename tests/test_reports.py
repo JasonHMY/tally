@@ -15,14 +15,17 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from tests.own_prefs import own_name
+from tests.test_isolation import NOTHING_OPENS, past_the_recorder
 
 ROOT = Path(__file__).resolve().parents[1]
 LIST = ROOT / "reports/report-list.json"
@@ -254,40 +257,47 @@ class ServerTests(unittest.TestCase):
             one.join()
         self.assertEqual(self.reports_of(), 1)
 
-    def held(self, how, seconds, **more):
-        """Posts while somebody else has the database, for so long. Gives what was answered: None when hung up on."""
-        self.url = self.start(**more)
-        said = []
-
-        def send():
-            try:
-                said.append(self.post(self.day()))
-            except OSError:
-                said.append(None)
-
-        with contextlib.closing(sqlite3.connect(self.db, isolation_level=None)) as other:
-            for statement in how:
-                other.execute(statement).fetchall()
-            sender = threading.Thread(target=send)
-            sender.start()
-            time.sleep(seconds)
-            other.execute("ROLLBACK")
-        sender.join()
-        time.sleep(0.5)  # whatever would still be written has been
-        return said[0]
-
     def test_what_cannot_be_written_in_time_is_not_counted(self):
-        # The app thinks it did not arrive and sends it again tomorrow: counted now, it would be counted twice.
-        writer, reader = ["BEGIN IMMEDIATE"], ["BEGIN", "SELECT * FROM counts"]  # a reader holds up the last step only
-        for how in (writer, reader):
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertNotEqual(self.held(how, 2, deadline=1), 204, how)
-            self.assertEqual(counted(self.db), {}, how)
-        for how in (writer, reader):
-            self.assertEqual(self.held(how, 0.3, deadline=3), 204, how)
-        self.assertEqual(self.reports_of(), 2)
+        # The app thinks it did not arrive and sends it again tomorrow: counted now, it would be counted twice. SQLite
+        # counts a wait by the pauses it meant to make, and on a busy machine each is late, so a wait can end long after
+        # its time. Here the clock is turned while the server waits, and nothing is waited for.
+        turned = [0]
+        self.reports.time = types.SimpleNamespace(monotonic=lambda: time.monotonic() + turned[0])
+        self.url = self.start(deadline=30)
+        opened = self.reports._open
+        # What somebody else does with the database, and the statements of the server that cannot go on before they let go.
+        writer = (["BEGIN IMMEDIATE"], ("BEGIN EXCLUSIVE", "DELETE"))
+        reader = (["BEGIN", "SELECT * FROM counts"], ("BEGIN EXCLUSIVE", "COMMIT"))  # a reader holds up only the last step
+        for late, status, then in ((60, 429, 0), (0, 204, 2)):
+            for how, waits in (writer, reader):
+                with contextlib.closing(sqlite3.connect(self.db, isolation_level=None, check_same_thread=False)) as other:
+                    def let_go(statement):
+                        if other.in_transaction and statement.startswith(waits):
+                            turned[0] += late
+                            other.execute("ROLLBACK")
+
+                    def watched(*args):
+                        conn = opened(*args)
+                        conn.set_trace_callback(let_go)
+                        return conn
+
+                    for statement in how:
+                        other.execute(statement).fetchall()
+                    self.reports._open = watched
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(self.post(self.day()), status, (late, how))
+                    self.assertFalse(other.in_transaction, how)  # the server came to that step
+                    self.reports._open = opened
+            self.assertEqual(self.reports_of(), then, late)
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT n FROM taken").fetchall(), [(2,)])  # nor in how many came
+
+    def test_starts_without_asking_for_the_name_of_the_machine(self):
+        # HTTPServer asks between bind and listen. On some Macs that takes half a minute, and until then the port is taken
+        # and answers nobody.
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("asked for the name")):
+            self.url = self.start()
+        self.assertEqual(self.post(self.day()), 204)
 
     def test_the_server_gives_up_before_the_app_does(self):
         app = (ROOT / "app/Reports.swift").read_text()
@@ -593,13 +603,31 @@ func got(_ name: String) async -> Int {
     return Int(String(decoding: data, as: UTF8.self))!
 }
 func today(_ r: Reports) -> [String: Any] { r.preview.last.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } ?? [:] }
+/// What would have been opened. Every view here is shown with this in place of the system: a test opens nothing.
+var opened: [String] = []
 /// A view in a window that is nowhere to be seen, and a finger for it.
 func show(_ view: some View, height: Double) async -> NSWindow {
     let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 440, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
-    window.contentView = NSHostingView(rootView: view.environment(\.isOnShow, true).frame(width: 440, height: height))
+    let shown = view.environment(\.openURL, OpenURLAction { opened.append($0.absoluteString); return .handled })
+    window.contentView = NSHostingView(rootView: shown.environment(\.isOnShow, true).frame(width: 440, height: height))
     window.orderFrontRegardless()
     await pause(0.5)
     return window
+}
+/// What got as far as the system. Its way of opening is replaced in this program, before anything is shown: nothing is
+/// opened on the Mac the tests run on, whatever the app hands it, and what arrives here fails the test.
+var reached: [String] = []
+do {
+    let one: @convention(block) (AnyObject, NSURL) -> Bool = { _, url in reached.append(url.absoluteString ?? ""); return true }
+    let two: @convention(block) (AnyObject, NSURL, AnyObject, AnyObject?) -> Void = { _, url, _, _ in reached.append(url.absoluteString ?? "") }
+    for (name, block) in [("openURL:", one as Any), ("openURL:configuration:completionHandler:", two as Any)] {
+        method_setImplementation(class_getInstanceMethod(NSWorkspace.self, NSSelectorFromString(name))!, imp_implementationWithBlock(block))
+    }
+}
+/// Hands an address to the system as a view does by itself.
+struct Probe: View {
+    @Environment(\.openURL) private var openURL
+    var body: some View { Color.clear.onAppear { openURL(URL(string: "https://nowhere.invalid/tally-probe")!) } }
 }
 if asked[4] == "guide" { // the first minutes as the app has them: its own reporter, told by its bundle where to send
     NSApplication.shared.setActivationPolicy(.prohibited)
@@ -853,6 +881,14 @@ func pressLink(in window: NSWindow, upTo right: Double) async -> Bool {
     return false
 }
 NSApplication.shared.setActivationPolicy(.prohibited)
+do { // the system's own action ends up in the stand-in: without this an empty list at the end would say nothing
+    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 100, height: 100), styleMask: [.borderless], backing: .buffered, defer: false)
+    window.contentView = NSHostingView(rootView: Probe())
+    window.orderFrontRegardless()
+    await pause(0.5)
+    (out["probe"], reached) = (reached, [])
+    window.orderOut(nil)
+}
 do { // the line itself, on show for longer than anything ever waited, then its link, then its button
     let r = make("line", fresh(), isFresh: false)
     let window = await show(ReportNotice(reports: r), height: 80)
@@ -864,6 +900,7 @@ do { // the line itself, on show for longer than anything ever waited, then its 
     let isOpened = await pressLink(in: window, upTo: 340)
     await settle(r)
     out["lineLink"] = [isOpened ? 1 : 0, r.isTold ? 1 : 0, await got("line")]
+    out["lineOpened"] = opened
     for x in stride(from: 434.0, to: 220, by: -8) where !r.isTold { await click(NSPoint(x: x, y: 40), in: window) } // the button is at the end
     await settle(r)
     r.problem(.folderLost)
@@ -875,9 +912,11 @@ do { // the line of the first screen: its link opens the settings' part there an
     let r = make("first", fresh())
     let window = await show(ConsentLine(reports: r), height: 60)
     r.step(.firstScreen)
+    opened = []
     let isOpened = await pressLink(in: window, upTo: 430)
     await settle(r)
     out["firstLink"] = [isOpened ? 1 : 0, r.isTold ? 1 : 0, await got("first")]
+    out["firstOpened"] = Array(Set(opened))
     window.orderOut(nil)
 }
 do { // every step of every scale, read off what would be sent
@@ -941,6 +980,7 @@ do { // numbers as a real server has them, from a database full of things that m
     await settle(r)
 }
 for domain in domains { UserDefaults().removePersistentDomain(forName: domain) }
+out["reached"] = reached
 print(String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self))
 """
 
@@ -1014,6 +1054,9 @@ class AppReportTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # Before anything is clicked: such a link would open in the browser of whoever runs this.
+        if past_the_recorder():
+            raise AssertionError("a link goes to the system past the test: %s" % past_the_recorder())
         sys.path.insert(0, str(ROOT))
         from tally import demo, http_server
 
@@ -1039,7 +1082,7 @@ class AppReportTests(unittest.TestCase):
         made = subprocess.run(["xcrun", "swiftc", "-swift-version", "6", "-default-isolation", "MainActor", folder / "main.swift", *app, "-o", folder / say], capture_output=True, text=True)
         if made.returncode:
             raise AssertionError(made.stderr)
-        ran = subprocess.run([folder / say, "http://127.0.0.1:%d" % cls.stub.server_port, LIST, ROOT / "prices.json", "http://127.0.0.1:%d/" % cls.tally.server_port, folder],
+        ran = subprocess.run([*NOTHING_OPENS, folder / say, "http://127.0.0.1:%d" % cls.stub.server_port, LIST, ROOT / "prices.json", "http://127.0.0.1:%d/" % cls.tally.server_port, folder],
                              capture_output=True, text=True, timeout=150)
         if ran.returncode:
             raise AssertionError(ran.stdout + ran.stderr)
@@ -1065,7 +1108,7 @@ class AppReportTests(unittest.TestCase):
         (folder / run / "Library/Preferences").mkdir(parents=True)  # a home of its own: none of this Mac's Tally is in it
         seen = []
         for launch in launches:
-            ran = subprocess.run([contents / "MacOS" / name, address, LIST, ROOT / "prices.json", "guide", launch, "-AppleLocale", region, "-AppleLanguages", "(en)"],
+            ran = subprocess.run([*NOTHING_OPENS, contents / "MacOS" / name, address, LIST, ROOT / "prices.json", "guide", launch, "-AppleLocale", region, "-AppleLanguages", "(en)"],
                                  capture_output=True, text=True, timeout=60, env={**os.environ, "CFFIXED_USER_HOME": str(folder / run)})
             if ran.returncode:
                 raise AssertionError(ran.stdout + ran.stderr)
@@ -1154,6 +1197,16 @@ class AppReportTests(unittest.TestCase):
     def test_the_links_of_the_two_lines_open_right_there_and_are_no_yes(self):
         self.assertEqual(self.said["lineLink"], [1, 0, 0])
         self.assertEqual(self.said["firstLink"], [1, 0, 0])
+
+    def test_nothing_gets_as_far_as_the_system(self):
+        self.assertEqual(self.said["probe"], ["https://nowhere.invalid/tally-probe"])  # the stand-in is where its action comes to
+        self.assertEqual(self.said["reached"], [])
+
+    def test_the_policy_link_asks_for_the_policy_and_is_no_yes(self):
+        # On the way to the other link it is pressed: it asks for that page and nothing else, and agrees to nothing.
+        self.assertEqual(self.said["firstOpened"], ["https://github.com/JasonHMY/tally/blob/main/docs/privacy.md"])
+        self.assertEqual(self.said["firstLink"][1:], [0, 0])
+        self.assertEqual(self.said["lineOpened"], [])  # that line has no such link
 
     def test_a_server_that_fails_is_not_pestered(self):
         self.assertEqual(self.what("fail-500"), ["server_exit", "server_exit"])  # once a day

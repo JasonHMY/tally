@@ -165,7 +165,8 @@ struct Heap {
         guard whole > 0, count > 0 else { return shares.map { _ in 0 } }
         let exact = shares.map { $0 / whole * Double(count) }
         var give = exact.map { Int($0) }
-        let order = exact.indices.sorted { (exact[$0] - exact[$0].rounded(.down), -$0) > (exact[$1] - exact[$1].rounded(.down), -$1) }
+        let rest: [Double] = exact.map { $0 - $0.rounded(.down) }
+        let order = exact.indices.sorted { (rest[$0], -$0) > (rest[$1], -$1) }
         for i in order.prefix(count - give.reduce(0, +)) { give[i] += 1 }
         return give
     }

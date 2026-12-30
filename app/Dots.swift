@@ -212,10 +212,16 @@ final class Dots {
                 continue
             }
             let stiff = all[i].stiff * rate
-            var push = (goal - all[i].at) * stiff - all[i].speed * 2 * stiff.squareRoot() * damping
+            // In pieces with their types written: as one expression, older compilers give up on it.
+            let pull: SIMD2<Double> = (goal - all[i].at) * stiff
+            let drag: SIMD2<Double> = all[i].speed * 2 * stiff.squareRoot() * damping
+            var push = pull - drag
             if let hand, shape == .mark || shape == .ring {
                 let off = all[i].at - hand, q = simd_length_squared(off)
-                if q < 4900 { push += off * (1 - q / 4900) * 5200 / (q.squareRoot() + 6) }
+                if q < 4900 {
+                    let shove: SIMD2<Double> = off * (1 - q / 4900) * 5200
+                    push += shove / (q.squareRoot() + 6)
+                }
             }
             all[i].speed += push * dt
             all[i].at += all[i].speed * dt
